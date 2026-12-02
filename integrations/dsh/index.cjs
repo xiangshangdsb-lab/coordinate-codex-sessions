@@ -1,0 +1,121 @@
+"use strict";
+
+const { spawn } = require("node:child_process");
+const { randomUUID, createHash } = require("node:crypto");
+const fs = require("node:fs/promises");
+const os = require("node:os");
+const path = require("node:path");
+const { setTimeout: sleep } = require("node:timers/promises");
+
+const bridge = path.join(__dirname, "..", "..", "scripts", "dsh_bridge.py");
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const parameters = {
+  type: "object", additionalProperties: false, required: ["mode"],
+  properties: {
+    mode: { type: "string", enum: ["edit", "research", "status"] },
+    goal: { type: "string", description: "The user's overall goal and acceptance criteria." },
+    tasks: {
+      type: "array", minItems: 2, maxItems: 8,
+      items: {
+        type: "object", additionalProperties: false, required: ["id", "goal", "files"],
+        properties: {
+          id: { type: "string", description: "Short ASCII task identifier." },
+          goal: { type: "string", description: "One independent implementation task." },
+          files: { type: "array", minItems: 1, items: { type: "string" },
+            description: "Explicit project-relative UTF-8 text files this worker owns. Use disjoint lists." }
+        }
+      }
+    },
+    peers: { type: "integer", minimum: 2, maximum: 8 },
+    routes: { type: "integer", minimum: 1, maximum: 128 },
+    run_id: { type: "string", description: "Identifier from a previous call to this tool in this chat." }
+  }
+};
+
+function launch(python, workspace, directory, request) {
+  const args = ["-X", "utf8", bridge, "--workspace", workspace, "--run-dir", directory];
+  if (!request) args.push("--status");
+  const child = spawn(python, args, { cwd: workspace, shell: false, windowsHide: true,
+    stdio: ["pipe", "pipe", "ignore"] });
+  let output = "";
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", chunk => { output = (output + chunk).slice(-262144); });
+  child.stdin.on("error", () => {}); // close/error supplies the actionable process result.
+  child.stdin.end(request ? JSON.stringify(request) : "");
+  return new Promise(resolve => {
+    child.once("error", error => resolve({ status: "failed", message: error.message }));
+    child.once("close", code => {
+      try {
+        const receipt = JSON.parse(output.trim());
+        if (!receipt || typeof receipt.status !== "string") throw new Error("missing status");
+        resolve(receipt);
+      } catch {
+        resolve({ status: "failed", message: "Codex bridge exited without a receipt (exit " + code + ")." });
+      }
+    });
+  });
+}
+
+async function waitBriefly(job, signal) {
+  const timer = new AbortController();
+  const stop = () => timer.abort();
+  signal?.addEventListener("abort", stop, { once: true });
+  try {
+    signal?.throwIfAborted();
+    return await Promise.race([job, sleep(12000, undefined, { signal: timer.signal }).then(() => null)]);
+  } finally {
+    timer.abort();
+    signal?.removeEventListener("abort", stop);
+  }
+}
+
+function apply(ctx, config) {
+  const jobs = new Map();
+  const runRoot = process.env.COORDINATE_RUNS_ROOT || path.join(
+    process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "coordination-runs", "dsh");
+  const python = config?.python || (process.platform === "win32" ? "python.exe" : "python3");
+  ctx.tools.register({
+    name: "codex_delegate",
+    description: "As DSH commander, delegate actual work to independent local Codex sessions. Use edit with 2–8 disjoint file assignments, research with a goal, or status with the returned run_id. Poll while running, then verify the deliverable with project tests.",
+    parameters,
+    output: { schema: { type: "object", additionalProperties: true },
+      render: (_args, result) => [{ type: "text", text: JSON.stringify(result) }] },
+    async execute(args, exec) {
+      const session = exec.agent?.session;
+      if (!session?.header?.cwd || !session.id) throw new Error("A DSH project chat is required.");
+      const policy = ctx.sandboxPolicy.resolve({ session });
+      const workspace = await fs.realpath(policy.workspaceRoot);
+      if (workspace === path.parse(workspace).root) throw new Error("Open the specific project as the DSH workspace.");
+      const scope = createHash("sha256").update(String(session.id)).digest("hex").slice(0, 24);
+      const parent = path.resolve(runRoot, scope);
+      let runId, directory, job;
+      if (args.mode === "status") {
+        runId = args.run_id;
+        if (typeof runId !== "string" || !uuid.test(runId)) throw new Error("Invalid run_id.");
+        directory = path.join(parent, runId);
+        job = jobs.get(directory);
+        if (!job) return { ...await launch(python, workspace, directory, null), run_id: runId };
+      } else {
+        if (args.mode !== "research" && args.mode !== "edit") throw new Error("Unknown delegation mode.");
+        if (args.mode === "edit" && !["workspace-write", "danger-full-access"].includes(policy.mode))
+          throw new Error("The DSH session is read-only. Choose research for analysis.");
+        if (typeof args.goal !== "string" || !args.goal.trim()) throw new Error("A goal is required.");
+        const request = args.mode === "edit"
+          ? { mode: "edit", goal: args.goal, tasks: args.tasks }
+          : { mode: "research", goal: args.goal, peers: args.peers ?? 2, ...(args.routes != null ? {routes: args.routes} : {}) };
+        if (Buffer.byteLength(JSON.stringify(request)) > 256 * 1024) throw new Error("Request exceeds 256 KiB.");
+        await fs.mkdir(parent, { recursive: true, mode: 0o700 });
+        runId = randomUUID();
+        directory = path.join(parent, runId);
+        job = launch(python, workspace, directory, request);
+        jobs.set(directory, job);
+        job.then(() => jobs.delete(directory));
+      }
+      const result = await waitBriefly(job, exec.signal);
+      if (result) return { ...result, run_id: runId };
+      return { status: "running", run_id: runId, message: "Call codex_delegate with mode=status and this run_id." };
+    }
+  });
+}
+
+module.exports = { name: "coordinate-codex-sessions", inject: ["tools", "sandboxPolicy"], apply };

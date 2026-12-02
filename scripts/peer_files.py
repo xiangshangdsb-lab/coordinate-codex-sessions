@@ -3,6 +3,11 @@
 from hashlib import sha256
 import json
 from pathlib import Path, PureWindowsPath
+try:
+    from ntpath import isreserved as windows_reserved
+except ImportError:  # Python before 3.13
+    def windows_reserved(name):
+        return PureWindowsPath(name).is_reserved()
 
 
 def tool(name, description, offset_description):
@@ -32,7 +37,7 @@ def handle(name, arguments, cwd):
         raise ValueError("Specify a project-relative path")
     windows = PureWindowsPath(raw)
     if windows.anchor or ":" in raw or ".." in windows.parts or any(
-        PureWindowsPath(part).is_reserved() for part in windows.parts
+        windows_reserved(part) for part in windows.parts
     ):
         raise ValueError("Specify a path inside this project")
     root = Path(cwd).resolve(strict=True)
