@@ -19,7 +19,7 @@ New-Item -ItemType Directory -Force -Path $skillsDir | Out-Null
 git clone https://github.com/xiangshangdsb-lab/coordinate-codex-sessions.git (Join-Path $skillsDir 'coordinate-codex-sessions')
 ```
 
-也可以下载发布页中的 `coordinate-codex-sessions.zip`，将里面的同名文件夹解压到 `$CODEX_HOME/skills`（默认是 `~/.codex/skills`）。安装后的入口是 `skills/coordinate-codex-sessions/SKILL.md`。在目标项目中打开新的 Codex 聊天，即可使用上面的提示词。[下载发布包](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/latest)
+也可以直接下载安装包，将里面的 `coordinate-codex-sessions` 文件夹解压到 `$CODEX_HOME/skills`（默认是 `~/.codex/skills`）。安装后的入口是 `skills/coordinate-codex-sessions/SKILL.md`。在目标项目中打开新的 Codex 聊天，即可使用上面的提示词。[下载 v1.0.0 安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v1.0.0/coordinate-codex-sessions.zip) · [版本说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/latest)
 
 ## 分工和复核怎样进行
 
