@@ -1,0 +1,3 @@
+interface:
+  display_name: "Codex 会话协同"
+  short_description: "在一个聊天里启动多个会话，自动分工、交换证据、交叉复核并汇总交付。"
