@@ -17,6 +17,19 @@ import dsh_work_files as fs
 
 
 class Wave(unittest.TestCase):
+    def test_coupled_implementation_with_independent_read_only_check(self):
+        tasks = [{"id": "owner", "goal": "implement", "files": ["a.py", "b.py"]},
+                 {"id": "verify", "role": "check", "goal": "check contract boundaries", "files": []}]
+        plan = work.parse_plan({"goal": "make the change", "tasks": tasks})
+        check = plan["tasks"][1]
+        self.assertEqual(check["role"], "check")
+        self.assertEqual(work.draft(check, {"outcome": "satisfied", "summary": "Checked boundary", "edits": []}, {}), {})
+        with self.assertRaises(ValueError):
+            work.draft(check, {"outcome": "edit", "summary": "out of scope", "edits": [{"path": "a.py"}]}, {})
+        tasks[0] = {**tasks[0], "role": "check", "files": []}
+        with self.assertRaisesRegex(ValueError, "implementation owner"):
+            work.parse_plan({"goal": "all checks", "tasks": tasks})
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

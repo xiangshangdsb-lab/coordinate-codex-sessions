@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 
@@ -36,14 +37,35 @@ def atomic_write(path, data):
             tmp.unlink()
 
 
-def overlay(skill):
-    plugin = json.dumps(str(skill / "integrations" / "dsh" / "index.cjs"), ensure_ascii=False)
+def codex_executable(explicit=None):
+    """Pin the installer's Codex binary so Desktop need not inherit its PATH."""
+    if explicit is None:
+        # Full candidate paths avoid searching the project working directory on Windows.
+        names = ("codex.exe", "codex.cmd", "codex.bat", "codex.com") if os.name == "nt" else ("codex",)
+        candidates = (Path(folder) / name for folder in os.get_exec_path() if Path(folder).is_absolute()
+                      for name in names)
+    else:
+        candidates = [Path(explicit).expanduser().resolve()]
+    for candidate in candidates:
+        executable = shutil.which(str(candidate))
+        if executable:
+            return str(Path(executable).resolve(strict=True))
+    raise ValueError("Codex executable was not found. Supply --codex with the path to a working Codex CLI.")
+
+
+def overlay(skill, modules, codex):
+    plugin, routing, edit_routing = (json.dumps(str(skill / rel), ensure_ascii=False) for rel in modules)
     python = json.dumps(sys.executable, ensure_ascii=False)
     return ("- insert:\n"
             "    - id: tool-coordinate-codex-sessions\n"
             f"      name: {plugin}\n"
             "      config:\n"
-            f"        python: {python}\n")
+            f"        python: {python}\n"
+            f"        codex: {json.dumps(codex, ensure_ascii=False)}\n"
+            "    - id: coordinate-codex-project-routing\n"
+            f"      name: {routing}\n"
+            "    - id: coordinate-codex-edit-routing\n"
+            f"      name: {edit_routing}\n")
 
 
 def merge_profile(data, addition):
@@ -55,14 +77,18 @@ def merge_profile(data, addition):
         return (BEGIN + "\n" + addition + END + "\n").replace("\n", newline)
     if original.count(BEGIN) != original.count(END) or original.count(BEGIN) > 1:
         raise ValueError("Unbalanced DSH profile markers. Restore the existing profile before installing.")
+    pattern = rf"(?ms)^{re.escape(BEGIN)}\r?\n.*?^{re.escape(END)}(?:\r?\n|$)"
+    outside = re.sub(pattern, "", original)
+    owned_ids = ("tool-coordinate-codex-sessions", "coordinate-codex-project-routing",
+                 "coordinate-codex-edit-routing")
+    for name in owned_ids:
+        if re.search(rf"""(?m)^[ \t]*-[ \t]+id:[ \t]*(['"]?){re.escape(name)}\1[ \t]*(?:\#.*)?\r?$""", outside):
+            raise ValueError(f"The DSH profile already defines {name} outside the managed block.")
     if BEGIN in original:
-        pattern = rf"(?ms)^{re.escape(BEGIN)}\r?\n.*?^{re.escape(END)}(?:\r?\n|$)"
         patched, count = re.subn(pattern, lambda _: block(), original)
         if count != 1:
             raise ValueError("Could not identify the existing managed DSH profile block.")
     else:
-        if re.search(r"(?m)^\s*-\s+id:\s*tool-coordinate-codex-sessions\s*$", original):
-            raise ValueError("The DSH profile already defines this tool outside the managed block.")
         lines = original.splitlines(keepends=True)
         content = [i for i, line in enumerate(lines) if line.strip() and not line.lstrip().startswith("#")
                    and line.strip() not in ("---", "...")]
@@ -78,7 +104,8 @@ def merge_profile(data, addition):
     return bom + patched.encode("utf-8")
 
 
-def install(home, headless_only=False):
+def install(home, headless_only=False, codex=None):
+    codex = codex_executable(codex)
     home = Path(home).expanduser().resolve()
     skill = home / "skills" / NAME
     if skill.resolve() == ROOT:
@@ -87,16 +114,26 @@ def install(home, headless_only=False):
     prior = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {}
     if skill.exists() and any(skill.iterdir()) and not manifest.exists():
         raise ValueError(f"Existing unmanaged DSH skill at {skill}. Move it to a backup before installing.")
-    generated = overlay(skill)
-    files = {"SKILL.md": (ROOT / "references/dsh-skill.md").read_bytes(),
-             "integrations/dsh/native.yml": generated.encode("utf-8")}
+    files = {"SKILL.md": (ROOT / "references/dsh-skill.md").read_bytes()}
     for subdir, glob in (("scripts", "*.py"), ("references", "*.md"),
                          ("references", "*.yml"), ("integrations/dsh", "*.cjs")):
         for source in sorted((ROOT / subdir).glob(glob)):
             files[source.relative_to(ROOT).as_posix()] = source.read_bytes()
-    for required in ("scripts/dsh_bridge.py", "scripts/dsh_work.py", "integrations/dsh/index.cjs"):
+    for required in ("scripts/dsh_bridge.py", "scripts/dsh_work.py", "integrations/dsh/index.cjs",
+                     "integrations/dsh/project-routing.cjs", "integrations/dsh/edit-routing.cjs"):
         if required not in files:
             raise ValueError(f"Skill source is incomplete: {required} is missing.")
+    # An already running Desktop can keep the CommonJS module for a fixed path.
+    # A changed implementation needs a new module identity when the profile reloads.
+    modules = []
+    for stem in ("index", "project-routing", "edit-routing"):
+        data = files[f"integrations/dsh/{stem}.cjs"]
+        fingerprint = hashlib.sha256(data).hexdigest()[:16]
+        rel = f"integrations/dsh/{stem}.{fingerprint}.cjs"
+        files[rel] = data
+        modules.append(rel)
+    generated = overlay(skill, modules, codex)
+    files["integrations/dsh/native.yml"] = generated.encode("utf-8")
     hashes = {rel: hashlib.sha256(data).hexdigest() for rel, data in files.items()}
     for rel, data in files.items():
         dest = skill / rel
@@ -115,7 +152,13 @@ def install(home, headless_only=False):
         if (profile.read_bytes() if profile.is_file() else b"") != original:
             raise ValueError("DSH Desktop profile changed during installation. Re-run the installer.")
         atomic_write(profile, updated)
-    return {"skill": str(skill), "native_overlay": str(skill / "integrations/dsh/native.yml"),
+    for rel, old_hash in prior.items():
+        if (rel not in files and re.fullmatch(r"integrations/dsh/(?:index|project-routing|edit-routing)\.[0-9a-f]{16}\.cjs", rel)
+                and Path(rel).name.encode() not in updated):
+            stale = skill / rel
+            if stale.is_file() and not stale.is_symlink() and hashlib.sha256(stale.read_bytes()).hexdigest() == old_hash:
+                stale.unlink()
+    return {"skill": str(skill), "codex": codex, "native_overlay": str(skill / "integrations/dsh/native.yml"),
             "desktop_profile": str(profile) if not headless_only else None}
 
 
@@ -123,9 +166,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dsh-home", type=Path, default=os.environ.get("DSH_HOME") or Path.home() / ".dsh")
     parser.add_argument("--headless-only", action="store_true", help="Install only the skill and per-process overlay")
+    parser.add_argument("--codex", type=Path, help="Path to the Codex CLI; default: resolve it from the installer's PATH")
     args = parser.parse_args()
     try:
-        print(json.dumps(install(args.dsh_home, args.headless_only), ensure_ascii=False))
+        print(json.dumps(install(args.dsh_home, args.headless_only, args.codex), ensure_ascii=False))
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 

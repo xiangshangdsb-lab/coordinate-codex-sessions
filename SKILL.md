@@ -1,11 +1,9 @@
 ---
 name: coordinate-codex-sessions
-description: 让多个独立 Codex 会话并行调查、交换证据和交叉复核。支持从 Codex 聊天发起协作，或交给 DeepSeek Harness（DSH）自动分派代码修改、收回成果并验收。
+description: 从当前 Codex 聊天启动多个独立 Codex 会话，分头调查项目、交换证据、交叉复核并汇总。适合多路线探索、独立查证与已登记协作的续跑。
 ---
 
 # Codex 会话协同
-
-如果用户指定 **DSH 指挥**，从已安装的 DSH 入口发起任务。在目标项目执行 `python -X utf8 <技能目录>/scripts/dsh_headless.py --workspace . --goal '用户的目标及验收条件'`，等待 DSH 返回会话回执与验收结果。首次安装、桌面聊天用法和运行记录见 [DSH 使用说明](references/dsh.md)。只在用户点名 DSH 或明确需要这种协作方式时使用该入口。
 
 用户在当前聊天给出协作目标后，由当前聊天负责一直做到交付。默认运行 [auto.py](scripts/auto.py)。程序自行创建独立的工作会话、登记任务板、并行分工、安排交叉复核和汇总。把用户的约束、指定文件和验收条件带入目标。普通运行由当前聊天调用脚本，用户只需给出一次任务。
 
@@ -20,6 +18,8 @@ description: 让多个独立 Codex 会话并行调查、交换证据和交叉复
    ```
 
    默认启动两位工作会话。用户指定数量时传 `--peers 3` 或 `--routes 10` 等实际数字。当前聊天已清楚分工、任务依赖或指定交付物时，可以直接写一份本次运行的 JSON 计划并执行 `--plan 路径`。格式与恢复命令见[运行说明](references/automatic.md)。
+
+   新会话默认使用 `gpt-6.2-sol / ultra`。按任务难度选择时，可以传 `--difficulty routine`、`standard` 或 `complex`。用户点名模型或思考强度时，通过 `--model`、`--effort` 或每位参与者的 `profile` 传递。
 
 2. 脚本一启动便向 stderr 输出本轮的绝对目录。保留这条路径并持续等待进程。读 `--status 运行目录` 可查看路线计数。遇到中断或暂时的传输故障，检查原因，由当前聊天用 `--resume 运行目录` 接着运行。用户明确停工时遵守停工意图。
 

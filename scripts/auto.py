@@ -11,6 +11,7 @@ import re
 import sys
 import tempfile
 import time
+from worker_models import options
 
 
 def write_json(path, data):
@@ -103,8 +104,10 @@ def normalize(plan, base):
         if not ready:
             raise ValueError("Cycle in route dependencies")
         ordered.extend(pending.pop(rid) for rid in ready)
+    participants = [{"alias": alias, **({"profile": options(peer["profile"])} if "profile" in peer else {})}
+                    for alias, peer in zip(aliases, peers)]
     return {"goal": nonempty(plan.get("goal"), "goal"), "acceptance": nonempty(plan.get("acceptance"), "acceptance"),
-            "cwd": str(cwd), "peers": [{"alias": alias} for alias in aliases], "routes": ordered}
+            "cwd": str(cwd), "peers": participants, "routes": ordered}
 
 
 @contextmanager
@@ -207,7 +210,7 @@ def synthesize(rpc, plan, result, directory, remaining):
     marker = "coordination-summary-" + directory.name
     lead = next(p["thread_id"] for p in result["peers"] if p["alias"] == plan["peers"][0]["alias"])
     if lead not in rpc.roots:
-        rpc.resume_root(lead)
+        rpc.resume_root(lead, **({"profile": plan["peers"][0]["profile"]} if "profile" in plan["peers"][0] else {}))
     rows = [{"id": r["id"], "result": r["result"], "evidence": r["evidence"],
              "review": r["review"], "later_evidence_review": r.get("late_review")}
             for r in result["routes"]]
@@ -281,11 +284,19 @@ def arguments(argv):
     parser.add_argument("--routes", type=int, help="Exact route count for --goal")
     parser.add_argument("--runs-root", type=Path, help="Parent directory for new run records")
     parser.add_argument("--timeout", type=int, default=1800, help="Time budget in seconds for this invocation")
+    parser.add_argument("--model", help="Worker model ID from the Codex catalog")
+    parser.add_argument("--effort", help="Worker reasoning effort advertised for the model")
+    parser.add_argument("--difficulty", choices=("routine", "standard", "complex"))
+    parser.add_argument("--peer-profiles", help="For --goal, a JSON array of individual worker profiles in alias order")
     args = parser.parse_args(argv)
     if args.timeout < 1 or (args.routes is not None and not 1 <= args.routes <= 128):
         parser.error("Timeout must be positive; routes must be in 1–128")
     if not args.goal and any(x is not None for x in (args.peers, args.routes, args.workspace)):
         parser.error("--workspace, --peers and --routes apply to --goal")
+    if args.peer_profiles and not args.goal:
+        parser.error("--peer-profiles applies to --goal")
+    if (args.resume or args.status) and any((args.model, args.effort, args.difficulty)):
+        parser.error("Saved runs retain their original worker configuration")
     return args
 
 
@@ -308,7 +319,7 @@ def execute(request, directory, paths, deadline, remaining):
     from peer_rpc import PeerRPC, PeerRPCError
     from auto_run import run
     for attempt in (1, 2):
-        transport = PeerRPC(Path(request["cwd"]))
+        transport = PeerRPC(Path(request["cwd"]), worker_profile=request.get("worker_profile"))
         transport.deadline = deadline
         try:
             with transport as rpc:
@@ -321,6 +332,9 @@ def execute(request, directory, paths, deadline, remaining):
                     write_json(plan_path, plan)
                 write_json(directory / "progress.json", {"status": "running", **paths})
                 result = run(plan, directory, rpc, timeout_seconds=remaining())
+                for peer in result.get("peers", []):
+                    if peer["thread_id"] in rpc.profiles:
+                        peer["profile"] = rpc.profiles[peer["thread_id"]]
                 if result["status"] == "completed":
                     write_json(directory / "progress.json", {"status": "integrating", **paths})
                     result["synthesis"] = synthesize(rpc, plan, result, directory, remaining)
@@ -354,6 +368,7 @@ def main(argv=None):
             directory = args.resume.resolve(strict=True)
             request = load(directory / "request.json")
         else:
+            profile = {k: getattr(args, k) for k in ("model", "effort", "difficulty") if getattr(args, k)}
             if args.plan:
                 if args.plan == "-":
                     raw = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
@@ -362,6 +377,7 @@ def main(argv=None):
                     path = Path(args.plan).resolve(strict=True)
                     raw, base = load(path), path.parent
                 plan = normalize(raw, base)
+                profile = {**options(raw.get("profile", {})), **profile}
                 request = {"format": 1, "plan": plan, "cwd": plan["cwd"]}
             else:
                 cwd = (args.workspace or Path.cwd()).resolve(strict=True)
@@ -370,6 +386,13 @@ def main(argv=None):
                 aliases = "abcdefgh"[:args.peers or 2]
                 request = {"format": 1, "goal": nonempty(args.goal, "goal"), "cwd": str(cwd),
                            "route_count": args.routes, "peers": [{"alias": a} for a in aliases]}
+                if args.peer_profiles is not None:
+                    profiles = json.loads(args.peer_profiles)
+                    if not isinstance(profiles, list) or len(profiles) != len(aliases):
+                        raise ValueError("Provide one profile per research peer")
+                    for peer, value in zip(request["peers"], profiles):
+                        peer["profile"] = options(value)
+            request["worker_profile"] = options(profile)
             codex_root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
             parent = (args.runs_root or codex_root / "coordination-runs").resolve()
             parent.mkdir(parents=True, exist_ok=True)

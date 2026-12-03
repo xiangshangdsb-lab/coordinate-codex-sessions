@@ -15,6 +15,7 @@ import urllib.request
 from uuid import UUID
 
 from peer_files import SPEC, handle
+from worker_models import resolve
 
 
 class PeerRPCError(RuntimeError):
@@ -88,17 +89,22 @@ def _error_summary(error):
 
 
 class PeerRPC:
-    def __init__(self, cwd, codex="codex", model=None, proxy=None, deadline=None):
+    def __init__(self, cwd, codex="codex", model=None, proxy=None, deadline=None, worker_profile=None):
         try:
             self.cwd = Path(cwd).resolve(strict=True)
         except OSError as exc:
             raise PeerRPCError("Could not resolve the peer working directory") from exc
         if not self.cwd.is_dir():
             raise PeerRPCError("Codex peer working directory must be a directory")
-        self.codex = shutil.which(os.fspath(codex))
+        executable = os.environ.get("COORDINATE_CODEX_BIN") if codex == "codex" else None
+        self.codex = shutil.which(os.fspath(executable or codex))
         if not self.codex:
-            raise PeerRPCError("Codex executable was not found")
+            raise PeerRPCError("Codex executable was not found" +
+                               (f" at {executable}; re-run the DSH installer" if executable else ""))
         self.model = model
+        self.worker_profile = worker_profile
+        self.profiles = {}
+        self.catalog = None
         self.proxy = proxy
         self.deadline = deadline
         self.process = None
@@ -361,7 +367,34 @@ class PeerRPC:
                 raise PeerRPCError("Codex returned a duplicate MCP cursor")
             params["cursor"] = cursor
 
-    def _permissions(self):
+    def _profile(self, override):
+        if self.worker_profile is None and override is None:
+            return None  # Legacy runs resume with the model and effort they started with.
+        profile = resolve(self.worker_profile or {}, override)
+        if self.catalog is None:
+            models = {}
+            cursor = None
+            while True:
+                page = self._request("model/list", {"limit": 100, "includeHidden": True, "cursor": cursor})
+                for row in page["data"]:
+                    supported = {item["reasoningEffort"] for item in row["supportedReasoningEfforts"]}
+                    for key in (row["model"], row["id"]):
+                        models[key] = supported
+                next_cursor = page.get("nextCursor")
+                if not next_cursor:
+                    break
+                if next_cursor == cursor:
+                    raise PeerRPCError("Repeated model catalog cursor")
+                cursor = next_cursor
+            self.catalog = models
+        supported = self.catalog.get(profile["model"])
+        if supported is None:
+            raise ValueError(f"Codex does not advertise worker model {profile['model']}")
+        if profile["effort"] not in supported:
+            raise ValueError(f"{profile['model']} supports {', '.join(sorted(supported))}; requested {profile['effort']}")
+        return profile
+
+    def _permissions(self, profile=None):
         instructions = _PEER_INSTRUCTIONS
         if os.name == "nt":
             instructions += _WINDOWS_PEER_INSTRUCTIONS
@@ -371,11 +404,14 @@ class PeerRPC:
             "sandbox": "read-only",
             "developerInstructions": instructions,
         }
-        if self.model:
+        if profile is not None:
+            params["model"] = profile["model"]
+            params["config"] = {"model_reasoning_effort": profile["effort"]}
+        elif self.model:
             params["model"] = self.model
         return params
 
-    def _register_root(self, result, expected=None):
+    def _register_root(self, result, expected=None, profile=None):
         thread = result["thread"]
         thread_id = _canonical_uuid(thread["id"])
         if (
@@ -391,31 +427,39 @@ class PeerRPC:
             or sandbox.get("networkAccess", False) is not False
         ):
             raise PeerRPCError("Codex did not grant the requested read-only peer permissions")
+        if profile is not None:
+            actual = (result.get("model"), result.get("reasoningEffort"))
+            if actual != (profile["model"], profile["effort"]):
+                raise PeerRPCError(f"Worker {thread_id} received {actual}; requested "
+                                   f"{profile['model']} / {profile['effort']}")
+            self.profiles[thread_id] = profile
         self.roots.add(thread_id)
         return thread_id
 
-    def start_root(self):
+    def start_root(self, profile=None):
+        selected = self._profile(profile)
         result = self._request(
             "thread/start",
             {
-                **self._permissions(),
+                **self._permissions(selected),
                 "ephemeral": False,
                 "dynamicTools": SPEC,
                 "multiAgentMode": _MANAGED_AGENT_MODE,
             },
             timeout=_THREAD_SETUP_TIMEOUT,
         )
-        return self._register_root(result)
+        return self._register_root(result, profile=selected)
 
-    def resume_root(self, thread_id):
+    def resume_root(self, thread_id, profile=None):
         thread_id = _canonical_uuid(thread_id)
+        selected = self._profile(profile)
         result = self._request(
             "thread/resume",
-            {**self._permissions(), "threadId": thread_id, "excludeTurns": True},
+            {**self._permissions(selected), "threadId": thread_id, "excludeTurns": True},
             timeout=_THREAD_SETUP_TIMEOUT,
             resumed_root=thread_id,
         )
-        return self._register_root(result, expected=thread_id)
+        return self._register_root(result, expected=thread_id, profile=selected)
 
     def run_turns(self, prompts, timeout=120, output_schema=None):
         deadline = time.monotonic() + self._remaining(timeout)
@@ -436,6 +480,9 @@ class PeerRPC:
                 }
                 if output_schema is not None:
                     params["outputSchema"] = output_schema
+                profile = self.profiles.get(thread_id)
+                if profile:
+                    params.update(model=profile["model"], effort=profile["effort"])
                 requests[thread_id] = self._submit("turn/start", params)
 
             for thread_id, request_id in requests.items():

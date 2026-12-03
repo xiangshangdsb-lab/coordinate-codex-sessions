@@ -11,6 +11,7 @@ from auto import identifier, load, nonempty, run_lock, write_json
 from dsh_work_files import (as_text, decode, edited, encode, install_one, local_name,
                             read_bytes, rollback_one, sha, target)
 from peer_rpc import PeerRPC, PeerRPCError
+from worker_models import options
 
 
 def obj(properties):
@@ -41,8 +42,13 @@ def parse_plan(data):
             raise ValueError(f"Duplicate task: {label}")
         seen_ids.add(label.casefold())
         purpose = nonempty(task.get("goal"), "task goal")
+        role = task.get("role", "edit")
         files = task.get("files")
-        if not isinstance(files, list) or not 1 <= len(files) <= 32:
+        if role not in ("edit", "check") or not isinstance(files, list):
+            raise ValueError(f"{label} must declare a role and file list")
+        if role == "check" and files:
+            raise ValueError(f"{label} is a read-only verification assignment; use files=[]")
+        if role == "edit" and not 1 <= len(files) <= 32:
             raise ValueError(f"{label} must declare 1–32 writable files")
         for rel in files:
             key = local_name(rel).casefold()
@@ -50,8 +56,15 @@ def parse_plan(data):
                    for old in seen_files):
                 raise ValueError(f"Overlapping file assignment: {rel}")
             seen_files.add(key)
-        parsed.append({"id": label, "goal": purpose, "files": files})
-    return {"goal": goal, "tasks": parsed}
+        row = {"id": label, "goal": purpose, "files": files}
+        if role == "check":
+            row["role"] = role
+        if "profile" in task:
+            row["profile"] = options(task["profile"])
+        parsed.append(row)
+    if not seen_files:
+        raise ValueError("An edit wave needs an implementation owner; use research for a read-only goal")
+    return {"goal": goal, "tasks": parsed, "profile": options(data.get("profile", {}))}
 
 
 def freeze(root, directory, plan):
@@ -91,6 +104,13 @@ def draft(task, proposal, before):
 
 def author_prompt(plan, task, before, feedback):
     inputs = {rel: sha(before[rel]) for rel in task["files"]}
+    if task.get("role") == "check":
+        return ("DSH assigned you an independent read-only verification task. Inspect the actual rules and "
+                "existing checks. Supply a concrete test oracle and boundary cases for the implementation owner, "
+                "citing project evidence. Return outcome=satisfied and edits=[] when this verification work is "
+                "complete. The software may still need the owner's changes. You will also cross-review an actual "
+                "proposal. Report constraints that cannot be verified.\n"
+                + json.dumps({"team_plan": plan, "assignment": task, "feedback": feedback}, ensure_ascii=False))
     return (
         "DSH is the coordinator. Implement your assigned task with precise text edits. "
         "Inspect the actual workspace files and existing test conventions using workspace_read/list. "
@@ -110,6 +130,7 @@ def review_prompt(plan, task, proposal):
         "Compare every replacement to the original. Review the proposed result even though the "
         "coordinator has not applied it yet. Approve only if this resolves the assigned goal. "
         "A satisfied/no-edit result must already be supported by concrete project evidence. "
+        "For a role=check assignment assess the independent contract or test oracle it delivered. "
         "Give the specific reason for your verdict; reserve runtime tests for DSH's final verification.\n"
         + json.dumps({"team_plan": plan, "review_assignment": task, "proposal": proposal},
                      ensure_ascii=False))
@@ -118,12 +139,17 @@ def review_prompt(plan, task, proposal):
 def collaborate(rpc, plan, before, directory, deadline, result):
     tasks = plan["tasks"]
     ids = [task["id"] for task in tasks]
-    roots = {label: rpc.start_root() for label in ids}
+    roots = {task["id"]: rpc.start_root(profile=task["profile"]) if "profile" in task else rpc.start_root()
+             for task in tasks}
     if len(set(roots.values())) != len(ids):
         raise ValueError("Codex returned duplicate worker roots")
     result["workers"] = [{
         "task": label, "thread_id": roots[label], "reviewer_thread_id": roots[ids[(i + 1) % len(ids)]]}
         for i, label in enumerate(ids)]
+    for worker, task in zip(result["workers"], tasks):
+        worker["role"] = task.get("role", "edit")
+        if worker["thread_id"] in getattr(rpc, "profiles", {}):
+            worker["profile"] = rpc.profiles[worker["thread_id"]]
     write_json(directory / "progress.json", result)
     reviewers = {row["task"]: row["reviewer_thread_id"] for row in result["workers"]}
     pending = {task["id"]: task for task in tasks}
@@ -231,7 +257,9 @@ def run(args, root, directory, result):
         result.update(status="working", goal=plan["goal"], workspace=str(root))
         write_json(directory / "progress.json", result)
         deadline = time.monotonic() + args.timeout
-        with PeerRPC(root, codex=args.codex, model=args.model, deadline=deadline) as rpc:
+        profile = dict(plan["profile"])
+        profile.update({k: getattr(args, k) for k in ("model", "effort", "difficulty") if getattr(args, k, None)})
+        with PeerRPC(root, codex=args.codex, worker_profile=profile, deadline=deadline) as rpc:
             updated = collaborate(rpc, plan, before, directory, deadline, result)
         result["changed_files"] = [{"path": rel, "before_sha256": sha(before[rel]), "after_sha256": sha(data)}
                                    for rel, data in updated.items()]
@@ -255,6 +283,8 @@ def main(argv=None):
     action.add_argument("--resume", action="store_true", help="Recover a reviewed transaction using its journal")
     parser.add_argument("--codex", default="codex")
     parser.add_argument("--model")
+    parser.add_argument("--effort")
+    parser.add_argument("--difficulty", choices=("routine", "standard", "complex"))
     parser.add_argument("--timeout", type=int, default=900, help="Total Codex wall time in seconds")
     args = parser.parse_args(argv)
     result = {"status": "failed"}

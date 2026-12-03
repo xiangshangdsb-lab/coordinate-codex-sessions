@@ -136,6 +136,8 @@ class Run:
         self.max_rounds = max_rounds
         self.poll_interval = poll_interval
         self.aliases = [peer["alias"] for peer in plan["peers"]]
+        self.peer_options = {peer["alias"]: {"profile": peer["profile"]} if "profile" in peer else {}
+                             for peer in plan["peers"]}
         self.routes = {route["id"]: route for route in plan["routes"]}
         self.fingerprint = hashlib.sha256(encode(plan).encode("utf-8")).hexdigest()
         self.running_since = {}
@@ -177,7 +179,7 @@ class Run:
         for alias in self.aliases:
             if alias in existing:
                 try:
-                    actual = self.rpc_call("resume_root", existing[alias])
+                    actual = self.rpc_call("resume_root", existing[alias], **self.peer_options[alias])
                 except TransportFault as exc:
                     if not isinstance(exc.__cause__, NoRolloutError):
                         raise
@@ -186,15 +188,15 @@ class Run:
                 if actual != existing[alias]:
                     raise TransportFault("Resume returned a different root chat ID")
                 continue
-            thread_id = self.start_peer()
+            thread_id = self.start_peer(alias)
             with transaction(self.db) as conn:
                 board.join(conn, SimpleNamespace(actor=alias, thread=thread_id))
             existing[alias] = thread_id
         return existing
 
-    def start_peer(self):
+    def start_peer(self, alias):
         try:
-            return canonical_thread_id(self.rpc_call("start_root"))
+            return canonical_thread_id(self.rpc_call("start_root", **self.peer_options[alias]))
         except ValueError as exc:
             raise TransportFault(str(exc)) from exc
 
@@ -214,7 +216,7 @@ class Run:
     def replace_virgin_peer(self, alias, old_thread):
         with transaction(self.db, write=False) as conn:
             self.require_virgin_peer(conn, alias, old_thread)
-        replacement = self.start_peer()
+        replacement = self.start_peer(alias)
         with transaction(self.db) as conn:
             self.require_virgin_peer(conn, alias, old_thread)
             conn.execute("UPDATE participants SET thread_id = ? WHERE alias = ?", (replacement, alias))

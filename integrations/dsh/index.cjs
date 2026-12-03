@@ -9,11 +9,23 @@ const { setTimeout: sleep } = require("node:timers/promises");
 
 const bridge = path.join(__dirname, "..", "..", "scripts", "dsh_bridge.py");
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const profile = {
+  type: "object", additionalProperties: false,
+  description: "Defaults to gpt-6.2-sol / ultra. Use difficulty for automatic selection, or supply the user's model and/or effort as overrides.",
+  properties: {
+    difficulty: { type: "string", enum: ["routine", "standard", "complex"] },
+    model: { type: "string", description: "Exact Codex catalog ID requested by the user." },
+    effort: { type: "string", description: "Explicit reasoning effort supported by that model." }
+  }
+};
 const parameters = {
   type: "object", additionalProperties: false, required: ["mode"],
   properties: {
     mode: { type: "string", enum: ["edit", "research", "status"] },
     goal: { type: "string", description: "The user's overall goal and acceptance criteria." },
+    profile,
+    peer_profiles: { type: "array", minItems: 2, maxItems: 8, items: profile,
+      description: "Optional per-peer settings for a research wave, in peer order." },
     tasks: {
       type: "array", minItems: 2, maxItems: 8,
       items: {
@@ -21,7 +33,10 @@ const parameters = {
         properties: {
           id: { type: "string", description: "Short ASCII task identifier." },
           goal: { type: "string", description: "One independent implementation task." },
-          files: { type: "array", minItems: 1, items: { type: "string" },
+          role: { type: "string", enum: ["edit", "check"],
+            description: "Default edit. For an inseparable implementation, give an independent contract/checks assignment to another worker with role=check and files=[]." },
+          profile,
+          files: { type: "array", items: { type: "string" },
             description: "Explicit project-relative UTF-8 text files this worker owns. Use disjoint lists." }
         }
       }
@@ -32,10 +47,11 @@ const parameters = {
   }
 };
 
-function launch(python, workspace, directory, request) {
+function launch(python, codex, workspace, directory, request) {
   const args = ["-X", "utf8", bridge, "--workspace", workspace, "--run-dir", directory];
   if (!request) args.push("--status");
-  const child = spawn(python, args, { cwd: workspace, shell: false, windowsHide: true,
+  const env = codex ? { ...process.env, COORDINATE_CODEX_BIN: codex } : process.env;
+  const child = spawn(python, args, { cwd: workspace, env, shell: false, windowsHide: true,
     stdio: ["pipe", "pipe", "ignore"] });
   let output = "";
   child.stdout.setEncoding("utf8");
@@ -74,6 +90,7 @@ function apply(ctx, config) {
   const runRoot = process.env.COORDINATE_RUNS_ROOT || path.join(
     process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "coordination-runs", "dsh");
   const python = config?.python || (process.platform === "win32" ? "python.exe" : "python3");
+  const codex = config?.codex;
   ctx.tools.register({
     name: "codex_delegate",
     description: "As DSH commander, delegate actual work to independent local Codex sessions. Use edit with 2–8 disjoint file assignments, research with a goal, or status with the returned run_id. Poll while running, then verify the deliverable with project tests.",
@@ -94,7 +111,7 @@ function apply(ctx, config) {
         if (typeof runId !== "string" || !uuid.test(runId)) throw new Error("Invalid run_id.");
         directory = path.join(parent, runId);
         job = jobs.get(directory);
-        if (!job) return { ...await launch(python, workspace, directory, null), run_id: runId };
+        if (!job) return { ...await launch(python, codex, workspace, directory, null), run_id: runId };
       } else {
         if (args.mode !== "research" && args.mode !== "edit") throw new Error("Unknown delegation mode.");
         if (args.mode === "edit" && !["workspace-write", "danger-full-access"].includes(policy.mode))
@@ -102,12 +119,15 @@ function apply(ctx, config) {
         if (typeof args.goal !== "string" || !args.goal.trim()) throw new Error("A goal is required.");
         const request = args.mode === "edit"
           ? { mode: "edit", goal: args.goal, tasks: args.tasks }
-          : { mode: "research", goal: args.goal, peers: args.peers ?? 2, ...(args.routes != null ? {routes: args.routes} : {}) };
+          : { mode: "research", goal: args.goal, peers: args.peers ?? args.peer_profiles?.length ?? 2,
+              ...(args.routes != null ? {routes: args.routes} : {}),
+              ...(args.peer_profiles ? {peer_profiles: args.peer_profiles} : {}) };
+        if (args.profile !== undefined) request.profile = args.profile;
         if (Buffer.byteLength(JSON.stringify(request)) > 256 * 1024) throw new Error("Request exceeds 256 KiB.");
         await fs.mkdir(parent, { recursive: true, mode: 0o700 });
         runId = randomUUID();
         directory = path.join(parent, runId);
-        job = launch(python, workspace, directory, request);
+        job = launch(python, codex, workspace, directory, request);
         jobs.set(directory, job);
         job.then(() => jobs.delete(directory));
       }

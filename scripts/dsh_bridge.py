@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 
 from auto import load, nonempty, run_lock, write_json
+from worker_models import options
 
 
 def start(root, directory, spec):
@@ -15,9 +16,10 @@ def start(root, directory, spec):
         raise ValueError("Expected a JSON request")
     mode = spec.get("mode")
     goal = nonempty(spec.get("goal"), "goal")
+    profile = options(spec.get("profile", {}))
     if mode == "edit":
         from dsh_work import main as work, parse_plan
-        plan = parse_plan({"goal": goal, "tasks": spec.get("tasks")})
+        plan = parse_plan({"goal": goal, "tasks": spec.get("tasks"), "profile": profile})
     elif mode == "research":
         peers, routes = spec.get("peers", 2), spec.get("routes")
         if type(peers) is not int or not 2 <= peers <= 8:
@@ -53,6 +55,10 @@ def start(root, directory, spec):
                      "--peers", str(peers), "--goal", goal]
         if routes is not None:
             arguments += ["--routes", str(routes)]
+        for key, value in profile.items():
+            arguments += ["--" + key, value]
+        if "peer_profiles" in spec:
+            arguments += ["--peer-profiles", json.dumps(spec["peer_profiles"])]
         code, summary = research(arguments)
         if code:
             raise ValueError(summary.get("message") or summary["status"])
