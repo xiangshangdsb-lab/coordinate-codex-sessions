@@ -5,7 +5,7 @@
 
 | 版本 | 在哪里给目标 | 谁负责交付 | 安装包 |
 | --- | --- | --- | --- |
-| **第一版 · Codex 多会话协同** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [V1 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v1.2.0/dist/v1.2.0/coordinate-codex-sessions.zip) |
+| **第一版 · Codex 多会话协同** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [V1 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v1.2.1/dist/v1.2.1/coordinate-codex-sessions.zip) |
 | **第二版 · DSH 指挥 Codex** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [V2 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v2.1.0/dist/v2.1.0/coordinate-codex-sessions.zip) |
 
 两版的新工作会话默认使用 **`gpt-6.2-sol / ultra`**。用户可以指定模型或思考强度，也可以让指挥方按难度选择。在同一批任务中可给不同工作会话分配不同配置。
@@ -13,6 +13,8 @@
 安装第一版后，在目标项目打开新的 Codex 聊天，可以直接说出这样的业务目标。
 
 > 请把预约系统修到符合现行营业规则，达到可以交付的状态。
+
+也可以用第一版的中文关键词 **「子主会话」** 明确要求协作。例如「子主会话，按现行营业规则修好预约系统并跑完测试」。如果当前聊天已经说清目标，单独发「子主会话」也可以。
 
 第一版的 Codex 主聊天先读需求、源码和测试。存在多项可以分别验收的实现职责时，它把目标、文件归属及验收条件交给 `develop.py`，启动 2–8 个独立 Codex 根会话。每位负责人提交具体改动，由另一会话检查。全部通过后，程序核对文件基线并写回，主聊天在原项目运行测试。单项小改和纯问答可以直接处理。[第一版开发分工说明](references/development.md)
 
@@ -36,7 +38,7 @@ python -X utf8 scripts/install_codex.py
 python -X utf8 scripts/install_dsh.py
 ```
 
-升级可使用对应的新安装包，或在已有源码克隆中执行 `git pull --ff-only`，然后重新运行对应版本的安装器。第一版可用 `python -X utf8 scripts/install_codex.py --remove-routing` 关闭自动派工。已有技能仍可通过 `$coordinate-codex-sessions` 显式调用。[第一版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.2.0) · [第二版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.1.0)
+升级可使用对应的新安装包，或在已有源码克隆中执行 `git pull --ff-only`，然后重新运行对应版本的安装器。第一版可用 `python -X utf8 scripts/install_codex.py --remove-routing` 关闭自动派工。已有技能仍可通过 `$coordinate-codex-sessions` 显式调用。[第一版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.2.1) · [第二版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.1.0)
 
 ### 不打开聊天窗口也能派工
 

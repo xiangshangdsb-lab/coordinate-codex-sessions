@@ -1,3 +1,3 @@
 interface:
   display_name: "Codex 会话协同"
-  short_description: "由当前 Codex 聊天自动分工，多个独立会话编写改动、互相复核，主聊天运行测试并交付。"
+  short_description: "说「子主会话」启动第一版，由多个独立 Codex 会话分工、互审，主聊天测试交付。"
