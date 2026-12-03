@@ -1,8 +1,9 @@
 """Model policy and transport checks shared by both editions."""
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from auto import normalize
@@ -46,9 +47,8 @@ class WorkerModels(unittest.TestCase):
         rpc._request.assert_not_called()
 
     def test_verify_actual_model_and_effort_on_start(self):
-        rpc = PeerRPC.__new__(PeerRPC)
-        rpc.cwd, rpc.worker_profile, rpc.model = Path.cwd(), {}, None
-        rpc.roots, rpc.profiles, rpc.catalog = set(), {}, {"gpt-6.2-sol": {"ultra"}}
+        rpc = PeerRPC(Path.cwd(), codex=sys.executable, worker_profile={})
+        rpc.catalog = {"gpt-6.2-sol": {"ultra"}}
         ident = "00000000-0000-4000-8000-000000000011"
         result = {"thread": {"id": ident, "sessionId": ident, "ephemeral": False},
                   "sandbox": {"type": "readOnly"}, "approvalPolicy": "never",
@@ -59,9 +59,144 @@ class WorkerModels(unittest.TestCase):
         params = rpc._request.call_args.args[1]
         self.assertEqual(params["config"]["model_reasoning_effort"], "ultra")
         self.assertEqual(params["model"], "gpt-6.2-sol")
+        self.assertEqual(params["multiAgentMode"], "explicitRequestOnly")
+        self.assertIn("without spawning agents", params["developerInstructions"])
+        flags = set(zip(rpc._cli_options, rpc._cli_options[1:]))
+        self.assertIn(("--disable", "multi_agent"), flags)
+        self.assertIn(("--disable", "multi_agent_v2"), flags)
         result["reasoningEffort"] = "ultra"
         self.assertEqual(rpc.start_root(), ident)
         self.assertEqual(rpc.profiles[ident]["effort"], "ultra")
+        self.assertEqual([entry.args[0] for entry in rpc._request.call_args_list],
+                         ["thread/start", "thread/start"])
+
+
+class TeamMemberTransport(unittest.TestCase):
+    ident = "00000000-0000-4000-8000-000000000012"
+    title = "Demo · Transport"
+
+    def setUp(self):
+        home = TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        env = patch.dict("os.environ", {"CODEX_HOME": home.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.rpc = PeerRPC(Path.cwd(), codex=sys.executable, team_members=True)
+        self.root = {"thread": {"id": self.ident, "sessionId": self.ident, "ephemeral": False},
+                     "sandbox": {"type": "readOnly", "networkAccess": False},
+                     "approvalPolicy": "never"}
+
+    def test_team_root_sets_protocol_name_and_resume_preserves_it(self):
+        rpc = self.rpc
+        rpc._request = Mock(side_effect=[self.root, {}, self.root])
+        self.assertEqual(rpc.start_root(title=self.title), self.ident)
+        self.assertEqual(rpc.resume_root(self.ident), self.ident)
+
+        start, name, resume = rpc._request.call_args_list
+        self.assertEqual(start.args[0], "thread/start")
+        params = start.args[1]
+        self.assertEqual(params["multiAgentMode"], "proactive")
+        self.assertEqual(params["approvalPolicy"], "never")
+        self.assertEqual(params["sandbox"], "read-only")
+        self.assertIn("never delegate", params["developerInstructions"])
+        self.assertIn("Wait for the assistant", params["developerInstructions"])
+        self.assertEqual(name.args, ("thread/name/set", {"threadId": self.ident, "name": self.title}))
+        self.assertEqual(resume.args[0], "thread/resume")
+        self.assertEqual(resume.args[1]["threadId"], self.ident)
+
+        flags = set(zip(rpc._cli_options, rpc._cli_options[1:]))
+        self.assertTrue({
+            ("--enable", "multi_agent"),
+            ("--enable", "multi_agent_v2"),
+            ("-c", "agents.max_depth=1"),
+            ("-c", "agents.max_threads=1"),
+            ("-c", 'sandbox_mode="read-only"'),
+            ("-c", 'approval_policy="never"'),
+            ("-c", 'web_search="disabled"'),
+        }.issubset(flags))
+
+    def test_team_turn_retries_name_after_rollout_creation(self):
+        rpc = self.rpc
+        rpc._send = Mock()
+        child = "00000000-0000-4000-8000-000000000013"
+        missing = {"code": -32600, "message": "no rollout found"}
+        for message in [
+            {"id": 1, "result": self.root},
+            {"id": 2, "error": missing},
+            {"id": 3, "result": {"turn": {"id": "first"}}},
+            {"id": 4, "error": missing},
+            {"method": "turn/completed", "params": {
+                "threadId": child, "turn": {"id": "child", "status": "completed", "items": []},
+            }},
+            {"method": "turn/completed", "params": {
+                "threadId": self.ident,
+                "turn": {"id": "first", "status": "completed", "items": [
+                    {"type": "agentMessage", "phase": "final_answer", "text": "reviewed"},
+                ]},
+            }},
+            {"id": 5, "result": {}},
+        ]:
+            rpc.messages.put(message)
+
+        self.assertEqual(rpc.start_root(title=self.title), self.ident)
+        self.assertEqual(rpc.run_turns({self.ident: "Inspect transport"}), {self.ident: "reviewed"})
+        requests = [entry.args[0] for entry in rpc._send.call_args_list]
+        self.assertEqual([request["method"] for request in requests], [
+            "thread/start", "thread/name/set", "turn/start", "thread/name/set", "thread/name/set",
+        ])
+        names = [request["params"] for request in requests if request["method"] == "thread/name/set"]
+        self.assertEqual(names, [{"threadId": self.ident, "name": self.title}] * 3)
+        turn_params = requests[2]["params"]
+        self.assertEqual(turn_params["multiAgentMode"], "proactive")
+        self.assertEqual(turn_params["approvalPolicy"], "never")
+        self.assertEqual(turn_params["sandboxPolicy"], {"type": "readOnly", "networkAccess": False})
+        self.assertFalse(rpc.finished_turns)
+        self.assertFalse(rpc._pending_titles)
+        self.assertFalse(rpc._pending_title_path(self.ident).exists())
+
+    def test_reconnect_recovers_title_for_completed_turn_without_renaming_manual_title(self):
+        for current_name in (None, "", "Manually named"):
+            with self.subTest(current_name=current_name):
+                rpc = PeerRPC(Path.cwd(), codex=sys.executable, team_members=True)
+                rpc.process = Mock()
+                rpc._send = Mock()
+                missing = {"code": -32600, "message": "no rollout found"}
+                for message in [
+                    {"id": 1, "result": self.root},
+                    {"id": 2, "error": missing},
+                    {"id": 3, "result": {"turn": {"id": "first"}}},
+                    {"id": 4, "error": missing},
+                    {"method": "turn/completed", "params": {
+                        "threadId": self.ident,
+                        "turn": {"id": "first", "status": "completed", "items": []},
+                    }},
+                    {"id": 5, "error": missing},
+                ]:
+                    rpc.messages.put(message)
+                self.assertEqual(rpc.start_root(title=self.title), self.ident)
+                with self.assertRaisesRegex(PeerRPCError, "thread/name/set"):
+                    rpc.run_turns({self.ident: "Inspect transport"})
+                self.assertIsNone(rpc.process)
+                pending = rpc._pending_title_path(self.ident)
+                self.assertTrue(pending.is_file())
+
+                resumed = PeerRPC(Path.cwd(), codex=sys.executable, team_members=True)
+                current_thread = {**self.root["thread"], "name": current_name}
+                if not current_name:
+                    if current_name == "":
+                        current_thread.pop("name")
+                    # The optional name can be omitted in either response.
+                    resumed._request = Mock(side_effect=[self.root, {"thread": current_thread}, {}])
+                    expected = ["thread/resume", "thread/read", "thread/name/set"]
+                else:
+                    resumed._request = Mock(return_value={**self.root, "thread": current_thread})
+                    expected = ["thread/resume"]
+                self.assertEqual(resumed.resume_root(self.ident), self.ident)
+                self.assertEqual([entry.args[0] for entry in resumed._request.call_args_list], expected)
+                if not current_name:
+                    self.assertEqual(resumed._request.call_args.args,
+                                     ("thread/name/set", {"threadId": self.ident, "name": self.title}))
+                self.assertFalse(pending.exists())
 
 
 if __name__ == "__main__":

@@ -125,8 +125,19 @@ def canonical_thread_id(value):
     return value
 
 
+def research_title(cwd, role, detail):
+    workspace = Path(cwd)
+    project = " ".join((workspace.name or workspace.drive).split())[:24].rstrip() or "工作区"
+    prefix = f"{project} · {role} · "
+    subject = " ".join(detail.split())
+    limit = 120 - len(prefix)
+    if len(subject) > limit:
+        subject = subject[:limit - 1].rstrip() + "…"
+    return prefix + subject
+
+
 class Run:
-    def __init__(self, plan, state_dir, rpc, timeout_seconds, max_rounds, poll_interval):
+    def __init__(self, plan, state_dir, rpc, timeout_seconds, max_rounds, poll_interval, *, name_roots=False):
         self.plan = plan
         self.state_dir = Path(state_dir).resolve()
         self.db = self.state_dir / "board.sqlite3"
@@ -139,6 +150,18 @@ class Run:
         self.peer_options = {peer["alias"]: {"profile": peer["profile"]} if "profile" in peer else {}
                              for peer in plan["peers"]}
         self.routes = {route["id"]: route for route in plan["routes"]}
+        self.peer_titles = {}
+        if name_roots:
+            # Only simple, unconstrained queues have a predictable initial assignment.
+            routes = plan["routes"]
+            simple = all(not (r.get("assignee") or r.get("depends") or r.get("resource")) for r in routes)
+            for index, peer in enumerate(plan["peers"]):
+                alias = peer["alias"]
+                detail = peer.get("title")
+                if not detail and simple and index < len(routes):
+                    detail = routes[index]["question"]
+                role = "调研" if detail else "调研与复核"
+                self.peer_titles[alias] = research_title(plan["cwd"], f"{role} {alias}", detail or plan["goal"])
         self.fingerprint = hashlib.sha256(encode(plan).encode("utf-8")).hexdigest()
         self.running_since = {}
 
@@ -195,8 +218,11 @@ class Run:
         return existing
 
     def start_peer(self, alias):
+        root_options = self.peer_options[alias].copy()
+        if alias in self.peer_titles:
+            root_options["title"] = self.peer_titles[alias]
         try:
-            return canonical_thread_id(self.rpc_call("start_root", **self.peer_options[alias]))
+            return canonical_thread_id(self.rpc_call("start_root", **root_options))
         except ValueError as exc:
             raise TransportFault(str(exc)) from exc
 
@@ -585,6 +611,9 @@ class Run:
     def report(self, status, message):
         with transaction(self.db, write=False) as conn:
             snapshot = board.status(conn, SimpleNamespace())
+            for participant in snapshot["participants"]:
+                if participant["alias"] in self.peer_titles:
+                    participant["title"] = self.peer_titles[participant["alias"]]
             unresolved = self.unresolved_handoffs(conn, snapshot["tasks"])
             revisions = {route["id"]: self.revision_count(conn, route["id"]) for route in snapshot["tasks"]}
             rows = [dict(row) for row in conn.execute("SELECT * FROM dispatches ORDER BY id")]
@@ -640,9 +669,9 @@ class Run:
             return self.report(status, str(exc))
 
 
-def run(plan, state_dir, transport, *, timeout_seconds=300, max_rounds=2, poll_interval=1):
+def run(plan, state_dir, transport, *, timeout_seconds=300, max_rounds=2, poll_interval=1, name_roots=False):
     """Run or resume one validated plan on an already-open peer transport."""
-    runner = Run(plan, state_dir, transport, timeout_seconds, max_rounds, poll_interval)
+    runner = Run(plan, state_dir, transport, timeout_seconds, max_rounds, poll_interval, name_roots=name_roots)
     runner.state_dir.mkdir(parents=True, exist_ok=True)
     with process_lock(runner.state_dir / "run.lock"):
         return runner.execute()

@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 from uuid import uuid4
 import sys
 
@@ -65,6 +65,44 @@ class Wave(unittest.TestCase):
             for workspace, expected in [(self.root, 0), (self.run, 1)]:
                 self.assertEqual(work.main(["--workspace", str(workspace), "--run-dir", str(directory), "--status"]), expected)
         self.assertEqual(files, {p.name: p.read_bytes() for p in directory.iterdir() if p.is_file()})
+
+    def test_team_member_titles_reach_roots_and_receipts(self):
+        responsibility = "核对\n 账目 " + "复核" * 60
+        profile = {"difficulty": "routine"}
+        self.plan["tasks"][0].update(title=responsibility, profile=profile)
+        self.plan["tasks"][1]["goal"] = responsibility
+        directory = self.run / "named-wave"
+        roots = [uuid4().hex, uuid4().hex]
+
+        def answer(prompts, timeout, schema):
+            if schema == work.REVIEW:
+                reply = {"approved": True, "reason": "independently checked"}
+            else:
+                reply = {"outcome": "satisfied", "summary": "checked existing work", "edits": []}
+            return {thread_id: json.dumps(reply) for thread_id in prompts}
+
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(self.plan))), \
+                patch.object(work, "PeerRPC") as transport, redirect_stdout(io.StringIO()) as output:
+            rpc = transport.return_value.__enter__.return_value
+            rpc.start_root.side_effect = roots
+            rpc.profiles = {}
+            rpc.run_turns.side_effect = answer
+            exit_code = work.main(["--workspace", str(self.root), "--run-dir", str(directory), "--plan", "-"])
+
+        self.assertEqual(exit_code, 0, output.getvalue())
+        self.assertIs(transport.call_args.kwargs["team_members"], True)
+        workers = work.load(directory / "result.json")["workers"]
+        self.assertEqual(work.load(directory / "progress.json")["workers"], workers)
+        self.assertEqual([worker["thread_id"] for worker in workers], roots)
+        self.assertEqual([worker["reviewer_thread_id"] for worker in workers], roots[::-1])
+        titles = [worker["title"] for worker in workers]
+        for title, task in zip(titles, self.plan["tasks"]):
+            self.assertTrue(title.startswith(f"{self.root.name} · 核对 账目 "))
+            self.assertTrue(title.endswith(f"… [{task['id']}]"))
+            self.assertLessEqual(len(title), 120)
+            self.assertNotIn("\n", title)
+        self.assertEqual(rpc.start_root.call_args_list,
+                         [call(profile=profile, title=titles[0]), call(profile=None, title=titles[1])])
 
     def settle(self, j):
         return work.settle(self.root, self.run, j)
@@ -208,7 +246,7 @@ class Wave(unittest.TestCase):
 
     def test_review_refusal_no_write(self):
         class MockRPC:
-            def start_root(self):
+            def start_root(self, profile=None, title=None):
                 return uuid4().hex
             def run_turns(self, prompts, timeout, schema):
                 if schema == work.REVIEW:
@@ -216,7 +254,8 @@ class Wave(unittest.TestCase):
                 return {r: json.dumps({"outcome":"satisfied", "summary":"proposal", "edits":[]}) for r in prompts}
         result = {}
         with self.assertRaisesRegex(ValueError, "require real evidence"):
-            work.collaborate(MockRPC(), self.plan, self.before, self.run, time.monotonic()+5, result)
+            work.collaborate(MockRPC(), self.plan, self.before, self.run, time.monotonic()+5, result,
+                             project=self.root.name)
         self.assertEqual(2, len(result["workers"]))
         self.assertTrue(all(w["thread_id"] != w["reviewer_thread_id"] for w in result["workers"]))
         self.assertFalse(self.b.exists())

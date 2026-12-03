@@ -104,8 +104,14 @@ def normalize(plan, base):
         if not ready:
             raise ValueError("Cycle in route dependencies")
         ordered.extend(pending.pop(rid) for rid in ready)
-    participants = [{"alias": alias, **({"profile": options(peer["profile"])} if "profile" in peer else {})}
-                    for alias, peer in zip(aliases, peers)]
+    participants = []
+    for alias, peer in zip(aliases, peers):
+        participant = {"alias": alias}
+        if "profile" in peer:
+            participant["profile"] = options(peer["profile"])
+        if peer.get("title") is not None:
+            participant["title"] = nonempty(peer["title"], "peer title")
+        participants.append(participant)
     return {"goal": nonempty(plan.get("goal"), "goal"), "acceptance": nonempty(plan.get("acceptance"), "acceptance"),
             "cwd": str(cwd), "peers": participants, "routes": ordered}
 
@@ -165,7 +171,7 @@ def structured_turn(rpc, root, marker, prompt, schema, validate, remaining, look
     raise ValueError(correction)
 
 
-def create_plan(rpc, request, directory, remaining):
+def create_plan(rpc, request, directory, remaining, *, name_root=False):
     count = request.get("route_count")
     split = f"Use exactly {count} routes." if count else "Use the smallest useful set of routes, usually 2 to 5."
     prompt = ("Plan this requested collaboration in the language of the goal. "
@@ -192,7 +198,11 @@ def create_plan(rpc, request, directory, remaining):
             pass  # The service did not persist this planner before its first turn.
     recovered = bool(planner)
     if not planner:
-        planner = rpc.start_root()
+        root_options = {}
+        if name_root:
+            from auto_run import research_title
+            root_options["title"] = research_title(request["cwd"], "调研规划", request["goal"])
+        planner = rpc.start_root(**root_options)
         write_json(peer_path, {"thread": planner})
     return structured_turn(rpc, planner, "plan-" + directory.name, prompt, PLAN_SCHEMA, validate, remaining, recovered)
 
@@ -318,8 +328,11 @@ def snapshot(directory):
 def execute(request, directory, paths, deadline, remaining):
     from peer_rpc import PeerRPC, PeerRPCError
     from auto_run import run
+    # Runs recorded before the opt-in used the isolated transport.
+    team_members = request.get("team_members") is True
     for attempt in (1, 2):
-        transport = PeerRPC(Path(request["cwd"]), worker_profile=request.get("worker_profile"))
+        transport = PeerRPC(Path(request["cwd"]), worker_profile=request.get("worker_profile"),
+                            team_members=team_members)
         transport.deadline = deadline
         try:
             with transport as rpc:
@@ -328,10 +341,12 @@ def execute(request, directory, paths, deadline, remaining):
                     plan = load(plan_path)
                 else:
                     write_json(directory / "progress.json", {"status": "planning", **paths})
-                    plan = request.get("plan") or create_plan(rpc, request, directory, remaining)
+                    plan = request.get("plan") or create_plan(
+                        rpc, request, directory, remaining, name_root=team_members,
+                    )
                     write_json(plan_path, plan)
                 write_json(directory / "progress.json", {"status": "running", **paths})
-                result = run(plan, directory, rpc, timeout_seconds=remaining())
+                result = run(plan, directory, rpc, timeout_seconds=remaining(), name_roots=team_members)
                 for peer in result.get("peers", []):
                     if peer["thread_id"] in rpc.profiles:
                         peer["profile"] = rpc.profiles[peer["thread_id"]]
@@ -350,7 +365,8 @@ def execute(request, directory, paths, deadline, remaining):
         write_json(directory / "progress.json", {"status": "reconnecting", **paths})
 
 
-def main(argv=None):
+def main(argv=None, *, team_members=False):
+    """Keep the imported DSH research entry isolated; the V1 CLI opts in below."""
     args = arguments(argv)
     directory = None
     deadline = time.monotonic() + args.timeout
@@ -393,6 +409,7 @@ def main(argv=None):
                     for peer, value in zip(request["peers"], profiles):
                         peer["profile"] = options(value)
             request["worker_profile"] = options(profile)
+            request["team_members"] = team_members
             codex_root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
             parent = (args.runs_root or codex_root / "coordination-runs").resolve()
             parent.mkdir(parents=True, exist_ok=True)
@@ -431,6 +448,6 @@ def main(argv=None):
 if __name__ == "__main__":
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
-    code, payload = main()
+    code, payload = main(team_members=True)
     print(json.dumps(payload, ensure_ascii=False))
     sys.exit(code)

@@ -11,7 +11,7 @@
   "cwd": ".",
   "goal": "根据本项目的需求和测量值选择方案。",
   "acceptance": "引用原始文件并交代采用或排除的原因。",
-  "peers": [{"alias": "a"}, {"alias": "b"}],
+  "peers": [{"alias": "a", "title": "测量数据核算"}, {"alias": "b", "title": "需求条件核验"}],
   "routes": [
     {"id": "samples", "question": "测量数据支持哪些候选？", "deliverable": "可重算的指标", "acceptance": "列出文件及计算依据"},
     {"id": "criteria", "question": "原始需求给出了哪些硬性条件？", "deliverable": "条件清单", "acceptance": "每项引用来源"},

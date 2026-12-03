@@ -58,6 +58,8 @@ def parse_plan(data):
                 raise ValueError(f"Overlapping file assignment: {rel}")
             seen_files.add(key)
         row = {"id": label, "goal": purpose, "files": files}
+        if "title" in task:
+            row["title"] = nonempty(task["title"], "task title")
         if role == "check":
             row["role"] = role
         if "profile" in task:
@@ -155,17 +157,29 @@ def review_prompt(plan, task, proposal, adjacent):
                      ensure_ascii=False))
 
 
-def collaborate(rpc, plan, before, directory, deadline, result):
+def worker_title(project, task):
+    project = " ".join(project.split())[:32].rstrip() or "项目"
+    purpose = " ".join(task.get("title", task["goal"]).split())
+    prefix = f"{project} · "
+    suffix = f" [{task['id']}]"
+    available = 120 - len(prefix) - len(suffix)
+    if len(purpose) > available:
+        purpose = purpose[:available - 1].rstrip() + "…"
+    return f"{prefix}{purpose}{suffix}"
+
+
+def collaborate(rpc, plan, before, directory, deadline, result, *, project):
     tasks = plan["tasks"]
     ids = [task["id"] for task in tasks]
     roots = {}
     result["workers"] = []
     for task in tasks:
-        tid = rpc.start_root(profile=task["profile"]) if "profile" in task else rpc.start_root()
+        title = worker_title(project, task)
+        tid = rpc.start_root(profile=task.get("profile"), title=title)
         if tid in roots.values():
             raise ValueError("Codex returned duplicate worker roots")
         roots[task["id"]] = tid
-        worker = {"task": task["id"], "role": task.get("role", "edit"), "thread_id": tid}
+        worker = {"task": task["id"], "role": task.get("role", "edit"), "thread_id": tid, "title": title}
         if tid in getattr(rpc, "profiles", {}):
             worker["profile"] = rpc.profiles[tid]
         result["workers"].append(worker)
@@ -178,7 +192,7 @@ def collaborate(rpc, plan, before, directory, deadline, result):
     feedback, proposals, changes = {}, {}, {}
     for round_number in (1, 2):
         pending = [label for label in ids if label not in proposals]
-        prompts = {roots[label]: author_prompt(plan, by_id[label], before, feedback.get(label, ""))
+        prompts = {roots[label]: worker_title(project, by_id[label]) + "\n" + author_prompt(plan, by_id[label], before, feedback.get(label, ""))
                    for label in pending}
         replies = rpc.run_turns(prompts, max(0, deadline - time.monotonic()), PROPOSAL)
         for label in pending:
@@ -292,8 +306,8 @@ def run(args, root, directory, result):
         deadline = time.monotonic() + args.timeout
         profile = dict(plan["profile"])
         profile.update({k: getattr(args, k) for k in ("model", "effort", "difficulty") if getattr(args, k, None)})
-        with PeerRPC(root, codex=args.codex, worker_profile=profile, deadline=deadline) as rpc:
-            updated = collaborate(rpc, plan, before, directory, deadline, result)
+        with PeerRPC(root, codex=args.codex, worker_profile=profile, deadline=deadline, team_members=True) as rpc:
+            updated = collaborate(rpc, plan, before, directory, deadline, result, project=root.name or root.anchor)
         result["changed_files"] = [{"path": rel, "before_sha256": sha(before[rel]), "after_sha256": sha(data)}
                                    for rel, data in updated.items()]
         result["status"] = "reviewed"
