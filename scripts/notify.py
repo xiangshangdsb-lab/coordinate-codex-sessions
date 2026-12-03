@@ -78,7 +78,7 @@ def queue_message(args, message):
     )
     prompt = (
         "Codex collaboration notification. If you are a participant in this board, use "
-        "$coordinate-codex-sessions to read your inbox, acknowledge this message after "
+        "$codex-team to read your inbox, acknowledge this message after "
         "reading it, and continue the agreed work. Check your registered thread identity. "
         "Board coordinates: " + envelope
     )

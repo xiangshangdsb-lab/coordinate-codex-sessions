@@ -190,7 +190,7 @@ def main():
         result.update(workspace=str(project), record_dir=str(record), status="running")
         write_json(record / "session.json", result)
         print(str(record), file=sys.stderr, flush=True)
-        prompt = "/coordinate-codex-sessions " + goal.strip()
+        prompt = "/dsh-codex-task " + goal.strip()
         deadline = time.monotonic() + args.timeout
         observation = invoke(executable, install, project, runs, prompt, args.account, args.timeout)
         if (not args.account and observation.get("error_code") == "MISSING_CREDENTIAL"

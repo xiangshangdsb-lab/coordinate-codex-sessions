@@ -1,12 +1,12 @@
 你好 欢迎你使用我的第一个skill 我认为它还算不错 
-# Codex 会话协同
+# Codex Team 与 DSH-Codex Task
 
 这个仓库维护两个可分别安装的版本。
 
 | 版本 | 在哪里给目标 | 谁负责交付 | 安装包 |
 | --- | --- | --- | --- |
-| **第一版 · Codex 多会话协同** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [V1 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v1.2.1/dist/v1.2.1/coordinate-codex-sessions.zip) |
-| **第二版 · DSH 指挥 Codex** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [V2 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v2.1.0/dist/v2.1.0/coordinate-codex-sessions.zip) |
+| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [V1 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v1.2.2/dist/v1.2.2/codex-team.zip) |
+| **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [V2 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v2.1.1/dist/v2.1.1/dsh-codex-task.zip) |
 
 两版的新工作会话默认使用 **`gpt-6.2-sol / ultra`**。用户可以指定模型或思考强度，也可以让指挥方按难度选择。在同一批任务中可给不同工作会话分配不同配置。
 
@@ -18,7 +18,7 @@
 
 第一版的 Codex 主聊天先读需求、源码和测试。存在多项可以分别验收的实现职责时，它把目标、文件归属及验收条件交给 `develop.py`，启动 2–8 个独立 Codex 根会话。每位负责人提交具体改动，由另一会话检查。全部通过后，程序核对文件基线并写回，主聊天在原项目运行测试。单项小改和纯问答可以直接处理。[第一版开发分工说明](references/development.md)
 
-第二版也可以使用同样的业务目标。在 DSH 的项目聊天中，DSH 负责分工，使用原生工具 `codex_delegate` 启动工作会话、跟进回执、执行项目测试。[第二版使用说明](references/dsh.md)
+第二版也可以使用同样的业务目标，或通过 `/dsh-codex-task` 显式调用。在 DSH 的项目聊天中，DSH 负责分工，使用原生工具 `codex_delegate` 启动工作会话、跟进回执、执行项目测试。[第二版使用说明](references/dsh.md)
 
 ## 安装
 
@@ -38,7 +38,7 @@ python -X utf8 scripts/install_codex.py
 python -X utf8 scripts/install_dsh.py
 ```
 
-升级可使用对应的新安装包，或在已有源码克隆中执行 `git pull --ff-only`，然后重新运行对应版本的安装器。第一版可用 `python -X utf8 scripts/install_codex.py --remove-routing` 关闭自动派工。已有技能仍可通过 `$coordinate-codex-sessions` 显式调用。[第一版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.2.1) · [第二版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.1.0)
+升级可使用对应的新安装包，或在已有源码克隆中执行 `git pull --ff-only`，然后重新运行对应版本的安装器。第一版可用 `python -X utf8 scripts/install_codex.py --remove-routing` 关闭自动派工。已有技能仍可通过 `$codex-team` 显式调用。[第一版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.2.2) · [第二版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.1.1)
 
 ### 不打开聊天窗口也能派工
 
@@ -63,7 +63,7 @@ python -X utf8 $entry --workspace . --goal '把预约系统修到符合当前营
 
 第一版开发分工支持普通 UTF-8 文本文件，单文件最多 2 MiB，文件系统需支持硬链接。可以给整个任务或某个工作会话指定模型、思考强度，也可以让主聊天按难度选择。`routine` 使用 Sol/medium，`standard` 使用 Sol/ultra，`complex` 使用 Astra/ultra。回执记录每位会话实际使用的配置。[开发模式与运行回执](references/development.md)
 
-只读调研可以直接说「用 `$coordinate-codex-sessions` 分十条路线调查这个问题」。在要分析的项目目录运行下例也能生成协作报告。
+只读调研可以直接说「用 `$codex-team` 分十条路线调查这个问题」。在要分析的项目目录运行下例也能生成协作报告。
 
 ```powershell
 $codexRoot = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }

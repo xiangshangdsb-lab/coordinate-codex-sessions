@@ -1,4 +1,4 @@
-# 用 DSH 指挥 Codex
+# DSH-Codex Task
 
 DSH 负责理解目标、安排分工和验收。它通过原生工具 `codex_delegate` 把任务交给本机 Codex，获取独立会话的回执，在项目中运行用户要求的测试。每轮任务从一条自然语言请求开始。需要安装 Python、能独立工作的 Codex CLI，以及具备可用模型的 DeepSeek Harness；请从具体项目目录启动。
 
@@ -16,7 +16,7 @@ python -X utf8 scripts/install_dsh.py
 
 > 请修好补货系统，让门店能按现行规则生成下周的订货单。
 
-DSH 根据项目资料和交付标准确定任务边界及本批人数。需要指定分工或限制会话数量时，可将约束写在目标里。也可以用 `/coordinate-codex-sessions` 显式调用。
+DSH 根据项目资料和交付标准确定任务边界及本批人数。需要指定分工或限制会话数量时，可将约束写在目标里。也可以用 `/dsh-codex-task` 显式调用。
 
 ## 无界面入口
 
