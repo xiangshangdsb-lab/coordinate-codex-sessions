@@ -5,59 +5,66 @@
 
 | 版本 | 在哪里给目标 | 谁负责交付 | 安装包 |
 | --- | --- | --- | --- |
-| **第一版 · Codex 多会话协同** | 当前 Codex 聊天 | 当前聊天启动独立 Codex 会话，交换证据、交叉复核，并整合成果 | [V1 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v1.1.0/dist/v1.1.0/coordinate-codex-sessions.zip) |
+| **第一版 · Codex 多会话协同** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [V1 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v1.2.0/dist/v1.2.0/coordinate-codex-sessions.zip) |
 | **第二版 · DSH 指挥 Codex** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [V2 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v2.1.0/dist/v2.1.0/coordinate-codex-sessions.zip) |
 
 两版的新工作会话默认使用 **`gpt-6.2-sol / ultra`**。用户可以指定模型或思考强度，也可以让指挥方按难度选择。在同一批任务中可给不同工作会话分配不同配置。
 
-在 DSH 的项目聊天里说这样一句就能开工。
+安装第一版后，在目标项目打开新的 Codex 聊天，可以直接说出这样的业务目标。
 
 > 请把预约系统修到符合现行营业规则，达到可以交付的状态。
 
-DSH 先读项目规则和实现。发现多项可以分别完成、分别验收的工作时，它自行决定如何分工、启动几个会话，并调用原生工具 `codex_delegate`。每个工作会话有自己的持久化 Codex 会话 ID。各会话提交改动并交换复核，协调程序核对文件后写回，DSH 在原项目跑测试。简单问题可以由当前聊天直接处理。
+第一版的 Codex 主聊天先读需求、源码和测试。存在多项可以分别验收的实现职责时，它把目标、文件归属及验收条件交给 `develop.py`，启动 2–8 个独立 Codex 根会话。每位负责人提交具体改动，由另一会话检查。全部通过后，程序核对文件基线并写回，主聊天在原项目运行测试。单项小改和纯问答可以直接处理。[第一版开发分工说明](references/development.md)
+
+第二版也可以使用同样的业务目标。在 DSH 的项目聊天中，DSH 负责分工，使用原生工具 `codex_delegate` 启动工作会话、跟进回执、执行项目测试。[第二版使用说明](references/dsh.md)
 
 ## 安装
 
 两版都需要 Python 和已登录、支持 App Server 动态工具的 Codex CLI。
 
-- **第一版**：将 V1 安装包内的 `coordinate-codex-sessions` 目录解压到 `$CODEX_HOME/skills`（默认 `~/.codex/skills`）。在 Codex 聊天中用 `$coordinate-codex-sessions` 发起协作。
+- **第一版**　解压 V1 安装包，在解压出的技能目录运行 `python -X utf8 scripts/install_codex.py`。安装器将运行文件放入 `$CODEX_HOME/skills/coordinate-codex-sessions`（默认 `~/.codex/skills/coordinate-codex-sessions`），并在当前生效的用户级 Codex 指引中登记自动分工规则。新开的 Codex 主聊天会读取该规则。已有技能目录内也可直接运行此安装器。
 - **第二版**：安装并配置 DeepSeek Harness 后，解压 V2 安装包，在解压出的技能目录运行 `python -X utf8 scripts/install_dsh.py`。随后在 DSH 里选择项目，说出业务目标。
 
-需要从同一份源码安装时，也可以在 PowerShell 执行下列命令。克隆仓库完成第一版安装，最后一行另外安装第二版。
+从源码安装时，克隆仓库并进入源码目录，再执行所需版本的安装命令。
 
 ```powershell
-$codexRoot = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
-$skillsDir = Join-Path $codexRoot 'skills'
-New-Item -ItemType Directory -Force -Path $skillsDir | Out-Null
-$skill = Join-Path $skillsDir 'coordinate-codex-sessions'
-git clone https://github.com/xiangshangdsb-lab/coordinate-codex-sessions.git $skill
-python -X utf8 (Join-Path $skill 'scripts/install_dsh.py')
+git clone https://github.com/xiangshangdsb-lab/coordinate-codex-sessions.git
+cd coordinate-codex-sessions
+# 第一版
+python -X utf8 scripts/install_codex.py
+# 要使用第二版时执行
+python -X utf8 scripts/install_dsh.py
 ```
 
-从旧版升级时可使用对应的新安装包，或在已有的源码克隆中执行 `git pull --ff-only`。第二版升级后再运行 DSH 安装器，以更新桌面聊天的派工规则和工具。[第一版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.1.0) · [第二版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.1.0)
+升级可使用对应的新安装包，或在已有源码克隆中执行 `git pull --ff-only`，然后重新运行对应版本的安装器。第一版可用 `python -X utf8 scripts/install_codex.py --remove-routing` 关闭自动派工。已有技能仍可通过 `$coordinate-codex-sessions` 显式调用。[第一版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.2.0) · [第二版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.1.0)
 
 ### 不打开聊天窗口也能派工
 
 在目标项目目录里运行。只给一个自然语言目标，DSH 会自行调用工作会话。命令返回 DSH 答复和可追溯到每个会话的本地回执。
 
 ```powershell
-python -X utf8 (Join-Path $skill 'scripts/dsh_headless.py') --workspace . --goal '把预约系统修到符合当前营业规则，达到可以交付的状态。'
+$dshRoot = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HOME '.dsh' }
+$entry = Join-Path $dshRoot 'skills/coordinate-codex-sessions/scripts/dsh_headless.py'
+python -X utf8 $entry --workspace . --goal '把预约系统修到符合当前营业规则，达到可以交付的状态。'
 ```
 
 这个入口支持已有 DSH 账户登录和当前 headless 配置的模型。修改模式适用于能分成互不重叠文件的工作，支持普通 UTF-8 文本，单文件上限 2 MiB，文件系统需支持硬链接。原生工具绑定到 DSH 聊天的工作目录。只读会话可发起研究。完整参数、回执位置及中断处理见 [DSH 使用说明](references/dsh.md)。
 
 ## 分工和复核怎样进行
 
-1. **拆分目标。** DSH 开发模式按可独立验收的职责决定每批的 2–8 位负责人，每位负责互不重叠的一组文件。只读调研模式默认使用两个工作会话，从共享任务板认领可执行的路线。
+1. **拆分目标。** 开发模式由第一版的 Codex 主聊天或第二版的 DSH 按可独立验收的职责决定每批的 2–8 位负责人，每位作者负责互不重叠的一组文件。只读调研模式默认使用两个工作会话，从共享任务板认领可执行的路线。
 2. **让证据影响后续决定。** 例如 A 在分析性能，B 在核对服务合约。如果 B 发现考核指标是单次请求上限，A 就需要重新检查基于中位数得出的结论。有依赖的路线会等前置项通过复核再开工。
 3. **由另一位会话验收。** 每条提交都交给其他会话检查。通过后又出现影响结论的新证据，会触发复核。证据冲突仍未解决时，报告会保留争议和阻塞原因。
-4. **保留可复查的结果。** 每次运行有自己的目录。`report.md` 供人阅读，`result.json` 保存逐条证据与复核结果，`board.sqlite3` 保存任务和进度，可用于中断后续跑。
+4. **保留可复查的结果。** 第一版的开发运行保存 `plan.json`、逐轮提案、复核意见以及含会话 ID 和文件哈希的 `result.json`。只读调查另有 `report.md` 和保存任务进度的 `board.sqlite3`。
 
 ## 直接从 Codex 使用
 
-在 Codex 里可以直接说「用 `$coordinate-codex-sessions` 分十条路线调查这个问题」。从终端运行下例也能生成协作报告。
+第一版开发分工支持普通 UTF-8 文本文件，单文件最多 2 MiB，文件系统需支持硬链接。可以给整个任务或某个工作会话指定模型、思考强度，也可以让主聊天按难度选择。`routine` 使用 Sol/medium，`standard` 使用 Sol/ultra，`complex` 使用 Astra/ultra。回执记录每位会话实际使用的配置。[开发模式与运行回执](references/development.md)
+
+只读调研可以直接说「用 `$coordinate-codex-sessions` 分十条路线调查这个问题」。在要分析的项目目录运行下例也能生成协作报告。
 
 ```powershell
+$codexRoot = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
 $entry = Join-Path $codexRoot 'skills/coordinate-codex-sessions/scripts/auto.py'
 python -X utf8 $entry --workspace . --peers 3 --routes 10 --goal '比较十条候选路线，列出每条的依据、适用条件和结论'
 ```
@@ -68,6 +75,7 @@ python -X utf8 $entry --workspace . --peers 3 --routes 10 --goal '比较十条�
 
 | 场景 | Windows 本机实测 |
 | --- | --- |
+| 第一版 · 在全新 Codex CLI 主聊天里只给一个开发目标 | 用户只要求完成电影节放映值班单。Codex 主聊天自行调用第一版，4 个独立根会话并行实现节目修订、拷贝选择、放映计时和影厅冲突，四项均经另一会话批准。原项目 9 项测试从 6 项失败变为全部通过，独立验收另通过 72 组事先冻结的命令行样例。没有使用原生子代理或 DSH。 |
 | 第二版 · 普通 DSH Desktop 聊天，只给一个业务目标 | 用户只要求修好快递柜到件通知。DSH 自行分出收件人、柜格、取件码、保管期限四项，启动四个独立 Codex 会话，查询原任务两次并收到写回回执。每项有另一会话批准。原项目 7 项测试从 4 项失败变为全部通过，额外 70 组命令行输入逐项匹配预期。 |
 | 第一版 · 单独解压 Codex 版运行 | 两个独立工作会话交叉核算库存，得出北仓可用 27 件、南仓 25 件的结果，选出能一次交付 26 件的北仓。 |
 | 工作会话模型和思考强度 | 三个真实 Codex 会话分别按默认值使用 Sol/ultra、按常规难度使用 Sol/medium、按显式设置使用 Astra/high；持久化回合记录与回执一致。 |
@@ -77,4 +85,4 @@ python -X utf8 $entry --workspace . --peers 3 --routes 10 --goal '比较十条�
 | 一方的发现改变另一方的选择 | A 最初按中位数选中 `cache-first`。B 查到合约把 100 ms 限制用于每次请求，A 据此排除峰值 128 ms 的候选，改选峰值 97 ms 的 `streaming`。 |
 | 从调查到实际修复 | 两位工作会话交叉核对预约截止日的定义和实现，发起聊天修改边界判断。原有测试从 1 项失败变为 3/3 通过。 |
 
-仓库中提供 31 项 Python 测试和 5 项 DSH 原生工具测试，覆盖分工选择、模型设置、原文匹配、复核拒绝、并发改动、中断恢复、安装和会话回执。可在仓库根目录运行 `python -m unittest discover -s tests -v` 和 `node --test tests/test_dsh_native.cjs`。原协作引擎另有 37 项回归和 6 项命令行生命周期检查。桌面盲测使用 Windows 的 DSH Desktop（PTC 模式），其他自动入口也分别通过实际任务验证。
+仓库的 Python 测试覆盖分工、模型设置、文件写回、复核拒绝、中断恢复、安装及会话回执。可在仓库根目录运行 `python -m unittest discover -s tests -v`。第二版的原生工具测试可用 `node --test tests/test_dsh_native.cjs` 运行。

@@ -1,0 +1,163 @@
+"""Install the standalone Codex edition and route ordinary development goals to it."""
+
+import argparse
+import codecs
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+
+NAME = "coordinate-codex-sessions"
+SOURCE = Path(__file__).resolve().parents[1]
+FILES = (
+    "SKILL.md", "agents/openai.yaml", "references/automatic.md",
+    "references/development.md", "references/workflow.md", "scripts/auto.py",
+    "scripts/auto_run.py", "scripts/board.py", "scripts/develop.py",
+    "scripts/develop_files.py", "scripts/install_codex.py", "scripts/notify.py",
+    "scripts/peer_files.py", "scripts/peer_rpc.py", "scripts/worker_models.py",
+)
+
+# v1.1.0 was distributed as a ZIP without an install manifest.
+LEGACY = {
+    "SKILL.md": "fb09e3bb706843f2ee0fc212a6758d658e4b0c514fdb8d69a8ecb0eb152f6db5",
+    "agents/openai.yaml": "3223c37a5230cd4e4381e0abfb76aabc92a6577185b6445c599aed21e50199bb",
+    "references/automatic.md": "59f67a569bbc0d72e6e28c7f538231a947ab6074616467928d2fa0f0794b3cbb",
+    "references/workflow.md": "fdbc2777746ccdd9841fdf54ae4d61d30eb44d78bf97a198d528a6995dd830af",
+    "scripts/auto.py": "807a327a587daf861eae132442f64b4cc574a736933479317e073e6e56554c61",
+    "scripts/auto_run.py": "345b3feceb2d6ec75859e2ecc54914c1e8008672727108050872683bedf872c2",
+    "scripts/board.py": "d640568f929b830cb6290140d9d7b657a723730cd223cb951bb32a064f87ce74",
+    "scripts/notify.py": "3041505e316342d252501ee11c5783ef52eb2e5f5f3c6b126fd01777b54a78a4",
+    "scripts/peer_files.py": "fb0115853495949b62096795d3e105e9724439d3dceca79e0d1f405f8bbfae76",
+    "scripts/peer_rpc.py": "72cbc48f33a5df1cfa5bfcb137557d002e4cc57c4047790a0f15524936fa8731",
+    "scripts/worker_models.py": "4b30d681b30782fe10fb817ca2cd92a154130b7c839347dbbaf16ba2f8d629a3",
+}
+BEGIN = "<!-- BEGIN coordinate-codex-sessions V1 -->"
+END = "<!-- END coordinate-codex-sessions V1 -->"
+ROUTING = """## Codex V1 项目开发分工
+
+在直接接收用户开发目标的 Codex 主聊天里，先检查项目的验收条件、源码职责和测试入口。若工作包含可分别验收的实现职责，应由主聊天先读取已安装的 `$coordinate-codex-sessions`，按真实文件和依赖拆分任务，并在首次源码修改前运行该技能的 `scripts/develop.py --workspace . --plan -`。用 UTF-8 输入含 `goal`、`tasks` 的计划，由 2–8 个独立 Codex 根会话分别提交具体改动和复核其他会话的成果。只给业务目标即可启动，主聊天自行决定如何拆分及需要几位作者。
+
+主聊天等到同一运行的写回回执，核对不同作者和复核人的会话 ID、具体改动及批准，再在原项目执行真实测试、检查退出码并交付。一名原生验证子代理可补充检查；独立会话的开发与互审必须经上述 V1 入口实际执行。单项小改、纯问答或用户明确要求单人处理时可直接完成。已受派执行某个具体任务或复核任务的工作会话只完成自己的分工。"""
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read(path):
+    return path.read_bytes() if path.exists() else None
+
+
+def managed(data, include, previous_hash):
+    """Return a new UTF-8 document while retaining all non-managed bytes."""
+    if data is None and not include:
+        return None
+    data = data or b""
+    bom = codecs.BOM_UTF8 if data.startswith(codecs.BOM_UTF8) else b""
+    text = data[len(bom):].decode("utf-8")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    new = (BEGIN + "\n" + ROUTING + "\n" + END).replace("\n", newline)
+    if BEGIN in text or END in text:
+        match = re.search(r"(?ms)^" + re.escape(BEGIN) + r"\r?\n.*?^" + re.escape(END) + r"(?=\r?$)", text)
+        if not match or text.count(BEGIN) != 1 or text.count(END) != 1:
+            raise ValueError("Incomplete or duplicated coordinate-codex-sessions markers in the global guidance.")
+        block = match.group().replace("\r\n", "\n")
+        if block != new.replace("\r\n", "\n") and digest(block.encode()) != previous_hash:
+            raise ValueError("The installed routing block contains local edits; preserve those edits before updating.")
+        start, end = match.span()
+        if include:
+            return bom + (text[:start] + new + text[end:]).encode()
+        # The installer adds both separators and the line ending when it appends a block.
+        if start >= 2 * len(newline) and text[:start].endswith(newline * 2):
+            start -= 2 * len(newline)
+        if text[end:].startswith(newline):
+            end += len(newline)
+        return bom + (text[:start] + text[end:]).encode()
+    if not include:
+        return data
+    return bom + (text + (newline * 2 if text else "") + new + newline).encode()
+
+
+def replace(path, data):
+    if data is None:
+        path.unlink()
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".coordinate-install-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.exists():
+            os.chmod(name, stat.S_IMODE(path.stat().st_mode))
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def install(home, source=SOURCE, remove_routing=False):
+    home = home.expanduser().resolve()
+    target = (home / "skills" / NAME).resolve()
+    manifest = target / ".codex-v1-install.json"
+    original_manifest = read(manifest)
+    record = json.loads(original_manifest) if original_manifest else {}
+    previous = record.get("files", {})
+    changes = []
+    hashes = {}
+    if not remove_routing:
+        for rel in FILES:
+            dest = (target / rel).resolve()
+            dest.relative_to(target)
+            new = (Path(source) / rel).read_bytes()
+            old = read(dest)
+            hashes[rel] = digest(new)
+            if old != new:
+                if old is not None and digest(old) not in (previous.get(rel), LEGACY.get(rel)):
+                    raise ValueError(f"Local edits in {dest}; preserve them before upgrading.")
+                changes.append((dest, old, new))
+    override = home / "AGENTS.override.md"
+    primary = home / "AGENTS.md"
+    documents = {p: read(p) for p in (override, primary)}
+    active = override if (documents[override] or b"").decode("utf-8-sig").strip() else primary
+    # Respect a newly added override on reinstall; leave only one active routing block.
+    for entry, old in documents.items():
+        new = managed(old, not remove_routing and entry == active, record.get("routing"))
+        if old != new:
+            changes.append((entry.resolve(), old, new))
+    if not remove_routing:
+        routing_hash = digest((BEGIN + "\n" + ROUTING + "\n" + END).encode())
+        updated = json.dumps({"files": hashes, "routing": routing_hash}, indent=2).encode() + b"\n"
+        if updated != original_manifest:
+            changes.append((manifest, original_manifest, updated))
+    written = []
+    try:
+        for path, old, new in changes:
+            if read(path) != old:
+                raise ValueError(f"File changed during installation: {path}")
+            replace(path, new)
+            written.append((path, old, new))
+    except BaseException:
+        for path, old, new in reversed(written):
+            if read(path) == new:
+                replace(path, old)
+        raise
+    return {"skill": str(target), "guidance": str(active), "routing": "removed" if remove_routing else "installed"}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--codex-home", type=Path, default=Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex"))
+    parser.add_argument("--remove-routing", action="store_true", help="Remove the global guidance and retain the installed skill")
+    args = parser.parse_args()
+    try:
+        print(json.dumps(install(args.codex_home, remove_routing=args.remove_routing), ensure_ascii=False))
+    except (OSError, ValueError) as error:
+        parser.exit(1, f"{error}\n")
+
+
+if __name__ == "__main__":
+    main()
