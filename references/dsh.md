@@ -52,4 +52,8 @@ dsh --profile headless --patch "/path/to/installed-skill/integrations/dsh/native
 - **查询。** DSH 在同一聊天中传入 `run_id` 追踪已发出的工作。运行记录按 DSH 聊天隔离，包含 Codex 会话标识和最终结果。工具的项目范围取自 DSH 自身的会话策略。在只读聊天中可使用调研模式。
 - **环境。** 关闭界面或结束一次轮询可能会留下已启动的有时限工作。在同一 DSH 聊天中查询原 `run_id` 可以核对最终回执。模型服务失联、未登录、项目访问被拒或测试环境缺失时，结果会标注失败或尚未验收的部分。
 
-无界面入口将 `session.json` 写入本轮记录目录。`delegation_verified` 表示已经核对 DSH 工具调用和独立会话回执。对代码修改，`verification: recorded_project_checks_passed` 表示最后一批改动写回后，识别到了 DSH 在 shell 中实际执行的检查及成功退出码；`no_project_test_exit_recorded` 表示缺少可机器核验的测试退出码。项目的详细检查结果保留在 DSH 答复中。开发运行的私有目录包含源文件改动前后的内容，可据此复查或恢复。
+无界面入口将 `session.json` 写入本轮记录目录。`delegation_verified` 表示已经核对 DSH 工具调用和独立会话回执。对代码修改，`verification: recorded_project_checks_passed` 表示在最后一批写回后，匹配到了 `dsh_check.py` 在项目工作区直接启动的检查及其成功退出码。每项验收使用单独的 `python -X utf8 '<已安装技能目录>/scripts/dsh_check.py' -- EXECUTABLE ARG` 调用。缺少匹配回执时记录 `no_project_test_exit_recorded`。管道或重定向运行的输出可供人工判断，不能据此确认测试成功。
+
+派工时用 `tasks[].read_files` 声明正式复核依赖的关键项目文件。它们在本批次保持原样。审批记录绑定候选、基线以及批准写入的文件哈希。开发运行的私有目录保留源文件改动前后内容。写入或冷恢复发现依赖变化时，先核对运行记录和现有工作，再按当前工作区发起复核。
+
+安装发现并发变化时保留本地版本。若终端被强制关闭或未能完成收尾，下一次安装会给出 `.coordinate-v2-install-pending/operations.jsonl` 的诊断路径。记录列出操作文件和备份位置。保留记录及备份，确认前次安装进程已结束后核对实际文件，再处理残留和重试。

@@ -9,8 +9,9 @@ import time
 from uuid import uuid4
 
 from auto import identifier, load, nonempty, run_lock, write_json
-from develop_files import (as_text, decode, edited, encode, install_one, local_name,
-                            read_bytes, rollback_one, sha, target, transaction_file)
+from develop_files import (as_text, baseline_read, cleanup_one, decode, edited, encode, install_one,
+                           local_name, rollback_one, sha, snapshot, transaction_scope, verify_after)
+from peer_files import bind_workspace
 from peer_rpc import MissingPeerAnswers, PeerRPC, PeerRPCError
 from worker_models import V1_PRESETS, options
 
@@ -58,6 +59,13 @@ def parse_plan(data):
                 raise ValueError(f"Overlapping file assignment: {rel}")
             seen_files.add(key)
         row = {"id": label, "goal": purpose, "files": files}
+        if "read_files" in task:
+            read_files = task["read_files"]
+            if not isinstance(read_files, list) or len(read_files) > 32:
+                raise ValueError(f"{label} must declare up to 32 read dependencies")
+            for rel in read_files:
+                local_name(rel)
+            row["read_files"] = list(dict.fromkeys(read_files))
         if "title" in task:
             row["title"] = nonempty(task["title"], "task title")
         if role == "check":
@@ -70,15 +78,23 @@ def parse_plan(data):
     return {"goal": goal, "tasks": parsed, "profile": options(data.get("profile", {}), presets=V1_PRESETS)}
 
 
-def freeze(root, directory, plan):
+def freeze(root, directory, plan, *, workspace=None, bindings=None):
+    if workspace is None:
+        workspace = bind_workspace(root)
     before = {}
+    writable = {rel for task in plan["tasks"] for rel in task["files"]}
     for task in plan["tasks"]:
-        for rel in task["files"]:
-            path = target(root, rel)
+        for rel in (*task["files"], *task.get("read_files", ())):
+            if rel in before:
+                continue
+            path = workspace.path / rel
             if path == directory or directory in path.parents:
                 raise ValueError("The run directory cannot be a source of edits")
-            data = read_bytes(path)
-            as_text(data)
+            data, binding = snapshot(workspace, rel)
+            if rel in writable:
+                as_text(data)
+            if bindings is not None:
+                bindings[rel] = binding
             before[rel] = data
     return before
 
@@ -109,30 +125,34 @@ def draft(task, proposal, before):
     return changes
 
 
-def author_prompt(plan, task, before, feedback):
-    inputs = {rel: sha(before[rel]) for rel in task["files"]}
+def author_prompt(plan, task, before, feedback, scratch):
+    inputs = {rel: sha(before[rel]) for rel in (*task["files"], *task.get("read_files", ()))}
     contract = (
         "Return only outcome, summary and edits. Use outcome=blocked for critical gaps. "
         "In summary, briefly record any actual assistant roles and observed handles, what you verified, "
         "and what remains unresolved. Include only confirmed links and distinguish tests run from pending checks.\n"
     )
     if task.get("role") == "check":
-        return ("Inspect the actual rules and existing checks for your independent read-only assignment. "
+        return ("Inspect the actual rules and existing checks for your independent verification assignment. "
                 "Supply a concrete test oracle and boundary cases for the implementation owner, citing project "
                 "evidence. Return outcome=satisfied and edits=[] when your verification assignment is complete. "
                 "You will also cross-review an actual proposal. "
                 + contract
-                + json.dumps({"team_plan": plan, "assignment": task, "feedback": feedback}, ensure_ascii=False))
+                + json.dumps({"team_plan": plan, "assignment": task, "feedback": feedback,
+                              "scratch_directory": str(scratch)}, ensure_ascii=False))
     return (
         "Implement your assigned task with precise text edits. "
-        "Inspect the actual workspace files and existing test conventions using workspace_read/list. "
+        "Inspect the actual project using your host tools. Copy files to your private scratch directory "
+        "when writing draft code or running checks that modify files. Leave shared project paths untouched "
+        "until the coordinator applies the independently approved proposal. Treat declared read_files "
+        "as review inputs. Tell the coordinator if a required dependency is missing from that list. "
         "Return ordered {path, before, after} replacements using exact unique unchanged context, "
         "or before=\"\" for a new or empty file. The coordinator applies these edits after another root reviews them. "
-        "Do not delete files or edit files assigned to others. Preserve existing user work. "
+        "Keep all scratch writes within your assignment. Preserve existing user work. "
         "If the request is already satisfied, cite specific evidence and return outcome=satisfied. "
         + contract
         + json.dumps({"team_plan": plan, "your_assignment": task, "baseline_sha256": inputs,
-                      "review_feedback": feedback}, ensure_ascii=False))
+                      "review_feedback": feedback, "scratch_directory": str(scratch)}, ensure_ascii=False))
 
 
 def adjacent_proposals(label, proposals):
@@ -151,17 +171,20 @@ def adjacent_proposals(label, proposals):
     return context
 
 
-def review_prompt(plan, task, proposal, adjacent):
+def review_prompt(plan, task, proposal, adjacent, snapshot, scratch):
     return (
         "As a different independent root, verify the worker's proposal and own the verdict. "
-        "Read relevant source and tests via workspace_read/list. Compare every replacement to the original "
-        "and check semantics, scope and shared contracts against the actual neighbor proposals. "
+        "Read relevant source, declared read_files and tests using your host tools. "
+        "Use your private scratch directory for any written files or tests that modify files. "
+        "Compare each replacement to the original. Check behavior, scope and shared contracts "
+        "against the candidate snapshot and the neighbor proposals. "
         "Withhold approval and name the missing evidence if a truncated proposal or another gap prevents verification. "
         "Approve only when the static candidate resolves the goal. A satisfied result needs concrete project evidence. "
         "For role=check, assess the independent contract or test oracle. The coordinator runs runtime tests. "
         "Return only approved and reason. In reason, give the basis for the verdict, actual assistant roles and "
         "observed handles if used, what you verified and any unresolved items. Include only confirmed links.\n"
-        + json.dumps({"team_plan": plan, "review_assignment": task, "proposal": proposal, "neighbors": adjacent},
+        + json.dumps({"team_plan": plan, "review_assignment": task, "proposal": proposal, "neighbors": adjacent,
+                      "snapshot": snapshot, "scratch_directory": str(scratch)},
                      ensure_ascii=False))
 
 
@@ -180,8 +203,11 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
     tasks = plan["tasks"]
     ids = [task["id"] for task in tasks]
     roots = {}
+    scratch = {}
     result["workers"] = []
     for task in tasks:
+        scratch[task["id"]] = directory / "drafts" / task["id"]
+        scratch[task["id"]].mkdir(mode=0o700, parents=True, exist_ok=False)
         title = worker_title(project, task)
         tid = rpc.start_root(profile=task.get("profile"), title=title)
         if tid in roots.values():
@@ -190,6 +216,9 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
         worker = {"task": task["id"], "role": task.get("role", "edit"), "thread_id": tid, "title": title}
         if tid in getattr(rpc, "profiles", {}):
             worker["profile"] = rpc.profiles[tid]
+        permissions = getattr(rpc, "permissions", {})
+        if isinstance(permissions, dict) and tid in permissions:
+            worker["host_permissions"] = permissions[tid]
         result["workers"].append(worker)
         write_json(directory / "progress.json", result)
     for i, worker in enumerate(result["workers"]):
@@ -200,11 +229,21 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
     feedback, proposals, changes = {}, {}, {}
     for round_number in (1, 2):
         pending = [label for label in ids if label not in proposals]
-        prompts = {roots[label]: worker_title(project, by_id[label]) + "\n" + author_prompt(plan, by_id[label], before, feedback.get(label, ""))
+        prompts = {roots[label]: worker_title(project, by_id[label]) + "\n" + author_prompt(
+                       plan, by_id[label], before, feedback.get(label, ""), scratch[label])
                    for label in pending}
-        replies = rpc.run_turns(prompts, max(0, deadline - time.monotonic()), PROPOSAL)
+        try:
+            replies = rpc.run_turns(prompts, max(0, deadline - time.monotonic()), PROPOSAL)
+        except MissingPeerAnswers as exc:
+            replies = exc.replies
+        except PeerRPCError as exc:
+            if getattr(exc, "completed_replies", None):
+                write_json(directory / f"partial-authors-{round_number}.json", exc.completed_replies)
+            raise
         for label in pending:
             try:
+                if roots[label] not in replies:
+                    raise ValueError("Author completed without a final response")
                 answer = json.loads(replies[roots[label]])
                 if not isinstance(answer, dict):
                     raise ValueError("Worker must return a JSON object")
@@ -217,8 +256,12 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
             continue
         # A revision can invalidate an earlier approval across a module boundary.
         # Review the entire new candidate set, including unchanged proposals.
+        updated = {rel: data for label in ids for rel, data in changes[label].items()}
+        snapshot = review_snapshot(before, updated)
         prompts = {label: review_prompt(plan, by_id[label], proposals[label],
-                                        adjacent_proposals(label, proposals)) for label in ids}
+                                        adjacent_proposals(label, proposals), snapshot,
+                                        scratch[ids[(i + 1) % len(ids)]])
+                   for i, label in enumerate(ids)}
         evidence = {}
         pending_reviews = ids
         for _ in range(2):
@@ -228,6 +271,10 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
                     max(0, deadline - time.monotonic()), REVIEW)
             except MissingPeerAnswers as exc:
                 verdicts = exc.replies
+            except PeerRPCError as exc:
+                if getattr(exc, "completed_replies", None):
+                    write_json(directory / f"partial-reviews-{round_number}.json", exc.completed_replies)
+                raise
             malformed = {}
             for label in pending_reviews:
                 reviewer = reviewers[label]
@@ -247,7 +294,8 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
                     continue
                 answer = proposals[label]
                 evidence[label] = {"summary": answer["summary"], "outcome": answer["outcome"],
-                                   "review": reason, "round": round_number, "approved": verdict["approved"]}
+                                   "review": reason, "round": round_number, "approved": verdict["approved"],
+                                   "candidate_sha256": snapshot["candidate_sha256"]}
             if not malformed:
                 break
             pending_reviews = list(malformed)
@@ -261,42 +309,83 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
                 feedback[label] = row["review"]
                 del proposals[label]
         if len(proposals) == len(tasks):
-            return {rel: data for label in ids for rel, data in changes[label].items()}
+            return updated
     raise ValueError("Unresolved assignments: " + json.dumps(
         {label: feedback.get(label, "Missing independent approval") for label in ids if label not in proposals},
         ensure_ascii=False))
 
 
+def review_snapshot(before, changes):
+    fingerprints = {rel: sha(data) for rel, data in before.items()}
+    return snapshot_fingerprints(fingerprints, {rel: sha(data) for rel, data in changes.items()})
+
+
+def snapshot_fingerprints(baseline, changed):
+    snapshot = {"baseline_sha256": baseline, "changed_sha256": changed}
+    content = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return {**snapshot, "candidate_sha256": sha(content)}
+
+
 def check_baseline(root, baseline, message):
     for rel, fingerprint in baseline.items():
-        if sha(read_bytes(target(root, rel))) != fingerprint:
+        if sha(baseline_read(root, rel)) != fingerprint:
             raise ValueError(f"{message}: {rel}")
 
 
 def settle(root, directory, journal):
     state_file = directory / "transaction.json"
+    with transaction_scope(root, journal, lambda: write_json(state_file, journal)):
+        settle_files(root, directory, state_file, journal)
+
+
+def check_approvals(directory, journal):
+    if "candidate_sha256" not in journal:
+        return
+    candidate = snapshot_fingerprints(journal["baseline"], {
+        change["path"]: sha(decode(change["after"])) for change in journal["changes"]
+    })["candidate_sha256"]
+    if journal["candidate_sha256"] != candidate:
+        raise ValueError("The journal candidate no longer matches the independently reviewed snapshot")
+    receipt = load(directory / "progress.json")
+    approvals = receipt["evidence"]
+    workers = receipt["workers"]
+    roots = {worker["thread_id"] for worker in workers}
+    if len(roots) != len(workers) or len(roots) < 2 or set(approvals) != {worker["task"] for worker in workers}:
+        raise ValueError("The journal has no complete independent review receipt")
+    for worker in workers:
+        reviewer = worker["reviewer_thread_id"]
+        row = approvals[worker["task"]]
+        if (reviewer not in roots or reviewer == worker["thread_id"] or row["approved"] is not True
+                or row["candidate_sha256"] != candidate or row["round"] not in (1, 2)
+                or load(directory / f"reviews-{row['round']}.json")[worker["task"]] != row):
+            raise ValueError(f"The independent approval does not match the current candidate: {worker['task']}")
+
+
+def settle_files(root, directory, state_file, journal):
     changes = journal["changes"]
     changed_paths = {change["path"] for change in changes}
     baseline_only = {rel: fingerprint for rel, fingerprint in journal["baseline"].items()
                      if rel not in changed_paths}
     if journal["phase"] == "reviewed":
+        check_approvals(directory, journal)
         check_baseline(root, journal["baseline"], "Changed since dispatch")
         journal["phase"] = "applying"
         write_json(state_file, journal)
     if journal["phase"] == "applying":
         try:
+            check_approvals(directory, journal)
+            check_baseline(root, baseline_only, "Changed since dispatch")
             for i, change in enumerate(changes):
                 if i >= journal["attempted"]:
                     journal["attempted"] = i + 1
                     write_json(state_file, journal)
                 install_one(root, change["path"], decode(change["before"]), decode(change["after"]), change["nonce"])
             for change in changes:
-                if read_bytes(target(root, change["path"], change["nonce"])) != decode(change["after"]):
-                    raise ValueError(f"Subsequent concurrent change in {change['path']}")
+                verify_after(root, change)
             check_baseline(root, baseline_only, "Subsequent concurrent change in assigned file")
             journal["phase"] = "committed"
             write_json(state_file, journal)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, KeyError, TypeError) as exc:
             journal.update(phase="rolling_back", error=str(exc))
             write_json(state_file, journal)
     if journal["phase"] == "rolling_back":
@@ -312,21 +401,14 @@ def settle(root, directory, journal):
         write_json(state_file, journal)
     if journal["phase"] != "committed":
         raise ValueError(f"Edits were rolled back: {journal.get('error', 'incomplete transaction')}")
+    check_approvals(directory, journal)
     for change in changes:
-        path = target(root, change["path"], change["nonce"])
-        backup = transaction_file(path, change["nonce"], ".original")
-        stage = transaction_file(path, change["nonce"], ".stage")
-        if backup.exists():
-            if read_bytes(backup) != decode(change["before"]):
-                raise ValueError(f"Concurrent edits retained in backup {backup}")
-            backup.unlink()
-        if stage.exists():
-            if read_bytes(stage) != decode(change["after"]) and (not path.exists() or not stage.samefile(path)):
-                raise ValueError(f"Concurrent edits retained in stage {stage}")
-            stage.unlink()
+        verify_after(root, change)
+    check_baseline(root, baseline_only, "Committed file has since changed")
     for change in changes:
-        if read_bytes(target(root, change["path"])) != decode(change["after"]):
-            raise ValueError(f"Committed file has since changed: {change['path']}")
+        cleanup_one(root, change)
+    for change in changes:
+        verify_after(root, change)
     check_baseline(root, baseline_only, "Committed file has since changed")
 
 
@@ -345,19 +427,32 @@ def run(args, root, directory, result):
         else:
             plan = parse_plan(load(args.plan))
         write_json(directory / "plan.json", plan)
-        before = freeze(root, directory, plan)
+        workspace = bind_workspace(root)
+        bindings = {}
+        before = freeze(root, directory, plan, workspace=workspace, bindings=bindings)
         result.update(status="working", goal=plan["goal"], workspace=str(root))
         write_json(directory / "progress.json", result)
         deadline = time.monotonic() + args.timeout
         profile = dict(plan["profile"])
         profile.update({k: getattr(args, k) for k in ("model", "effort", "difficulty") if getattr(args, k, None)})
-        with PeerRPC(root, codex=args.codex, worker_profile=profile, deadline=deadline, team_members=True) as rpc:
-            updated = collaborate(rpc, plan, before, directory, deadline, result, project=root.name or root.anchor)
+        with PeerRPC(root, codex=args.codex, worker_profile=profile, deadline=deadline,
+                     team_members=True, workspace=workspace) as rpc:
+            try:
+                updated = collaborate(rpc, plan, before, directory, deadline, result, project=root.name or root.anchor)
+            finally:
+                title_errors = getattr(rpc, "title_errors", {})
+                if isinstance(title_errors, dict) and title_errors:
+                    result["pending_titles"] = dict(title_errors)
+                requests = getattr(rpc, "approval_requests", {})
+                if isinstance(requests, dict) and requests:
+                    result["interactive_server_requests"] = dict(requests)
         result["changed_files"] = [{"path": rel, "before_sha256": sha(before[rel]), "after_sha256": sha(data)}
                                    for rel, data in updated.items()]
         result["status"] = "reviewed"
         write_json(directory / "progress.json", result)
         journal = {"phase": "reviewed", "attempted": 0, "workspace": str(root),
+                   "candidate_sha256": review_snapshot(before, updated)["candidate_sha256"],
+                   "workspace_identity": workspace.root, "bindings": bindings,
                    "baseline": {rel: sha(data) for rel, data in before.items()},
                    "changes": [{"path": rel, "before": encode(before[rel]), "after": encode(data),
                                 "nonce": uuid4().hex} for rel, data in updated.items()]}

@@ -1,4 +1,5 @@
 import codecs
+import hashlib
 from contextlib import redirect_stdout
 import io
 import json
@@ -14,6 +15,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import dsh_work as work
 import dsh_work_files as fs
+from peer_files import WorkspaceDirectory
 
 
 class Wave(unittest.TestCase):
@@ -144,12 +146,12 @@ class Wave(unittest.TestCase):
 
     def test_user_content_changed_mid_rename(self):
         j = self.transaction()
-        rename = os.rename
-        def rename_race(src, dest):
-            if Path(src) == self.a:
+        rename = WorkspaceDirectory.rename
+        def rename_race(directory, src, dest, expected):
+            if src == self.a.name:
                 self.a.write_bytes(b"unsaved editor")
-            rename(src, dest)
-        with patch.object(fs.os, "rename", side_effect=rename_race), self.assertRaisesRegex(ValueError, "rolled back"):
+            rename(directory, src, dest, expected)
+        with patch.object(WorkspaceDirectory, "rename", rename_race), self.assertRaisesRegex(ValueError, "rolled back"):
             self.settle(j)
         self.assertEqual(b"unsaved editor", self.a.read_bytes())
         self.assertFalse(self.b.exists())
@@ -213,6 +215,89 @@ class Wave(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "since changed"):
             self.settle(j)
         self.assertEqual(b"user change", self.b.read_bytes())
+
+    def test_post_write_rechecks_baseline_only_and_rolls_back_owned_changes(self):
+        journal = self.transaction()
+        journal["changes"].pop()
+        self.b.write_bytes(b"read-only input")
+        journal["baseline"]["new.txt"] = fs.sha(self.b.read_bytes())
+        original = fs.install_one
+
+        def concurrent_edit(*args):
+            original(*args)
+            self.b.write_bytes(b"changed by editor")
+
+        with patch.object(work, "install_one", side_effect=concurrent_edit):
+            with self.assertRaisesRegex(ValueError, "new.txt"):
+                self.settle(journal)
+        self.assertEqual(journal["phase"], "rolled_back")
+        self.assertEqual(self.a.read_bytes(), b"before")
+        self.assertEqual(self.b.read_bytes(), b"changed by editor")
+
+    def test_cold_committed_recovery_rechecks_baseline_only_without_overwrite(self):
+        journal = self.transaction()
+        journal["changes"].pop()
+        self.b.write_bytes(b"read-only input")
+        journal["baseline"]["new.txt"] = fs.sha(self.b.read_bytes())
+        self.settle(journal)
+        self.settle(work.load(self.run / "transaction.json"))
+        self.b.write_bytes(b"changed after commit")
+        with self.assertRaisesRegex(ValueError, "new.txt"):
+            self.settle(work.load(self.run / "transaction.json"))
+        self.assertEqual(self.a.read_bytes(), b"target")
+        self.assertEqual(self.b.read_bytes(), b"changed after commit")
+
+    def test_independent_review_freezes_declared_read_only_dependencies(self):
+        (self.root / "rules.txt").write_bytes(b"rules")
+        self.plan["tasks"][0]["read_files"] = ["rules.txt"]
+        plan = work.parse_plan(self.plan)
+        before = work.freeze(self.root, self.run, plan)
+        seen = []
+
+        class MockRPC:
+            def start_root(self):
+                return uuid4().hex
+
+            def run_turns(self, prompts, timeout, schema):
+                if schema == work.REVIEW:
+                    seen.extend(json.loads(prompt.split("\n", 1)[1]) for prompt in prompts.values())
+                    return dict.fromkeys(prompts, '{"approved":true,"reason":"checked"}')
+                return dict.fromkeys(prompts, '{"outcome":"satisfied","summary":"checked","edits":[]}')
+
+        result = {}
+        work.collaborate(MockRPC(), plan, before, self.run, time.monotonic()+5, result)
+        self.assertEqual(before["rules.txt"], b"rules")
+        for item in seen:
+            label = item["review_assignment"]["id"]
+            self.assertEqual(item["baseline_sha256"]["rules.txt"], fs.sha(b"rules"))
+            self.assertEqual(item["candidate_sha256"], result["evidence"][label]["candidate_sha256"])
+            expected_basis = json.dumps({"a.txt": fs.sha(b"before"), "new.txt": None, "rules.txt": fs.sha(b"rules")},
+                                        separators=(",", ":"), sort_keys=True).encode()
+            self.assertEqual(hashlib.sha256(expected_basis).hexdigest(), result["evidence"][label]["baseline_sha256"])
+
+    def test_missing_author_final_retries_only_missing_assignment(self):
+        calls = []
+
+        class MockRPC:
+            def start_root(self):
+                return str(uuid4())
+
+            def run_turns(self, prompts, timeout, schema):
+                if schema == work.REVIEW:
+                    return dict.fromkeys(prompts, '{"approved":true,"reason":"checked"}')
+                calls.append(list(prompts))
+                answers = dict.fromkeys(prompts, '{"outcome":"satisfied","summary":"checked","edits":[]}')
+                if len(calls) == 1:
+                    del answers[calls[0][0]]
+                    raise work.MissingPeerAnswers("completed without a final", answers)
+                return answers
+
+        result = {}
+        self.assertEqual(work.collaborate(MockRPC(), self.plan, self.before, self.run, time.monotonic()+5, result), {})
+        self.assertEqual(calls[1], [calls[0][0]])
+        self.assertEqual([result["evidence"][task]["round"] for task in ("a", "b")], [2, 1])
+        self.assertTrue(all(record["author_thread_id"] != record["reviewer_thread_id"]
+                            for record in result["evidence"].values()))
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -69,20 +70,36 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(result["workers"], self.receipt["workers"])
         self.assertEqual(result["error"], "Review refused")
 
-    def test_post_edit_check_comes_from_matching_shell_result(self):
-        command = 'python -m unittest\n$rc=$LASTEXITCODE\nWrite-Output "DSH_CHECK_EXIT=$rc"\nexit $rc'
+    def check_observation(self, tool, command, output):
         def shell(call):
-            return {"type": "tool_call", "tool": "pwsh", "callId": call, "input": {"command": command}}
+            return {"type": "tool_call", "tool": tool, "callId": call, "input": {"command": command}}
         def response(call, value):
             return {"type": "tool_result", "status": "completed", "callId": call, "result": value}
         events = [shell("before"), response("before", "DSH_CHECK_EXIT=1"),
                   {"type": "tool_call", "tool": "codex_delegate", "callId": "work"},
                   response("work", json.dumps(self.receipt)), shell("after"),
-                  response("wrong", "DSH_CHECK_EXIT=0"), response("after", "DSH_CHECK_EXIT=2\n"),
+                  response("wrong", "DSH_CHECK_EXIT=0"), response("after", output),
                   {"type": "final", "text": "DSH_CHECK_EXIT=0"}]
         observation = {"tool_calls": {}}
-        dsh_headless.collect(io.BytesIO(b"startup log\n" + b"\n".join(json.dumps(e).encode() for e in events)), observation)
-        self.assertEqual([c["exit"] for c in observation["project_checks"]], [2])
+        verifier = Path(__file__).resolve().parents[1] / "scripts/dsh_check.py"
+        dsh_headless.collect(io.BytesIO(b"startup log\n" + b"\n".join(json.dumps(e).encode() for e in events)),
+                             observation, verifier=verifier, project=self.project)
+        return observation["project_checks"]
+
+    def test_pipeline_shell_status_cannot_count_as_passed_process(self):
+        command = 'python failing.py | tee test.log\nrc=$?\nprintf "DSH_CHECK_EXIT=%s\\n" "$rc"\nexit "$rc"'
+        self.assertEqual(self.check_observation("bash", command, "DSH_CHECK_EXIT=0\n"), [])
+
+    def test_post_edit_check_binds_the_actual_process_exit_and_invocation(self):
+        verifier = Path(__file__).resolve().parents[1] / "scripts/dsh_check.py"
+        argv = [sys.executable, "-c", "raise SystemExit(7)"]
+        result = subprocess.run([sys.executable, "-X", "utf8", str(verifier), "--", *argv],
+                                cwd=self.project, capture_output=True, text=True, encoding="utf-8", check=False)
+        self.assertEqual(result.returncode, 7)
+        command = f"python -X utf8 '{verifier}' -- " + " ".join(f"'{part}'" for part in argv)
+        self.assertEqual([c["exit"] for c in self.check_observation("pwsh", command, result.stdout)], [7])
+        self.assertEqual(self.check_observation("pwsh", command + " | Tee-Object log.txt", result.stdout), [])
+        self.assertEqual(self.check_observation("pwsh", command.replace("Exit(7)", "Exit(0)"), result.stdout), [])
 
 
 if __name__ == "__main__":

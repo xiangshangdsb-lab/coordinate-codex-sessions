@@ -37,7 +37,9 @@ const parameters = {
             description: "Default edit. For an inseparable implementation, give an independent contract/checks assignment to another worker with role=check and files=[]." },
           profile,
           files: { type: "array", items: { type: "string" },
-            description: "Explicit project-relative UTF-8 text files this worker owns. Use disjoint lists." }
+            description: "Explicit project-relative UTF-8 text files this worker owns. Use disjoint lists." },
+          read_files: { type: "array", maxItems: 32, items: { type: "string" },
+            description: "Critical project-relative read-only inputs whose current contents the review depends on. They cannot be writable files in this wave." }
         }
       }
     },

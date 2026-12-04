@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from auto import SUMMARY_SCHEMA, structured_turn
+from peer_rpc import MissingPeerAnswers, PeerRPCError
 
 
 ANSWER = {"conclusion": "Decision", "basis": [], "limits": []}
@@ -95,3 +96,23 @@ class StructuredRecoveryTests(unittest.TestCase):
             self.recover()
         self.assertEqual([call.args[1] for call in self.rpc.find_turn.call_args_list], ["stage-1"] * 3)
         self.rpc.run_turns.assert_not_called()
+
+    def test_completed_without_final_uses_the_remaining_correction_live_and_after_restart(self):
+        for cold in (False, True):
+            with self.subTest(cold=cold):
+                self.rpc.reset_mock()
+                self.rpc.find_turn.side_effect = [{"status": "completed"} if cold else None, None]
+                self.rpc.run_turns.side_effect = ([{"root": json.dumps(ANSWER)}] if cold else
+                                                 [MissingPeerAnswers("no final", {}), {"root": json.dumps(ANSWER)}])
+                self.assertEqual(self.recover(), ANSWER)
+                sent = [next(iter(call.args[0].values())) for call in self.rpc.run_turns.call_args_list]
+                self.assertEqual(len(sent), 1 if cold else 2)
+                self.assertTrue(sent[-1].startswith("stage-2\n"))
+                self.assertIn("Completed turn has no final answer", sent[-1])
+
+    def test_communication_error_propagates_without_spending_a_correction(self):
+        self.rpc.find_turn.return_value = None
+        self.rpc.run_turns.side_effect = PeerRPCError("Disconnected")
+        with self.assertRaisesRegex(PeerRPCError, "Disconnected"):
+            self.recover()
+        self.rpc.run_turns.assert_called_once()

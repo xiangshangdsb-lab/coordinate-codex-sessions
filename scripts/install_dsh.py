@@ -8,7 +8,9 @@ from pathlib import Path
 import re
 import shutil
 import sys
-import tempfile
+
+from install_files import commit, ensure_ready, preflight
+from peer_files import bind_workspace
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,25 +18,6 @@ NAME = "coordinate-codex-sessions"
 BEGIN = "# BEGIN coordinate-codex-sessions native tool"
 END = "# END coordinate-codex-sessions native tool"
 MANIFEST = ".dsh-install.json"
-
-
-def atomic_write(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        tmp = Path(stream.name)
-        try:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        except BaseException:
-            stream.close()
-            tmp.unlink()
-            raise
-    try:
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            tmp.unlink()
 
 
 def codex_executable(explicit=None):
@@ -107,19 +90,24 @@ def merge_profile(data, addition):
 def install(home, headless_only=False, codex=None):
     codex = codex_executable(codex)
     home = Path(home).expanduser().resolve()
+    pending = home / ".coordinate-v2-install-pending"
+    ensure_ready(pending)
+    home.mkdir(parents=True, exist_ok=True)
+    workspace = bind_workspace(home)
     skill = home / "skills" / NAME
     if skill.resolve() == ROOT:
         raise ValueError("Run the installer from the source checkout or unpacked release outside the DSH skills directory.")
     manifest = skill / MANIFEST
-    prior = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {}
-    if skill.exists() and any(skill.iterdir()) and not manifest.exists():
+    original_manifest = preflight(workspace, manifest)
+    prior = json.loads(original_manifest.data) if original_manifest else {}
+    if original_manifest is None and any(entry.is_symlink() or not entry.is_dir() for entry in skill.rglob("*")):
         raise ValueError(f"Existing unmanaged DSH skill at {skill}. Move it to a backup before installing.")
     files = {"SKILL.md": (ROOT / "references/dsh-skill.md").read_bytes()}
     for subdir, glob in (("scripts", "*.py"), ("references", "*.md"),
                          ("references", "*.yml"), ("integrations/dsh", "*.cjs")):
         for source in sorted((ROOT / subdir).glob(glob)):
             files[source.relative_to(ROOT).as_posix()] = source.read_bytes()
-    for required in ("scripts/dsh_bridge.py", "scripts/dsh_work.py", "integrations/dsh/index.cjs",
+    for required in ("scripts/dsh_bridge.py", "scripts/dsh_work.py", "scripts/dsh_check.py", "integrations/dsh/index.cjs",
                      "integrations/dsh/project-routing.cjs", "integrations/dsh/edit-routing.cjs"):
         if required not in files:
             raise ValueError(f"Skill source is incomplete: {required} is missing.")
@@ -135,29 +123,33 @@ def install(home, headless_only=False, codex=None):
     generated = overlay(skill, modules, codex)
     files["integrations/dsh/native.yml"] = generated.encode("utf-8")
     hashes = {rel: hashlib.sha256(data).hexdigest() for rel, data in files.items()}
+    changes = []
     for rel, data in files.items():
         dest = skill / rel
-        if dest.exists() and dest.read_bytes() != data:
-            if hashlib.sha256(dest.read_bytes()).hexdigest() != prior.get(rel):
-                raise ValueError(f"Locally edited DSH skill file: {dest}. Preserve it before updating.")
+        old = preflight(workspace, dest)
+        if old is not None and old.data == data:
+            continue
+        if old is not None and hashlib.sha256(old.data).hexdigest() != prior.get(rel):
+            raise ValueError(f"Locally edited DSH skill file: {dest}. Preserve it before updating.")
+        changes.append((dest, old, data))
     profile = home / "profiles" / "desktop" / "cordis.patch.yml"
-    original = profile.read_bytes() if profile.is_file() else b""
+    original_profile = preflight(workspace, profile)
+    original = original_profile.data if original_profile else b""
     updated = original if headless_only else merge_profile(original, generated)
-    for rel, data in files.items():
-        dest = skill / rel
-        if not dest.is_file() or dest.read_bytes() != data:
-            atomic_write(dest, data)
-    atomic_write(manifest, json.dumps(hashes, indent=2).encode("utf-8"))
     if updated != original:
-        if (profile.read_bytes() if profile.is_file() else b"") != original:
-            raise ValueError("DSH Desktop profile changed during installation. Re-run the installer.")
-        atomic_write(profile, updated)
+        changes.append((profile, original_profile, updated))
     for rel, old_hash in prior.items():
         if (rel not in files and re.fullmatch(r"integrations/dsh/(?:index|project-routing|edit-routing)\.[0-9a-f]{16}\.cjs", rel)
                 and Path(rel).name.encode() not in updated):
             stale = skill / rel
-            if stale.is_file() and not stale.is_symlink() and hashlib.sha256(stale.read_bytes()).hexdigest() == old_hash:
-                stale.unlink()
+            if stale.is_file() and not stale.is_symlink():
+                old = preflight(workspace, stale)
+                if old is not None and hashlib.sha256(old.data).hexdigest() == old_hash:
+                    changes.append((stale, old, None))
+    updated_manifest = json.dumps(hashes, indent=2).encode("utf-8")
+    if original_manifest is None or updated_manifest != original_manifest.data:
+        changes.append((manifest, original_manifest, updated_manifest))
+    commit(workspace, pending, changes)
     return {"skill": str(skill), "codex": codex, "native_overlay": str(skill / "integrations/dsh/native.yml"),
             "desktop_profile": str(profile) if not headless_only else None}
 

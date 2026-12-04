@@ -3,6 +3,7 @@
 import tempfile
 import hashlib
 import json
+import os
 import unittest
 from pathlib import Path
 import sys
@@ -56,6 +57,29 @@ class DshInstallTests(unittest.TestCase):
             result = install(home, headless_only=True)
             self.assertTrue(Path(result["native_overlay"]).is_file())
             self.assertFalse((home / "profiles/desktop/cordis.patch.yml").exists())
+
+    def test_desktop_profile_editor_wins_at_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            profile = home / "profiles/desktop/cordis.patch.yml"
+            profile.parent.mkdir(parents=True)
+            profile.write_bytes(b"# previous note\n")
+            latest = b"# concurrent editor note\n"
+
+            def inject(move):
+                def moved(source, destination, *args, **kwargs):
+                    if profile in (Path(source), Path(destination)):
+                        profile.write_bytes(latest)
+                    return move(source, destination, *args, **kwargs)
+                return moved
+
+            with patch.object(os, "rename", side_effect=inject(os.rename)), patch.object(os, "replace", side_effect=inject(os.replace)):
+                with self.assertRaisesRegex(ValueError, "changed during installation"):
+                    install(home)
+            self.assertEqual(profile.read_bytes(), latest)
+            self.assertFalse((home / "skills/coordinate-codex-sessions/.dsh-install.json").exists())
+            install(home)
+            self.assertTrue(profile.read_bytes().startswith(latest))
 
     def test_v2_profile_gains_routing_once_without_resetting_other_settings(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -1,6 +1,8 @@
 """Public Codex edition installation and global guidance regression checks."""
 import codecs
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -96,18 +98,60 @@ class CodexInstallerTests(unittest.TestCase):
 
     def test_failure_writing_guide_restores_previous_runtime(self):
         self.guide.write_bytes(b"existing guide")
-        real = installer.replace
+        link = os.link
 
-        def fail_at_guide(path, data):
-            if path == self.guide:
+        def fail_at_guide(source, destination, *args, **kwargs):
+            if Path(destination) == self.guide and Path(source).name == "new":
                 raise OSError("unwritable guide")
-            real(path, data)
+            link(source, destination, *args, **kwargs)
 
-        with patch.object(installer, "replace", side_effect=fail_at_guide):
+        with patch.object(os, "link", side_effect=fail_at_guide):
             with self.assertRaisesRegex(OSError, "unwritable"):
                 self.run_install()
         self.assertEqual(self.guide.read_bytes(), b"existing guide")
         self.assertFalse((self.skill / "scripts/develop.py").exists())
+
+    def test_editor_update_at_replacement_is_preserved(self):
+        self.guide.write_bytes(b"original\n")
+        latest = b"concurrent editor history\n"
+        rename, replace = os.rename, os.replace
+
+        def inject(move):
+            def moved(source, destination, *args, **kwargs):
+                if self.guide in (Path(source), Path(destination)):
+                    self.guide.write_bytes(latest)
+                return move(source, destination, *args, **kwargs)
+            return moved
+
+        with patch.object(os, "rename", side_effect=inject(rename)), patch.object(os, "replace", side_effect=inject(replace)):
+            with self.assertRaisesRegex(ValueError, "changed during installation"):
+                self.run_install()
+        self.assertEqual(self.guide.read_bytes(), latest)
+        self.assertFalse((self.skill / "SKILL.md").exists())
+
+    def test_killed_upgrade_leaves_a_clear_recovery_diagnostic(self):
+        self.run_install()
+        (self.source / "SKILL.md").write_bytes(b"next release")
+        code = """
+from pathlib import Path
+import os, sys
+import install_codex
+home, source, target = map(Path, sys.argv[1:])
+def cut(move):
+    def moved(src, dst, *args, **kwargs):
+        result = move(src, dst, *args, **kwargs)
+        if target in (Path(src), Path(dst)):
+            os._exit(91)
+        return result
+    return moved
+os.rename, os.replace = cut(os.rename), cut(os.replace)
+install_codex.install(home, source)
+"""
+        outcome = subprocess.run([sys.executable, "-X", "utf8", "-c", code, str(self.home), str(self.source),
+                                  str(self.skill / "SKILL.md")], cwd=Path(installer.__file__).parent, check=False)
+        self.assertEqual(outcome.returncode, 91)
+        with self.assertRaisesRegex(ValueError, "Installation (may be active|is interrupted)"):
+            self.run_install()
 
 
 if __name__ == "__main__":

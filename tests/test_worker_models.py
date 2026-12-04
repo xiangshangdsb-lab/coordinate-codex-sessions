@@ -152,17 +152,14 @@ class TeamMemberTransport(unittest.TestCase):
         for request in (start, resume):
             with self.subTest(method=request.args[0]):
                 params = request.args[1]
-                self.assertEqual(params["approvalPolicy"], "never")
-                self.assertEqual(params["sandbox"], "read-only")
+                self.assertNotIn("approvalPolicy", params)
+                self.assertNotIn("sandbox", params)
         self.assertEqual(resume.args[1]["developerInstructions"], start.args[1]["developerInstructions"])
 
         flags = set(zip(rpc._cli_options, rpc._cli_options[1:]))
         self.assertTrue({
             ("--enable", "multi_agent"),
             ("--enable", "multi_agent_v2"),
-            ("-c", 'sandbox_mode="read-only"'),
-            ("-c", 'approval_policy="never"'),
-            ("-c", 'web_search="disabled"'),
         }.issubset(flags))
         config_keys = {value.partition("=")[0].strip() for flag, value in flags if flag == "-c"}
         self.assertNotIn("agents.max_depth", config_keys)
@@ -226,8 +223,8 @@ class TeamMemberTransport(unittest.TestCase):
         self.assertEqual(names, [{"threadId": self.ident, "name": self.title}] * 3)
         turn_params = requests[2]["params"]
         self.assertEqual(turn_params["multiAgentMode"], "proactive")
-        self.assertEqual(turn_params["approvalPolicy"], "never")
-        self.assertEqual(turn_params["sandboxPolicy"], {"type": "readOnly", "networkAccess": False})
+        self.assertNotIn("approvalPolicy", turn_params)
+        self.assertNotIn("sandboxPolicy", turn_params)
         self.assertFalse(rpc.finished_turns)
         self.assertFalse(rpc._pending_titles)
         self.assertFalse(rpc._pending_title_path(self.ident).exists())
@@ -252,9 +249,10 @@ class TeamMemberTransport(unittest.TestCase):
                 ]:
                     rpc.messages.put(message)
                 self.assertEqual(rpc.start_root(title=self.title), self.ident)
-                with self.assertRaisesRegex(PeerRPCError, "thread/name/set"):
+                with self.assertRaisesRegex(PeerRPCError, "produced no final answer"):
                     rpc.run_turns({self.ident: "Inspect transport"})
-                self.assertIsNone(rpc.process)
+                self.assertIsNotNone(rpc.process)
+                rpc.close()
                 pending = rpc._pending_title_path(self.ident)
                 self.assertTrue(pending.is_file())
 

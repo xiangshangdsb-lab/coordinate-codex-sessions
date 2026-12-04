@@ -72,6 +72,21 @@ class PeerAnswers(unittest.TestCase):
         self.assertEqual(rpc.agent_outputs, {})
         self.assertEqual(rpc.finished_turns, {})
 
+    def test_root_turn_final_is_used_even_when_only_commentary_arrived_as_an_item_event(self):
+        rpc = PeerRPC(Path.cwd(), codex=sys.executable, team_members=True)
+        rpc.roots.add("root")
+        rpc.messages.put({"id": 1, "result": {"turn": {"id": "t"}}})
+        rpc.messages.put({"method": "item/completed", "params": {
+            "threadId": "root", "turnId": "t", "item": {
+                "type": "agentMessage", "phase": "commentary", "text": "Working on it",
+            },
+        }})
+        rpc.messages.put({"method": "turn/completed", "params": {
+            "threadId": "root", "turn": {"id": "t", **self.completed("valid final")},
+        }})
+        with patch.object(rpc, "_send"):
+            self.assertEqual(rpc.run_turns({"root": "Inspect"}, timeout=5), {"root": "valid final"})
+
     def test_workspace_tools_dispatch_only_for_active_roots_without_a_namespace(self):
         rpc = PeerRPC(Path.cwd(), codex=sys.executable, team_members=True)
         rpc.roots.update(("root", "inactive"))
@@ -98,7 +113,7 @@ class PeerAnswers(unittest.TestCase):
         for request_id in (3, 4, 5):
             with self.subTest(request_id=request_id):
                 self.assertFalse(replies[request_id]["success"])
-        handle.assert_called_once_with("workspace_list", arguments, rpc.cwd)
+        handle.assert_called_once_with("workspace_list", arguments, rpc.workspace)
 
 
 if __name__ == "__main__":

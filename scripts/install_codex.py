@@ -7,8 +7,9 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
-import tempfile
+
+from install_files import commit, ensure_ready, preflight
+from peer_files import bind_workspace
 
 NAME = "coordinate-codex-sessions"
 SOURCE = Path(__file__).resolve().parents[1]
@@ -16,7 +17,7 @@ FILES = (
     "SKILL.md", "agents/openai.yaml", "references/automatic.md",
     "references/development.md", "references/test-cleanup.md", "references/workflow.md",
     "scripts/auto.py", "scripts/auto_run.py", "scripts/board.py", "scripts/develop.py",
-    "scripts/develop_files.py", "scripts/install_codex.py", "scripts/notify.py",
+    "scripts/develop_files.py", "scripts/install_codex.py", "scripts/install_files.py", "scripts/notify.py",
     "scripts/peer_files.py", "scripts/peer_rpc.py", "scripts/test_cleanup.py",
     "scripts/test_session_store.py", "scripts/worker_models.py",
 )
@@ -43,7 +44,7 @@ ROUTING = """## Codex Team 项目开发分工
 
 在直接接收用户开发目标的 Codex 主聊天里，先检查项目的验收条件、源码职责和测试入口。若工作包含可分别验收的实现职责，应由主聊天先读取已安装的 `$codex-team`，按真实文件和依赖拆分任务，并在首次源码修改前运行该技能的 `scripts/develop.py --workspace . --plan -`。用 UTF-8 输入含 `goal`、`tasks` 的计划，每个 task 的 title 填简明职责名称，由 2–8 个独立 Codex 根会话分别提交具体改动和复核其他会话的成果。只给业务目标即可启动，主聊天自行决定如何拆分及需要几位作者。
 
-子任务能并行交付独立结果或对关键结论提供独立核验时，组长和组员可在用户授权范围内用宿主原生工具委派，也可按宿主上限递归委派。只传子任务所需的规则、证据和验收条件。独立组员及各层助手仅在本项范围内只读工作，缺资料向直接委派者索取。父级负责核对决定性证据、裁定冲突、整合结果并收尾。单项小改、纯问答或受宿主限制且能自行完成的工作可直接处理。用户指定单人或范围时，按其要求执行。
+子任务能并行交付独立结果或对关键结论提供独立核验时，组长和组员可在用户授权及宿主支持的范围内使用工具、调用原生助手并递归委派。只传本项所需的规则、证据和验收条件。每位组员在各自草稿目录开展编辑和试验，用 read_files 登记关键只读依赖，经另一独立根会话复核后由组长协调共享项目写入。缺资料向直接委派者索取。父级负责核对决定性证据、裁定冲突、整合结果并收尾。单项小改、纯问答或受宿主限制且能自行完成的工作可直接处理。用户指定单人或范围时，按其要求执行。
 
 按技能所述，在启动每位作者、复核人或各层原生助手前，逐项选择配置。同批按各自职责配置。V1 常规默认 gpt-6.2-sol / ultra，困难或重要默认 gpt-6.2-astra / ultra。用户指定的模型和思考强度分别优先。使用当前宿主支持的设置，报告不可用项，实际配置不可见时标为未知。替换配置须经用户授权。
 
@@ -52,10 +53,6 @@ ROUTING = """## Codex Team 项目开发分工
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
-
-
-def read(path):
-    return path.read_bytes() if path.exists() else None
 
 
 def managed(data, include, previous_hash):
@@ -88,70 +85,46 @@ def managed(data, include, previous_hash):
     return bom + (text + (newline * 2 if text else "") + new + newline).encode()
 
 
-def replace(path, data):
-    if data is None:
-        path.unlink()
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".coordinate-install-")
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if path.exists():
-            os.chmod(name, stat.S_IMODE(path.stat().st_mode))
-        os.replace(name, path)
-    finally:
-        Path(name).unlink(missing_ok=True)
-
-
 def install(home, source=SOURCE, remove_routing=False):
     home = home.expanduser().resolve()
-    target = (home / "skills" / NAME).resolve()
+    pending = home / ".coordinate-v1-install-pending"
+    ensure_ready(pending)
+    home.mkdir(parents=True, exist_ok=True)
+    workspace = bind_workspace(home)
+    target = home / "skills" / NAME
     manifest = target / ".codex-v1-install.json"
-    original_manifest = read(manifest)
-    record = json.loads(original_manifest) if original_manifest else {}
+    original_manifest = preflight(workspace, manifest)
+    record = json.loads(original_manifest.data) if original_manifest else {}
     previous = record.get("files", {})
     changes = []
     hashes = {}
     if not remove_routing:
         for rel in FILES:
-            dest = (target / rel).resolve()
-            dest.relative_to(target)
+            dest = target / rel
             new = (Path(source) / rel).read_bytes()
-            old = read(dest)
+            old = preflight(workspace, dest)
             hashes[rel] = digest(new)
-            if old != new:
-                if old is not None and digest(old) not in (previous.get(rel), LEGACY.get(rel)):
+            if old is None or old.data != new:
+                if old is not None and digest(old.data) not in (previous.get(rel), LEGACY.get(rel)):
                     raise ValueError(f"Local edits in {dest}; preserve them before upgrading.")
                 changes.append((dest, old, new))
     override = home / "AGENTS.override.md"
     primary = home / "AGENTS.md"
-    documents = {p: read(p) for p in (override, primary)}
-    active = override if (documents[override] or b"").decode("utf-8-sig").strip() else primary
+    documents = {p: preflight(workspace, p) for p in (override, primary)}
+    override_doc = documents[override]
+    active = override if override_doc and override_doc.data.decode("utf-8-sig").strip() else primary
     # Respect a newly added override on reinstall; leave only one active routing block.
     for entry, old in documents.items():
-        new = managed(old, not remove_routing and entry == active, record.get("routing"))
-        if old != new:
-            changes.append((entry.resolve(), old, new))
+        old_data = old.data if old else None
+        new = managed(old_data, not remove_routing and entry == active, record.get("routing"))
+        if old_data != new:
+            changes.append((entry, old, new))
     if not remove_routing:
         routing_hash = digest((BEGIN + "\n" + ROUTING + "\n" + END).encode())
         updated = json.dumps({"files": hashes, "routing": routing_hash}, indent=2).encode() + b"\n"
-        if updated != original_manifest:
+        if original_manifest is None or updated != original_manifest.data:
             changes.append((manifest, original_manifest, updated))
-    written = []
-    try:
-        for path, old, new in changes:
-            if read(path) != old:
-                raise ValueError(f"File changed during installation: {path}")
-            replace(path, new)
-            written.append((path, old, new))
-    except BaseException:
-        for path, old, new in reversed(written):
-            if read(path) == new:
-                replace(path, old)
-        raise
+    commit(workspace, pending, changes)
     return {"skill": str(target), "guidance": str(active), "routing": "removed" if remove_routing else "installed"}
 
 

@@ -13,5 +13,5 @@ description: DSH-Codex Task 在 DSH 接到项目目标时，根据工作区证�
 - Codex 工作会话默认使用 `gpt-6.2-sol` 和 `ultra`。可按整批或每位工作者选择：常规且边界清楚的任务可设 `profile.difficulty: routine`，跨模块推理或难以验证的设计可设 `complex`，其余采用默认。用户明确给出模型或思考强度时，将其填入 `profile.model` 或 `profile.effort`；局部要求跟随对应的 `tasks[].profile`，调研可用 `peer_profiles`。将口语模型名转换为 Codex 的正式 ID，例如“6.2 sol”对应 `gpt-6.2-sol`。按回执中的实际配置汇报。
 - 记录工具返回的 `run_id`。状态是 `running` 时，继续调用 `codex_delegate`，传 `mode: "status"` 和同一个 `run_id`，直至收到终态。核对每项的作者、另一位会话的复核意见及实际写回文件。工具报告失败时按原始原因决定补救。
 - 使用项目现有文件和 DSH 原生读取工具了解需求。在原授权工作区和现有权限内执行。若操作系统拒绝访问，保留具体报错；不要为普通项目任务更改系统 ACL、账号或全局配置。
-- 改动写回项目后，DSH 在当前工作区用项目正常入口检查差异并执行测试。在同一条 shell 命令中，紧跟在真实验收命令之后记录它的退出码。PowerShell 用 `$testExit=$LASTEXITCODE; Write-Output "DSH_CHECK_EXIT=$testExit"; exit $testExit`，POSIX shell 用 `test_exit=$?; printf '\nDSH_CHECK_EXIT=%s\n' "$test_exit"; exit "$test_exit"`。多项独立验收应分别执行或保留任一失败。以真实回执与实际检查答复，指出尚未完成的检查。若测试失败，依据报错修复后重新验证。
+- 写回后，DSH 在项目工作区逐条运行验收。通过正常 shell 工具调用 `python -X utf8 '<已安装技能目录>/scripts/dsh_check.py' -- python -m unittest`，按项目替换 `--` 后的实际测试程序和参数。需要时用单引号包住参数。每条调用单独运行，读取 `DSH_CHECK_RECEIPT` 中的进程退出码。管道、重定向、手写退出标记和缺失的回执均属于未核验。若测试失败，依据报错修复后重新验证。
 - 如果宿主没有列出该工具，说明此 DSH profile 尚未加载随技能安装的原生扩展。反馈实际阻塞，不冒充会话或捏造回执。

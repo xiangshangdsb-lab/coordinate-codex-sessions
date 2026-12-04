@@ -14,6 +14,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import develop as work
 import develop_files as fs
+from peer_files import WorkspaceDirectory
 
 
 class Wave(unittest.TestCase):
@@ -55,7 +56,13 @@ class Wave(unittest.TestCase):
         plan = {**self.plan, "goal": "中文目标"}
         raw = io.TextIOWrapper(io.BytesIO(codecs.BOM_UTF8 + json.dumps(plan, ensure_ascii=False).encode()))
         with patch.dict(os.environ, {"CODEX_HOME": str(self.run)}), patch.object(sys, "stdin", raw), \
-                patch.object(work, "PeerRPC"), patch.object(work, "collaborate", return_value={}), redirect_stdout(output):
+                patch.object(work, "PeerRPC") as transport, redirect_stdout(output):
+            rpc = transport.return_value.__enter__.return_value
+            rpc.start_root.side_effect = [str(uuid4()), str(uuid4())]
+            rpc.run_turns.side_effect = lambda prompts, _, schema: dict.fromkeys(prompts, json.dumps(
+                {"approved": True, "reason": "Independently checked"} if schema == work.REVIEW else
+                {"outcome": "satisfied", "summary": "Existing evidence", "edits": []}
+            ))
             self.assertEqual(work.main(["--workspace", str(self.root), "--plan", "-"]), 0)
         directory = Path(json.loads(output.getvalue())["run_dir"])
         self.assertEqual(directory.parent, self.run.resolve() / "coordination-runs" / "development")
@@ -198,12 +205,12 @@ class Wave(unittest.TestCase):
 
     def test_user_content_changed_mid_rename(self):
         j = self.transaction()
-        rename = os.rename
-        def rename_race(src, dest):
-            if Path(src) == self.a:
+        rename = WorkspaceDirectory.rename
+        def rename_race(directory, src, dest, expected):
+            if (directory.path / src).resolve() == self.a.resolve():
                 self.a.write_bytes(b"unsaved editor")
-            rename(src, dest)
-        with patch.object(fs.os, "rename", side_effect=rename_race), self.assertRaisesRegex(ValueError, "rolled back"):
+            rename(directory, src, dest, expected)
+        with patch.object(WorkspaceDirectory, "rename", rename_race), self.assertRaisesRegex(ValueError, "rolled back"):
             self.settle(j)
         self.assertEqual(b"unsaved editor", self.a.read_bytes())
         self.assertFalse(self.b.exists())

@@ -16,6 +16,7 @@ import time
 from uuid import UUID
 
 from auto import load, write_json
+from dsh_check import RECEIPT_PREFIX
 
 
 def command(executable, install, account, env):
@@ -42,7 +43,39 @@ def command(executable, install, account, env):
     return args + ["--json", "-"]
 
 
-def collect(stream, observation):
+def check_argv(command_text, tool, verifier):
+    """Recognize a direct invocation with literal arguments, without shell composition."""
+    if verifier is None:
+        return None
+    command_text = command_text.strip(" \t")
+    if tool == "pwsh" and command_text.startswith("& "):
+        command_text = command_text[2:]
+    token = r"(?:[a-zA-Z0-9_./:+-]+|'[^'‘’\r\n]*')"
+    if not re.fullmatch(token + rf"(?:[ \t]+{token})+", command_text):
+        return None
+    arguments = [part[1:-1] if part.startswith("'") else part for part in re.findall(token, command_text)]
+    if (len(arguments) < 6 or not re.fullmatch(r"(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?",
+                                               arguments[0], flags=re.IGNORECASE)
+            or arguments[1:5] != ["-X", "utf8", str(verifier), "--"]):
+        return None
+    return arguments[5:]
+
+
+def check_receipt(output, arguments, project):
+    lines = [s for s in output.splitlines() if s.startswith(RECEIPT_PREFIX)]
+    if len(lines) != 1:
+        return None
+    try:
+        value = json.loads(lines[0][len(RECEIPT_PREFIX):])
+    except ValueError:
+        return None
+    if (isinstance(value, dict) and value.get("argv") == arguments and value.get("workspace") == str(project)
+            and type(value.get("exit")) is int):
+        return value["exit"]
+    return None
+
+
+def collect(stream, observation, *, verifier=None, project=None):
     pending = {}
     applied = set()
     with stream:
@@ -63,12 +96,14 @@ def collect(stream, observation):
                 if tool in {"codex_delegate", "pwsh", "bash"}:
                     details = event.get("input") or {}
                     command_text = str(details.get("command", ""))
-                    captures_exit = ("DSH_CHECK_EXIT=" in command_text
-                                     and ("$LASTEXITCODE" in command_text.upper() or "$?" in command_text))
-                    pending[event.get("callId")] = (tool, captures_exit, str(details.get("description", ""))[:160],
-                                                    sorted(applied))
+                    arguments = check_argv(command_text, tool, verifier) if tool != "codex_delegate" else None
+                    attempted = tool != "codex_delegate" and any(tag in command_text for tag in
+                                                                ("dsh_check.py", "DSH_CHECK_EXIT="))
+                    pending[event.get("callId")] = (tool, arguments, str(details.get("description", ""))[:160],
+                                                    sorted(applied), attempted)
             elif kind == "tool_result":
-                tool, captures_exit, summary, coverage = pending.pop(event.get("callId"), (None, False, "", []))
+                tool, arguments, summary, coverage, attempted = pending.pop(
+                    event.get("callId"), (None, None, "", [], False))
                 output = event.get("result")
                 if tool == "codex_delegate" and isinstance(output, str):
                     try:
@@ -79,18 +114,26 @@ def collect(stream, observation):
                             and receipt.get("run_id") and receipt["run_id"] not in applied):
                         applied.add(receipt["run_id"])
                         observation["project_checks"] = []
-                if coverage and captures_exit and isinstance(output, str):
-                    matches = re.findall(r"(?m)^DSH_CHECK_EXIT=(-?\d+)\s*$", output)
-                    if len(matches) == 1:
+                        observation["unverified_checks"] = []
+                code = None
+                if coverage and arguments and isinstance(output, str) and project is not None:
+                    code = check_receipt(output, arguments, project)
+                    if code is not None:
                         observation.setdefault("project_checks", []).append(
-                            {"description": summary, "exit": int(matches[0]), "after_runs": coverage,
+                            {"description": summary, "exit": code, "after_runs": coverage,
                              "tool_status": event.get("status")})
+                if coverage and attempted and code is None:
+                    observation.setdefault("unverified_checks", []).append(
+                        {"description": summary, "after_runs": coverage})
             elif kind == "status" and event.get("phase") == "turn_end":
                 reason = event.get("reason") or {}
                 observation["turn_end"] = reason.get("kind")
                 observation["error_code"] = (reason.get("error") or {}).get("code")
             elif kind == "final":
                 observation["answer"] = event.get("text")
+    for _tool, _arguments, summary, coverage, attempted in pending.values():
+        if coverage and attempted:
+            observation.setdefault("unverified_checks", []).append({"description": summary, "after_runs": coverage})
 
 
 def stop(process):
@@ -115,7 +158,9 @@ def invoke(executable, install, project, runs, prompt, account, timeout):
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           start_new_session=os.name != "nt",
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
-        reader = threading.Thread(target=collect, args=(process.stdout, observation), daemon=True)
+        reader = threading.Thread(target=collect, args=(process.stdout, observation),
+                                  kwargs={"verifier": (install / "scripts/dsh_check.py").resolve(), "project": project},
+                                  daemon=True)
         reader.start()
         try:
             try:
@@ -209,9 +254,10 @@ def main():
             applied = {w["run_id"] for w in result["waves"] if w["status"] == "applied"}
             checks = [c for c in result.get("project_checks", []) if applied <= set(c["after_runs"])]
             result["verification"] = "no_project_test_exit_recorded"
-            if checks:
-                if any(check["exit"] != 0 or check["tool_status"] != "completed" for check in checks):
-                    raise ValueError("A recorded project check failed after the edits were applied")
+            unknown = [c for c in result.get("unverified_checks", []) if applied <= set(c["after_runs"])]
+            if any(check["exit"] != 0 or check["tool_status"] != "completed" for check in checks):
+                raise ValueError("A recorded project check failed after the edits were applied")
+            if checks and not unknown:
                 result["verification"] = "recorded_project_checks_passed"
     except (Exception, KeyboardInterrupt) as error:
         result.update(status="failed", error=str(error) or type(error).__name__)
