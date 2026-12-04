@@ -24,10 +24,11 @@ from worker_models import PRESETS, V1_PRESETS, resolve
 class PeerRPCError(RuntimeError):
     """The Codex process did not complete the requested peer operation."""
 
-    def __init__(self, message, *, completed_replies=None, failed_turns=None):
+    def __init__(self, message, *, completed_replies=None, failed_turns=None, unverified_replies=None):
         super().__init__(message)
         self.completed_replies = completed_replies or {}
         self.failed_turns = failed_turns or {}
+        self.unverified_replies = unverified_replies or {}
 
 
 class MissingPeerAnswers(PeerRPCError):
@@ -183,6 +184,7 @@ class PeerRPC:
         self.process = None
         self.reader = None
         self.messages = Queue()
+        self.stream_closed = False
         self.request_id = 0
         self.responses = {}
         self.agent_outputs = {}
@@ -200,6 +202,7 @@ class PeerRPC:
         if self.process is not None:
             raise PeerRPCError("The Codex app-server is already open")
         self.messages = Queue()
+        self.stream_closed = False
         self.reader = None
         self.responses.clear()
         self.agent_outputs.clear()
@@ -377,7 +380,7 @@ class PeerRPC:
         finally:
             messages.put(_END_OF_STREAM)
 
-    def _bounded_io(self, operation, deadline, description):
+    def _bounded_io(self, operation, deadline, description, *, abort_on_timeout=True):
         remaining = self._remaining(deadline - time.monotonic())
         answer = Queue(1)
 
@@ -391,7 +394,8 @@ class PeerRPC:
         try:
             error, result = answer.get(timeout=min(remaining, self._remaining(deadline - time.monotonic())))
         except (Empty, PeerRPCError) as exc:
-            self.close(deadline, abort=True)
+            if abort_on_timeout:
+                self.close(deadline, abort=True)
             raise PeerRPCError(f"{description}: the Codex peer deadline expired") from exc
         if error:
             raise error
@@ -418,20 +422,28 @@ class PeerRPC:
         self._send({"id": self.request_id, "method": method, "params": params}, deadline=deadline)
         return self.request_id
 
-    def _receive(self, deadline, operation="Codex RPC"):
+    def _receive(self, deadline, operation="Codex RPC", *, poll=False):
+        if self.stream_closed:
+            raise PeerRPCError(f"{operation}: the Codex app-server closed its protocol stream")
         try:
             while True:
                 self._reply_to_interactions(deadline)
                 remaining = self._remaining(deadline - time.monotonic())
                 try:
-                    message = self.messages.get(timeout=min(remaining, 0.2) if self.pending_interactions else remaining)
+                    wait = min(remaining, 0.05) if poll else (
+                        min(remaining, 0.2) if self.pending_interactions else remaining
+                    )
+                    message = self.messages.get(timeout=wait)
                     break
                 except Empty:
+                    if poll and time.monotonic() < deadline:
+                        return
                     if not self.pending_interactions:
                         raise
         except (Empty, PeerRPCError) as exc:
             raise PeerRPCError(f"{operation}: timed out waiting for the Codex app-server") from exc
         if message is _END_OF_STREAM:
+            self.stream_closed = True
             raise PeerRPCError(f"{operation}: the Codex app-server closed its protocol stream")
         method = message.get("method")
         if "id" in message:
@@ -448,7 +460,12 @@ class PeerRPC:
         if method == "serverRequest/resolved":
             self._retire_interaction(params["requestId"], deadline)
             return
-        if method not in ("item/completed", "turn/completed") or params.get("threadId") not in self.working_roots:
+        self._record_turn_event(method, params)
+
+    def _record_turn_event(self, method, params, roots=None):
+        if roots is None:
+            roots = self.working_roots
+        if method not in ("item/completed", "turn/completed") or params.get("threadId") not in roots:
             return
         if method == "item/completed":
             item = params["item"]
@@ -765,7 +782,70 @@ class PeerRPC:
     def _run_turns(self, prompts, deadline, output_schema):
         requests = {}
         turns = {}
-        verified_permissions = set()
+        permission_checks = {}
+        pending_checks = {}
+        grant = self.host_permissions
+
+        def bind_started(*, recovering=False):
+            for thread_id, request_id in tuple(requests.items()):
+                response = self.responses.get(request_id)
+                if response is None or (recovering and "error" in response):
+                    continue
+                result = self._result(request_id, "turn/start", deadline)
+                if recovering and (not isinstance(result, dict) or not isinstance(result.get("turn"), dict)
+                                   or not isinstance(result["turn"].get("id"), str)):
+                    continue
+                turns[thread_id] = (thread_id, result["turn"]["id"])
+                del requests[thread_id]
+
+        def check_finished(*, recovering=False):
+            if grant is None:
+                return
+            for key in turns.values():
+                if key in permission_checks or self.finished_turns.get(key, {}).get("status") != "completed":
+                    continue
+                root, turn_id = key
+                cutoff, lookup = pending_checks.get(key, (min(deadline, time.monotonic() + 3), None))
+                path = self.rollout_paths.get(root)
+                try:
+                    if lookup is not None and lookup in self.responses:
+                        result = self._result(lookup, "thread/read", cutoff)
+                        path = self.rollout_paths[root] = result["thread"].get("path")
+                    if path and time.monotonic() < cutoff and self._check_rollout_permissions(key, path, cutoff):
+                        permission_checks[key] = None
+                    elif time.monotonic() >= cutoff or recovering:
+                        permission_checks[key] = f"Peer {root} turn {turn_id}: effective permissions could not be verified"
+                except PeerRPCError as error:
+                    permission_checks[key] = str(error)
+                if key in permission_checks:
+                    pending_checks.pop(key, None)
+                else:
+                    if not path and lookup is None:
+                        lookup = self._submit("thread/read", {"threadId": root}, deadline=deadline)
+                    pending_checks[key] = cutoff, lookup
+
+        def collect():
+            texts, unverified, failed_turns, missing = {}, {}, {}, []
+            for thread_id, key in turns.items():
+                turn = self.finished_turns.get(key)
+                if turn is None:
+                    continue
+                if turn.get("status") != "completed":
+                    failed_turns[thread_id] = f"{_error_summary(turn.get('error'))} ({turn.get('status', 'unknown')})"
+                    continue
+                output = self._turn_text(key, turn)
+                reason = permission_checks.get(key, "Effective permissions were not verified") if grant else None
+                if reason:
+                    failed_turns[thread_id] = reason
+                    if output.strip():
+                        unverified[thread_id] = {"turn_id": key[1], "reason": reason, "text": output}
+                elif not output.strip():
+                    missing.append(thread_id)
+                else:
+                    texts[thread_id] = output
+            return texts, unverified, failed_turns, missing
+
+        launched = False
         try:
             for thread_id, prompt in prompts.items():
                 if thread_id not in self.roots:
@@ -776,7 +856,6 @@ class PeerRPC:
                     "input": [{"type": "text", "text": prompt}],
                     "multiAgentMode": self._agent_mode,
                 }
-                grant = getattr(self, "host_permissions", None)
                 if grant is not None:
                     params.update(grant.parameters(turn=True))
                 elif not self.team_members:
@@ -786,45 +865,40 @@ class PeerRPC:
                 profile = self.profiles.get(thread_id)
                 if profile:
                     params.update(model=profile["model"], effort=profile["effort"])
+                launched = True
                 requests[thread_id] = self._submit("turn/start", params, deadline=deadline)
 
-            for thread_id, request_id in requests.items():
-                result = self._result(request_id, "turn/start", deadline)
-                turns[thread_id] = (thread_id, result["turn"]["id"])
-            for thread_id in turns:
-                if thread_id in self._pending_titles:
-                    self._retry_pending_title(
-                        thread_id, min(_REQUEST_TIMEOUT, deadline - time.monotonic())
-                    )
-            while any(key not in self.finished_turns for key in turns.values()):
-                self._receive(deadline, "turn/completed")
-            if getattr(self, "host_permissions", None) is not None:
-                rejected_grants = {}
-                for key in turns.values():
-                    if self.finished_turns[key].get("status") == "completed":
-                        try:
-                            self._verify_turn_permissions(key, deadline)
-                            verified_permissions.add(key)
-                        except PeerRPCError as exc:
-                            rejected_grants[key[0]] = str(exc)
-                if rejected_grants:
-                    raise PeerRPCError("; ".join(rejected_grants.values()), failed_turns=rejected_grants)
-            for thread_id in turns:
-                if thread_id in self._pending_titles and time.monotonic() < deadline:
-                    self._retry_pending_title(thread_id, min(_REQUEST_TIMEOUT, deadline - time.monotonic()))
+            while True:
+                bind_started()
+                check_finished()
+                if not requests and not pending_checks and all(key in self.finished_turns for key in turns.values()):
+                    break
+                operation = "turn/start" if requests else "turn/completed"
+                if pending_checks:
+                    self._receive(deadline, operation, poll=True)
+                else:
+                    self._receive(deadline, operation)
+            for _ in range(2):
+                for thread_id in turns:
+                    if thread_id in self._pending_titles and time.monotonic() < deadline:
+                        self._retry_pending_title(thread_id, min(_REQUEST_TIMEOUT, deadline - time.monotonic()))
+            texts, unverified, failed_turns, missing = collect()
         except BaseException as exc:
             if isinstance(exc, PeerRPCError):
-                # A protocol failure still fails the batch. Expose any completed
-                # business replies as evidence without retrying the operation.
-                grant = getattr(self, "host_permissions", None)
-                exc.completed_replies = {
-                    thread_id: output for thread_id, key in turns.items()
-                    if self.finished_turns.get(key, {}).get("status") == "completed"
-                    and (grant is None or key in verified_permissions)
-                    and (output := self._turn_text(key, self.finished_turns[key])).strip()
-                }
-            if requests:
-                for thread_id, turn_id in turns.values():
+                # Consume only the messages already received. Do not send more
+                # interactions or turn starts after the original error.
+                self._drain_turn_evidence(
+                    (*requests.values(), *(lookup for _, lookup in pending_checks.values() if lookup is not None)),
+                    turns.keys() | requests.keys(),
+                )
+                bind_started(recovering=True)
+                check_finished(recovering=True)
+                texts, unverified, failed_turns, _ = collect()
+                exc.completed_replies.update(texts)
+                exc.unverified_replies.update(unverified)
+                exc.failed_turns.update(failed_turns)
+            if launched:
+                for thread_id, turn_id in (() if self.stream_closed else turns.values()):
                     if (thread_id, turn_id) not in self.finished_turns:
                         try:
                             self._submit("turn/interrupt", {"threadId": thread_id, "turnId": turn_id},
@@ -835,31 +909,59 @@ class PeerRPC:
             raise
         finally:
             self.working_roots.clear()
+            for key in turns.values():
+                self.finished_turns.pop(key, None)
+                self.agent_outputs.pop(key, None)
 
-        texts = {}
-        failed = []
-        failed_turns = {}
-        for thread_id, key in turns.items():
-            turn = self.finished_turns.pop(key)
-            output = self._turn_text(key, turn)
-            self.agent_outputs.pop(key, None)
-            if turn.get("status") != "completed":
-                diagnostic = f"{_error_summary(turn.get('error'))} ({turn.get('status', 'unknown')})"
-                failed_turns[thread_id] = diagnostic
-                failed.append(f"{thread_id} {diagnostic}")
-            elif not output.strip():
-                failed.append(f"{thread_id} produced no final answer")
-            else:
-                texts[thread_id] = output
+        failed = [f"{thread_id} {diagnosis}" for thread_id, diagnosis in failed_turns.items()]
+        failed.extend(f"{thread_id} produced no final answer" for thread_id in missing)
         if failed:
             message = "Peer turns failed: " + ", ".join(failed)
             if failed_turns:
-                raise PeerRPCError(message, completed_replies=texts, failed_turns=failed_turns)
+                raise PeerRPCError(message, completed_replies=texts, failed_turns=failed_turns,
+                                   unverified_replies=unverified)
             raise MissingPeerAnswers(message, texts)
         return texts
 
+    def _drain_turn_evidence(self, pending_requests, roots):
+        pending_requests = set(pending_requests)
+        for _ in range(self.messages.qsize()):
+            try:
+                message = self.messages.get_nowait()
+            except Empty:
+                return
+            if message is _END_OF_STREAM:
+                self.stream_closed = True
+                return
+            method = message.get("method")
+            if not method and message.get("id") in pending_requests:
+                if "result" in message or "error" in message:
+                    self.responses[message["id"]] = message
+            elif "id" not in message and method in ("item/completed", "turn/completed"):
+                params = message.get("params")
+                if not isinstance(params, dict) or not isinstance(params.get("threadId"), str):
+                    continue
+                if method == "item/completed":
+                    valid = isinstance(params.get("item"), dict) and isinstance(params.get("turnId"), str)
+                else:
+                    turn = params.get("turn")
+                    valid = isinstance(turn, dict) and isinstance(turn.get("id"), str)
+                if valid:
+                    self._record_turn_event(method, params, roots)
+
     def _turn_text(self, key, turn):
         return _agent_text([*turn.get("items", []), *self.agent_outputs.get(key, [])])
+
+    def _check_rollout_permissions(self, key, path, deadline):
+        root, turn_id = key
+        try:
+            if self._bounded_io(lambda: self.host_permissions.verify_turn(path, root, turn_id), deadline,
+                                "Verifying effective peer permissions", abort_on_timeout=False):
+                self.permissions[root]["last_verified_turn_id"] = turn_id
+                return True
+            return False
+        except (OSError, ValueError) as exc:
+            raise PeerRPCError(f"Peer {root} turn {turn_id}: {exc}") from exc
 
     def _verify_turn_permissions(self, key, deadline):
         root, turn_id = key
@@ -867,13 +969,13 @@ class PeerRPC:
         try:
             path = self.rollout_paths.get(root)
             if not path:
+                if self.stream_closed:
+                    raise ValueError("The protocol stream closed before Codex exposed the peer rollout")
                 remaining = cutoff - time.monotonic()
                 result = self._request("thread/read", {"threadId": root}, timeout=remaining)
                 path = self.rollout_paths[root] = result["thread"].get("path")
             while time.monotonic() < cutoff:
-                if self._bounded_io(lambda: self.host_permissions.verify_turn(path, root, turn_id), cutoff,
-                                    "Verifying effective peer permissions"):
-                    self.permissions[root]["last_verified_turn_id"] = turn_id
+                if self._check_rollout_permissions(key, path, cutoff):
                     return
                 # The completion response can precede a buffered rollout write.
                 time.sleep(min(0.05, max(0.0, cutoff - time.monotonic())))

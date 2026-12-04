@@ -21,6 +21,16 @@ def write_json(path, data):
     write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
+def save_peer_evidence(directory, stage, number, error):
+    for category, evidence in (("partial", error.completed_replies), ("unverified", error.unverified_replies)):
+        if evidence:
+            try:
+                write_json(directory / f"{category}-{stage}-{number}.json", evidence)
+            except OSError as save_error:
+                if hasattr(error, "add_note"):
+                    error.add_note(f"Could not save {category} peer evidence: {save_error}")
+
+
 def write_text(path, value):
     with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8",
                                      delete=False) as stream:
@@ -417,6 +427,7 @@ def execute(request, directory, paths, deadline, remaining, *, interaction_dir=N
                     return result
                 reason = result["message"]
         except PeerRPCError as error:
+            save_peer_evidence(directory, "research", attempt, error)
             if error.failed_turns:
                 evidence = result or {"goal": request.get("goal") or request["plan"]["goal"]}
                 return {**evidence, "status": "peer_failed", "message": str(error)}

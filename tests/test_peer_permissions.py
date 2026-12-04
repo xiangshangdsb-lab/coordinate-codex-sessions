@@ -65,9 +65,6 @@ class PermissionHost(PeerRPC):
 
     def _submit(self, method, params, *, deadline):
         self.calls.append((method, params))
-        return 1
-
-    def _result(self, request_id, method, deadline):
         if self.delay_turn_context:
             def flush():
                 time.sleep(0.15)
@@ -80,7 +77,8 @@ class PermissionHost(PeerRPC):
         key = (PEER, TURN)
         self.finished_turns[key] = {"id": TURN, "status": "completed", "items": []}
         self.agent_outputs[key] = [{"type": "agentMessage", "phase": "final_answer", "text": "done"}]
-        return {"turn": self.finished_turns[key]}
+        self.messages.put({"id": 1, "result": {"turn": self.finished_turns[key]}})
+        return 1
 
 
 class HostPermissionTests(unittest.TestCase):

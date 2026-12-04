@@ -7,7 +7,7 @@ import sys
 import time
 from uuid import uuid4
 
-from auto import identifier, load, nonempty, run_lock, write_json
+from auto import identifier, load, nonempty, run_lock, save_peer_evidence, write_json
 from dsh_work_files import (as_text, baseline_read, cleanup_one, decode, edited, encode, install_one, local_name,
                             rollback_one, sha, snapshot, transaction_scope, verify_after)
 from peer_files import bind_workspace
@@ -182,13 +182,7 @@ def collect_answers(rpc, prompts, deadline, schema, directory, stage, turn_numbe
     except MissingPeerAnswers as error:
         return error.replies
     except PeerRPCError as error:
-        completed = getattr(error, "completed_replies", None)
-        if completed:
-            try:
-                write_json(directory / f"partial-{stage}-{turn_number}.json", completed)
-            except OSError as save_error:
-                if hasattr(error, "add_note"):
-                    error.add_note(f"Cannot save completed sibling answers: {save_error}")
+        save_peer_evidence(directory, stage, turn_number, error)
         raise
 
 

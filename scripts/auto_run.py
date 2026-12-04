@@ -701,17 +701,31 @@ class Run:
                             if thread not in outputs:
                                 self.apply(job, error="Peer completed without a final answer")
                     else:
-                        for thread, output in getattr(origin, "completed_replies", {}).items():
+                        completed = getattr(origin, "completed_replies", {})
+                        for thread, output in completed.items():
                             if thread in launches:
                                 self.apply(launches[thread], output)
+                        unverified = getattr(origin, "unverified_replies", {})
+                        if unverified:
+                            try:
+                                with transaction(self.db) as conn:
+                                    for thread, evidence in unverified.items():
+                                        if thread in launches:
+                                            job = launches[thread]
+                                            board.event(conn, "unverified_peer_reply", job["actor"], job["task_id"],
+                                                        dispatch_id=job["id"], thread_id=thread, **evidence)
+                            except (OSError, sqlite3.Error) as save_error:
+                                if hasattr(origin, "add_note"):
+                                    origin.add_note(f"Could not save unverified peer evidence: {save_error}")
                         failures = getattr(origin, "failed_turns", {})
                         if failures:
                             for thread, diagnosis in failures.items():
                                 if thread in launches:
                                     self.mark_failed_turn(launches[thread], diagnosis)
-                            raise PeerTurnFailure(self.terminal_turn_error() or str(exc)) from exc
+                            raise PeerTurnFailure(str(exc)) from exc
                         try:
-                            states = [self.reconcile_turn(job, thread) for thread, job in launches.items()]
+                            states = [self.reconcile_turn(job, thread) for thread, job in launches.items()
+                                      if thread not in completed]
                         except TransportFault:
                             raise exc
                         if "peer_failed" in states:

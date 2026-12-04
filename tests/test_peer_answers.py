@@ -4,9 +4,11 @@ import unittest
 from unittest.mock import patch
 import json
 import tempfile
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from peer_rpc import MissingPeerAnswers, PeerRPC, PeerRPCError
+from peer_permissions import PermissionGrant
+from peer_rpc import MissingPeerAnswers, PeerRPC, PeerRPCError, _END_OF_STREAM
 from peer_interaction import respond
 
 
@@ -63,6 +65,89 @@ class PeerAnswers(unittest.TestCase):
                 self.assertNotIsInstance(caught.exception, MissingPeerAnswers)
                 self.assertEqual(caught.exception.completed_replies, {"valid": "verified answer"})
                 self.assertIn("unsuccessful", caught.exception.failed_turns)
+
+    def streaming_batch(self, directory):
+        rpc = PeerRPC(directory, codex=sys.executable, team_members=True, inherit_permissions=True)
+        rpc.host_permissions = PermissionGrant(":danger-full-access", "danger-full-access",
+                                               {"type": "dangerFullAccess"}, "never", "user", "test")
+        for root in ("unfinished", "valid", "unverified", "unsuccessful"):
+            rpc.roots.add(root)
+            rpc.permissions[root] = {}
+        return rpc
+
+    def stream_finished(self, rpc, root, request_id, *, sandbox="danger-full-access", status="completed"):
+        turn_id = "turn-" + root
+        target = rpc.cwd / "sessions" / (root + ".jsonl")
+        target.parent.mkdir(exist_ok=True)
+        events = [{"type": "session_meta", "payload": {"id": root}},
+                  {"type": "turn_context", "payload": {
+                      "turn_id": turn_id, "sandbox_policy": {"type": sandbox},
+                      "active_permission_profile": {"id": ":" + sandbox}, "approval_policy": "never",
+                      "approvals_reviewer": "user",
+                  }}]
+        target.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        rpc.rollout_paths[root] = str(target)
+        rpc.messages.put({"id": request_id, "result": {"turn": {"id": turn_id}}})
+        rpc.messages.put({"method": "turn/completed", "params": {"threadId": root, "turn": {
+            **self.completed(root + " answer"), "id": turn_id, "status": status,
+        }}})
+
+    def test_stream_eof_preserves_verified_sibling_and_quarantines_permission_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"CODEX_HOME": tmp}):
+            rpc = self.streaming_batch(Path(tmp))
+            # The first turn/start never acknowledges. All three later replies can still be correlated.
+            self.stream_finished(rpc, "valid", 2)
+            self.stream_finished(rpc, "unverified", 3, sandbox="read-only")
+            self.stream_finished(rpc, "unsuccessful", 4, status="failed")
+            rpc.messages.put(_END_OF_STREAM)
+            with patch.object(rpc, "_send") as send, self.assertRaisesRegex(PeerRPCError, "closed its protocol stream") as caught:
+                rpc.run_turns(dict.fromkeys(("unfinished", "valid", "unverified", "unsuccessful"), "Inspect"), timeout=2)
+            error = caught.exception
+            self.assertEqual(error.completed_replies, {"valid": "valid answer"})
+            self.assertEqual(rpc.permissions["valid"]["last_verified_turn_id"], "turn-valid")
+            self.assertEqual(error.unverified_replies["unverified"]["turn_id"], "turn-unverified")
+            self.assertIn("readOnly", error.unverified_replies["unverified"]["reason"])
+            self.assertIn("unsuccessful", error.failed_turns)
+            self.assertEqual(sum(call.args[0]["method"] == "turn/start" for call in send.call_args_list), 4)
+
+    def test_timeout_preserves_a_sibling_verified_before_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"CODEX_HOME": tmp}):
+            rpc = self.streaming_batch(Path(tmp))
+            self.stream_finished(rpc, "valid", 1)
+            rpc.messages.put({"id": 2, "result": {"turn": {"id": "turn-unfinished"}}})
+            start = time.monotonic()
+            with patch.object(rpc, "_send"), self.assertRaisesRegex(PeerRPCError, "timed out") as caught:
+                rpc.run_turns({"valid": "finish", "unfinished": "wait"}, timeout=0.4)
+            self.assertLess(time.monotonic() - start, 1.0)
+            self.assertEqual(caught.exception.completed_replies, {"valid": "valid answer"})
+            self.assertEqual(rpc.permissions["valid"]["last_verified_turn_id"], "turn-valid")
+
+    def test_completion_received_during_permission_lookup_is_also_verified(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"CODEX_HOME": tmp}):
+            rpc = self.streaming_batch(Path(tmp))
+            rpc.messages.put({"id": 1, "result": {"turn": {"id": "turn-unverified"}}})
+            self.stream_finished(rpc, "valid", 2)
+            resolved_path = rpc.rollout_paths.pop("valid")
+            self.stream_finished(rpc, "unverified", 1, sandbox="read-only")
+            rpc.messages.put({"id": 3, "result": {"thread": {"path": resolved_path}}})
+            with patch.object(rpc, "_send"), self.assertRaisesRegex(PeerRPCError, "readOnly") as caught:
+                rpc.run_turns({"unverified": "finish during lookup", "valid": "finish first"}, timeout=1)
+            self.assertEqual(caught.exception.completed_replies, {"valid": "valid answer"})
+            self.assertEqual(set(caught.exception.unverified_replies), {"unverified"})
+
+    def test_missing_rollout_context_does_not_delay_another_siblings_proof(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"CODEX_HOME": tmp}):
+            rpc = self.streaming_batch(Path(tmp))
+            self.stream_finished(rpc, "unverified", 1)
+            rollout = Path(rpc.rollout_paths["unverified"])
+            rollout.write_text(rollout.read_text(encoding="utf-8").splitlines()[0] + "\n", encoding="utf-8")
+            self.stream_finished(rpc, "valid", 2)
+            rpc.messages.put({"id": 3, "result": {"turn": {"id": "turn-unfinished"}}})
+            with patch.object(rpc, "_send"), self.assertRaisesRegex(PeerRPCError, "timed out") as caught:
+                rpc.run_turns(dict.fromkeys(("unverified", "valid", "unfinished"), "Inspect"), timeout=0.5)
+            self.assertEqual(caught.exception.completed_replies, {"valid": "valid answer"})
+            self.assertEqual(set(caught.exception.unverified_replies), {"unverified"})
+            self.assertNotIn("last_verified_turn_id", rpc.permissions["unverified"])
 
     def test_interactive_request_is_delivered_and_reply_correlated_to_the_server_id(self):
         cases = (

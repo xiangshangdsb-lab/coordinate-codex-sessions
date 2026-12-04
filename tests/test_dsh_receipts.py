@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -15,6 +16,123 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from auto import write_json
 import dsh_bridge
 import dsh_headless
+
+
+class HeadlessDeadlineTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.project = Path(temp.name).resolve()
+
+    def run_fixture(self, source, prompt="goal", *, account_source=None, timeout=1):
+        output = io.StringIO()
+        argv = ["dsh_headless.py", "--workspace", str(self.project), "--runs-root", str(self.project / "runs"),
+                "--goal", "-", "--timeout", str(timeout)]
+        stdin = io.TextIOWrapper(io.BytesIO(prompt.encode("utf-8")))
+
+        def command(executable, install, account, env):
+            return [sys.executable, "-u", "-c", account_source if account else source]
+
+        started = time.monotonic()
+        with (patch.object(sys, "argv", argv), patch.object(sys, "stdin", stdin),
+              patch.object(sys, "stdout", output), patch.object(sys, "stderr", io.StringIO()),
+              patch.object(dsh_headless.shutil, "which", return_value=sys.executable),
+              patch.object(dsh_headless, "command", side_effect=command)):
+            code = dsh_headless.main()
+        elapsed = time.monotonic() - started
+        result = json.loads(output.getvalue())
+        self.assertEqual(result, json.loads((Path(result["record_dir"]) / "session.json").read_bytes()))
+        return code, result, elapsed
+
+    def test_blocked_stdin_preserves_partial_events_in_failed_receipt(self):
+        source = """
+import json, time
+print(json.dumps({'type': 'session', 'sessionId': 'blocked-input'}), flush=True)
+print(json.dumps({'type': 'tool_call', 'tool': 'codex_delegate', 'callId': 'one'}), flush=True)
+time.sleep(6)
+"""
+        code, result, elapsed = self.run_fixture(source, "a" * (8 * 1024 * 1024), timeout=2)
+        self.assertEqual(code, 1)
+        self.assertLess(elapsed, 3)
+        self.assertTrue(result["timed_out"])
+        self.assertIn("timed out", result["error"].lower())
+        self.assertEqual(result["session_id"], "blocked-input")
+        self.assertEqual(result["tool_calls"], {"codex_delegate": 1})
+
+    def test_wait_for_process_does_not_discard_completed_observations(self):
+        source = """
+import json, sys, time
+goal = sys.stdin.read()
+print(json.dumps({'type': 'final', 'text': goal}), flush=True)
+print(json.dumps({'type': 'tool_call', 'tool': 'codex_delegate', 'callId': 'edit'}), flush=True)
+print(json.dumps({'type': 'tool_result', 'callId': 'edit',
+                  'result': json.dumps({'status': 'applied', 'run_id': 'changed-code'})}), flush=True)
+print(json.dumps({'type': 'tool_call', 'tool': 'pwsh', 'callId': 'check',
+                  'input': {'command': 'python dsh_check.py', 'description': 'Project test'}}), flush=True)
+time.sleep(6)
+"""
+        code, result, elapsed = self.run_fixture(source, timeout=2)
+        self.assertEqual(code, 1)
+        self.assertLess(elapsed, 3)
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(result["answer"], "/dsh-codex-task goal")
+        self.assertEqual(result["project_checks"], [])
+        self.assertEqual(result["unverified_checks"], [{"description": "Project test", "after_runs": ["changed-code"]}])
+
+    def test_child_inheriting_stdout_is_stopped_after_process_exits(self):
+        child = """
+from pathlib import Path
+import time
+Path('started.txt').touch()
+for i in range(160):
+    if Path('continue.txt').exists():
+        Path('leaked.txt').touch()
+        break
+    time.sleep(0.05)
+"""
+        source = f"""
+import json, subprocess, sys, time
+from pathlib import Path
+sys.stdin.read()
+subprocess.Popen([sys.executable, '-c', {child!r}], close_fds=False)
+for i in range(60):
+    if Path('started.txt').exists():
+        break
+    time.sleep(0.05)
+print(json.dumps({{'type': 'session', 'sessionId': 'child-stdout'}}), flush=True)
+"""
+        code, result, elapsed = self.run_fixture(source, timeout=4)
+        self.assertEqual(code, 1)
+        self.assertTrue((self.project / "started.txt").is_file())
+        self.assertLess(elapsed, 5)
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(result["session_id"], "child-stdout")
+        (self.project / "continue.txt").touch()
+        time.sleep(0.2)
+        self.assertFalse((self.project / "leaked.txt").exists())
+
+    def test_credentials_fallback_uses_original_deadline_and_preserves_observations(self):
+        profile = """
+import json, sys, time
+sys.stdin.read()
+print(json.dumps({'type': 'session', 'sessionId': 'profile-attempt'}), flush=True)
+time.sleep(1.6)
+print(json.dumps({'type': 'status', 'phase': 'turn_end',
+                  'reason': {'kind': 'error', 'error': {'code': 'MISSING_CREDENTIAL'}}}), flush=True)
+"""
+        account = """
+import json, sys, time
+sys.stdin.read()
+print(json.dumps({'type': 'session', 'sessionId': 'account-attempt'}), flush=True)
+time.sleep(7)
+"""
+        code, result, elapsed = self.run_fixture(profile, account_source=account, timeout=4)
+        self.assertEqual(code, 1)
+        self.assertLess(elapsed, 4.75)
+        self.assertTrue(result["timed_out"])
+        self.assertEqual(result["session_id"], "account-attempt")
+        self.assertEqual(result["profile_attempt"]["session_id"], "profile-attempt")
+        self.assertEqual(result["profile_attempt"]["error_code"], "MISSING_CREDENTIAL")
 
 
 class ReceiptTests(unittest.TestCase):

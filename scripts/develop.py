@@ -8,7 +8,7 @@ import sys
 import time
 from uuid import uuid4
 
-from auto import identifier, load, nonempty, run_lock, write_json
+from auto import identifier, load, nonempty, run_lock, save_peer_evidence, write_json
 from develop_files import (as_text, baseline_read, cleanup_one, decode, edited, encode, install_one,
                            local_name, rollback_one, sha, snapshot, transaction_scope, verify_after)
 from peer_files import bind_workspace
@@ -238,8 +238,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
         except MissingPeerAnswers as exc:
             replies = exc.replies
         except PeerRPCError as exc:
-            if getattr(exc, "completed_replies", None):
-                write_json(directory / f"partial-authors-{round_number}.json", exc.completed_replies)
+            save_peer_evidence(directory, "authors", round_number, exc)
             raise
         for label in pending:
             try:
@@ -273,8 +272,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
             except MissingPeerAnswers as exc:
                 verdicts = exc.replies
             except PeerRPCError as exc:
-                if getattr(exc, "completed_replies", None):
-                    write_json(directory / f"partial-reviews-{round_number}.json", exc.completed_replies)
+                save_peer_evidence(directory, "reviews", round_number, exc)
                 raise
             malformed = {}
             for label in pending_reviews:

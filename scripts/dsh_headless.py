@@ -1,10 +1,12 @@
 """Give a goal to DeepSeek Harness and verify that real Codex workers answered."""
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
 from pathlib import Path
+from queue import Empty, Queue
 import re
 import shutil
 import signal
@@ -77,7 +79,7 @@ def check_receipt(output, arguments, project):
 def collect(stream, observation, *, verifier=None, project=None):
     pending = {}
     applied = set()
-    with stream:
+    try:
         for line in stream:
             try:
                 event = json.loads(line)
@@ -133,47 +135,169 @@ def collect(stream, observation, *, verifier=None, project=None):
                 observation["error_code"] = (reason.get("error") or {}).get("code")
             elif kind == "final":
                 observation["answer"] = event.get("text")
-    for _tool, _arguments, summary, coverage, attempted in pending.values():
-        if coverage and attempted:
-            observation.setdefault("unverified_checks", []).append({"description": summary, "after_runs": coverage})
+    finally:
+        for _tool, _arguments, summary, coverage, attempted in pending.values():
+            if coverage and attempted:
+                observation.setdefault("unverified_checks", []).append({"description": summary, "after_runs": coverage})
 
 
-def stop(process):
-    if process.poll() is not None:
-        return
-    if os.name == "nt":
-        subprocess.run([os.path.join(os.environ["SystemRoot"], "System32", "taskkill.exe"),
-                        "/PID", str(process.pid), "/T", "/F"], stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
-    else:
+class DSHTimeout(TimeoutError):
+    pass
+
+
+def remaining(deadline, activity):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise DSHTimeout(f"DSH timed out while {activity}")
+    return seconds
+
+
+class WindowsJob:
+    """Keep the batch shim's descendants identifiable even if the shim exits early."""
+
+    def __init__(self):
+        from ctypes.wintypes import BOOL, HANDLE, LPCWSTR, LPVOID, UINT
+
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        for name, arguments, result in (
+            ("CreateJobObjectW", (LPVOID, LPCWSTR), HANDLE),
+            ("AssignProcessToJobObject", (HANDLE, HANDLE), BOOL),
+            ("TerminateJobObject", (HANDLE, UINT), BOOL),
+            ("CloseHandle", (HANDLE,), BOOL),
+        ):
+            api = getattr(self.kernel, name)
+            api.argtypes, api.restype = arguments, result
+        self.resume = ctypes.WinDLL("ntdll").NtResumeProcess
+        self.resume.argtypes, self.resume.restype = (HANDLE,), ctypes.c_long
+        self.handle = self.kernel.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def start(self, process):
+        # Popen owns the process handle and closes the primary thread handle.
+        # Resume only after assigning the suspended process to the job.
+        if not self.kernel.AssignProcessToJobObject(self.handle, int(process._handle)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        status = self.resume(int(process._handle))
+        if status < 0:
+            raise OSError(f"Could not resume the DSH process (NTSTATUS 0x{status & 0xffffffff:08x})")
+
+    def close(self, *, terminate):
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    process.wait()
+            if terminate and not self.kernel.TerminateJobObject(self.handle, 1):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            self.kernel.CloseHandle(self.handle)
 
 
-def invoke(executable, install, project, runs, prompt, account, timeout):
+def stdout_lines(stream, deadline, finished):
+    messages = Queue()
+
+    def read():
+        try:
+            with stream:
+                for line in stream:
+                    if finished.is_set():
+                        break
+                    messages.put(line)
+        except OSError as error:
+            messages.put(error)
+        finally:
+            messages.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    while True:
+        try:
+            message = messages.get(timeout=remaining(deadline, "reading its output"))
+        except Empty as error:
+            raise DSHTimeout("DSH timed out while reading its output") from error
+        if message is None:
+            return
+        if isinstance(message, OSError):
+            raise message
+        yield message
+
+
+def invoke(executable, install, project, runs, prompt, account, timeout, *, deadline=None):
+    deadline = time.monotonic() + timeout if deadline is None else deadline
     env = dict(os.environ, COORDINATE_RUNS_ROOT=str(runs))
     observation = {"tool_calls": {}, "provider": "account" if account else "profile"}
-    with subprocess.Popen(command(executable, install, account, env), cwd=project, env=env,
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          start_new_session=os.name != "nt",
-                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
-        reader = threading.Thread(target=collect, args=(process.stdout, observation),
-                                  kwargs={"verifier": (install / "scripts/dsh_check.py").resolve(), "project": project},
-                                  daemon=True)
-        reader.start()
+    process = None
+    job = None
+    finished = threading.Event()
+    write_errors = []
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    def send_prompt():
         try:
-            try:
+            with process.stdin:
                 process.stdin.write(prompt.encode("utf-8"))
+        except BrokenPipeError:
+            pass
+        except OSError as error:
+            write_errors.append(error)
+
+    completed = False
+    try:
+        launch = command(executable, install, account, env)
+        remaining(deadline, "starting the process")
+        if os.name == "nt":
+            job = WindowsJob()
+            flags |= 0x00000004  # CREATE_SUSPENDED avoids escaping the job at spawn.
+        process = subprocess.Popen(launch, cwd=project, env=env, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   start_new_session=os.name != "nt", creationflags=flags)
+        if job is not None:
+            try:
+                job.start(process)
+            except OSError:
+                process.kill()  # Assignment might have failed before the job owned it.
                 process.stdin.close()
-            except BrokenPipeError:
-                pass
-            observation["exit"] = process.wait(timeout=timeout)
-        finally:
-            stop(process)
-            reader.join(5)
+                process.stdout.close()
+                raise
+        writer = threading.Thread(target=send_prompt, daemon=True)
+        writer.start()
+        collect(stdout_lines(process.stdout, deadline, finished), observation,
+                verifier=(install / "scripts/dsh_check.py").resolve(), project=project)
+        try:
+            observation["exit"] = process.wait(timeout=remaining(deadline, "waiting for the process"))
+        except subprocess.TimeoutExpired as error:
+            raise DSHTimeout("DSH timed out while waiting for the process") from error
+        writer.join(remaining(deadline, "sending input"))
+        if writer.is_alive():
+            raise DSHTimeout("DSH timed out while sending or closing its input")
+        if write_errors:
+            raise write_errors[0]
+        completed = True
+    except DSHTimeout as error:
+        observation.update(timed_out=True, error=str(error))
+    except OSError as error:
+        observation["error"] = str(error)
+    finally:
+        finished.set()
+        try:
+            if job is not None:
+                job.close(terminate=not completed)
+            elif process is not None and not completed:
+                # A descendant can still own a pipe even when the root has exited.
+                os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError as error:
+            observation["cleanup_error"] = str(error)
+            if process is not None and process.poll() is None:
+                try:
+                    process.kill()
+                except OSError as kill_error:
+                    observation["cleanup_error"] += f". Could not terminate the DSH process: {kill_error}"
+        if process is not None and "exit" not in observation:
+            seconds = max(0, deadline - time.monotonic())
+            try:
+                observation["exit"] = process.wait(timeout=seconds)
+            except subprocess.TimeoutExpired:
+                observation["process_exit_unconfirmed"] = True
+                # Reap asynchronously without extending the caller's deadline.
+                threading.Thread(target=process.wait, daemon=True).start()
     return observation
 
 
@@ -239,13 +363,16 @@ def main():
         print(str(record), file=sys.stderr, flush=True)
         prompt = "/dsh-codex-task " + goal.strip()
         deadline = time.monotonic() + args.timeout
-        observation = invoke(executable, install, project, runs, prompt, args.account, args.timeout)
-        if (not args.account and observation.get("error_code") == "MISSING_CREDENTIAL"
+        observation = invoke(executable, install, project, runs, prompt, args.account, args.timeout, deadline=deadline)
+        if (not args.account and not observation.get("error") and not observation.get("cleanup_error")
+                and time.monotonic() < deadline and observation.get("error_code") == "MISSING_CREDENTIAL"
                 and not observation["tool_calls"] and not any(runs.iterdir())):
-            observation = invoke(executable, install, project, runs, prompt, True,
-                                 max(0, deadline - time.monotonic()))
+            result["profile_attempt"] = observation
+            observation = invoke(executable, install, project, runs, prompt, True, args.timeout, deadline=deadline)
         result.update(observation)
-        if (observation.get("exit") or observation.get("turn_end") != "completed"
+        if observation.get("error") or observation.get("cleanup_error"):
+            raise ValueError(observation.get("error") or observation["cleanup_error"])
+        if (observation.get("exit") != 0 or observation.get("turn_end") != "completed"
                 or not observation.get("answer")):
             raise ValueError("DSH did not complete its turn: " + str(observation.get("error_code") or observation.get("exit")))
         if not observation["tool_calls"].get("codex_delegate"):

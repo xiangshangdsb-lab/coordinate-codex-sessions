@@ -28,6 +28,8 @@ python -X utf8 scripts/dsh_headless.py --workspace ./my-project --goal "请修�
 
 `--account` 使用 DSH 内置的 DeepSeek 账号服务和现有登录。默认先尝试当前 headless 模型配置；如果 DSH 在调用任何工具前明确返回缺少凭据，启动器可自动用现有账号再试一次。账户覆盖配置仅作用于这次进程。私有运行记录可以通过 `--runs-root` 放到项目外的指定目录。只需 headless 的环境可在初次安装时添加 `--headless-only`。
 
+`--timeout` 为本次运行的总预算，覆盖凭据回退、标准输入的写入和关闭、输出读取、等待及收尾。超时时启动器结束本轮 DSH 进程及其所属进程树，`session.json` 保留已观察到的会话、答复及工具和验收记录，并标记 `timed_out`。退出状态未能在预算内确认时，回执记录 `process_exit_unconfirmed`。
+
 需要直接接入 DSH 命令行或排查启动问题时，安装结果的 `native_overlay` 给出了完整配置路径。在项目目录运行下列命令，从标准输入传入 UTF-8 任务并结束输入。现有账号模式可再加 `--patch` 并传入已安装技能的 `references/dsh-account.yml`。
 
 ```sh

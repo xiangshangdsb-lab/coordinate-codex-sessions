@@ -53,11 +53,16 @@ class Development(unittest.TestCase):
         self.assertTrue(all(worker["reviewer_thread_id"] != worker["thread_id"] for worker in result["workers"]))
 
     def test_real_transport_failure_is_not_retried_as_missing_final(self):
-        self.rpc.run_turns.side_effect = PeerRPCError("protocol stream closed")
+        verified = {self.a: self.propose("a.txt")}
+        unverified = {self.b: {"turn_id": "turn-b", "reason": "proof unavailable", "text": self.propose("b.txt")}}
+        self.rpc.run_turns.side_effect = PeerRPCError("protocol stream closed", completed_replies=verified,
+                                                      unverified_replies=unverified)
         with self.assertRaisesRegex(PeerRPCError, "protocol stream closed"):
             develop.collaborate(self.rpc, self.plan, {"a.txt": b"old", "b.txt": b"old"},
                                 self.root, time.monotonic() + 10, {}, project="Fixture")
         self.assertEqual(self.rpc.run_turns.call_count, 1)
+        self.assertEqual(develop.load(next(self.root.glob("partial-authors-*.json"))), verified)
+        self.assertEqual(develop.load(next(self.root.glob("unverified-authors-*.json"))), unverified)
 
     def test_declared_read_dependency_is_part_of_prewrite_and_cold_checks(self):
         run = self.root / "run"

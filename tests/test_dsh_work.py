@@ -458,7 +458,9 @@ class Wave(unittest.TestCase):
                 directory = self.run / stage
                 directory.mkdir()
                 calls = []
-                error = work.PeerRPCError("another turn failed")
+                quarantined = {"other": {"turn_id": "other-turn", "reason": "no permission evidence",
+                                         "text": '{"approved":true,"reason":"unverified"}'}}
+                error = work.PeerRPCError("another turn failed", unverified_replies=quarantined)
                 schema_with_error = work.PROPOSAL if stage == "authors" else work.REVIEW
                 completed = ('{"outcome":"satisfied","summary":"completed author","edits":[]}'
                              if stage == "authors" else '{"approved":true,"reason":"completed independent review"}')
@@ -483,6 +485,9 @@ class Wave(unittest.TestCase):
                 reply_files = list(directory.glob(f"partial-{stage}-*.json"))
                 self.assertEqual(len(reply_files), 1)
                 self.assertEqual(work.load(reply_files[0]), error.completed_replies)
+                proof_files = list(directory.glob(f"unverified-{stage}-*.json"))
+                self.assertEqual(len(proof_files), 1)
+                self.assertEqual(work.load(proof_files[0]), quarantined)
 
 
 if __name__ == "__main__":

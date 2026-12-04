@@ -2,12 +2,12 @@
 
 给出一个项目目标，多个独立 Codex 会话分工推进、交叉复核，由发起方整合并在原项目测试。仓库提供两个独立安装包，分别由 Codex 主聊天和 DeepSeek Harness 发起协作。
 
-当前公开发行版为 Codex Team v1.5.1 和 DSH-Codex Task v2.2.1。两版核对工作会话的实际权限并支持转交宿主交互请求。V2 的独立批准绑定整批候选和关键依赖。外层命令仍可正常执行，无法确认其内层测试结果时将验收记为未核验。
+当前公开发行版为 Codex Team v1.5.2 和 DSH-Codex Task v2.2.2。断流或超时会保留已核验的组员答复，并单独记录未核验的证据。DSH 无界面入口使用同一总期限处理输入、等待和进程收尾。真实登录测试已派出 Codex 工作会话，但 DSH 主会话在总期限内未返回最终答复。
 
 | 版本 | 在哪里给目标 | 谁负责交付 | 安装包 |
 | --- | --- | --- | --- |
-| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [下载 v1.5.1 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.5.1/codex-team.zip) · [发布说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.5.1) |
-| **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [下载 v2.2.1 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.1/dsh-codex-task.zip) · [发布说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.2.1) |
+| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [下载 v1.5.2 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.5.2/codex-team.zip) · [发布说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.5.2) |
+| **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [下载 v2.2.2 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.2/dsh-codex-task.zip) · [发布说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.2.2) |
 
 **Codex Team V1** 在派工前分别评估每项职责，包括复核和各层原生助手。常规任务默认用 `gpt-6.2-sol / ultra`，困难或重要任务默认用 `gpt-6.2-astra / ultra`，同一批可逐项选档。用户指定的模型和思考强度分别优先。**DSH-Codex Task V2** 默认用 `gpt-6.2-sol / ultra`，其 `routine` 档仍用 `gpt-6.2-sol / medium`。
 

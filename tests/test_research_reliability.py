@@ -211,7 +211,8 @@ class ResearchReliabilityTests(unittest.TestCase):
             return result
 
         plan = self.plan(*(route(source) for source in names), route("target", names))
-        result = run(plan, self.directory, Host(answer), timeout_seconds=30)
+        # This case checks source coverage across hundreds of persistent dispatches.
+        result = run(plan, self.directory, Host(answer), timeout_seconds=90)
         self.assertEqual(result["status"], "completed", result["message"])
         self.assertEqual(len(downstream_work), 1)
         self.assertEqual(len(downstream_reviews), 2)
