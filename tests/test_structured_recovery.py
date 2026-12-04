@@ -116,3 +116,14 @@ class StructuredRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(PeerRPCError, "Disconnected"):
             self.recover()
         self.rpc.run_turns.assert_called_once()
+
+    def test_terminal_history_cannot_consume_a_correction_or_restart_work(self):
+        for status in ("failed", "interrupted"):
+            with self.subTest(status=status):
+                self.rpc.reset_mock()
+                self.rpc.find_turn.side_effect = [{"status": status, "error": "Terminal host diagnostic"}, None]
+                with self.assertRaisesRegex(PeerRPCError, "Terminal host diagnostic") as raised:
+                    self.recover()
+                self.assertIn(status, raised.exception.failed_turns["root"])
+                self.rpc.find_turn.assert_called_once_with("root", "stage-1", timeout=3)
+                self.rpc.run_turns.assert_not_called()

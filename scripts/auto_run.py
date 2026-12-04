@@ -54,6 +54,10 @@ class TransportFault(Exception):
     """An operation failed at the peer transport boundary."""
 
 
+class PeerTurnFailure(Exception):
+    """The host reported a terminal failure for an assigned turn."""
+
+
 def object_schema(**properties):
     return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
 
@@ -600,6 +604,19 @@ class Run:
         conn.execute("UPDATE tasks SET state = 'ready', owner = NULL, token = NULL, lease_until = NULL, "
                      "reviewer = ?, review_note = ? WHERE id = ?", (actor, note, task_id))
 
+    def mark_failed_turn(self, dispatch, diagnosis):
+        with transaction(self.db) as conn:
+            conn.execute("UPDATE dispatches SET state = 'peer_failed', error = ? WHERE id = ? AND state = 'sent'",
+                         (diagnosis[:1000], dispatch["id"]))
+
+    def terminal_turn_error(self):
+        with transaction(self.db, write=False) as conn:
+            rows = list(conn.execute("SELECT task_id, actor, stage, error FROM dispatches "
+                                     "WHERE state = 'peer_failed' ORDER BY id"))
+        if rows:
+            return "; ".join(f"{row['task_id']} ({row['stage']}, {row['actor']}): {row['error']}" for row in rows)
+        return None
+
     def reconcile_turn(self, job, thread):
         lookup_timeout = min(30, self.remaining())
         first_seen = self.running_since.get(job["id"])
@@ -619,6 +636,10 @@ class Run:
                 self.apply(job, output)
             else:
                 self.apply(job, error="Peer completed without a final answer")
+        elif status in ("failed", "interrupted"):
+            self.mark_failed_turn(job, f"{status}: {previous.get('error') or 'No host diagnostic'}")
+            self.running_since.pop(job["id"], None)
+            return "peer_failed"
         elif status in ("inprogress", "running", "queued", "pending"):
             if previous.get("live") is False:
                 self.apply(job, error="The previous host stopped before this peer turn finished")
@@ -633,6 +654,12 @@ class Run:
     def dispatch(self, pending, peers):
         if len({job["actor"] for job in pending}) != len(pending):
             raise AutoRunError("A peer already has a pending dispatch")
+        # Read all prior results before sending any new work. A terminal sibling
+        # must not hide a completed answer later in the same persisted batch.
+        recovered = {job["id"]: self.reconcile_turn(job, peers[job["actor"]])
+                     for job in pending if job["state"] == "sent"}
+        if "peer_failed" in recovered.values():
+            raise PeerTurnFailure(self.terminal_turn_error())
         for stage in ("review", "recheck", "work"):
             launches = {}
             running = []
@@ -641,7 +668,7 @@ class Run:
                     self.apply(job, job["output"], job["error"])
                     continue
                 thread = peers[job["actor"]]
-                state = self.reconcile_turn(job, thread) if job["state"] == "sent" else "missing"
+                state = recovered.get(job["id"], "missing")
                 if state == "missing":
                     if job["sends"] < MAX_SENDS:
                         launches[thread] = job
@@ -667,17 +694,29 @@ class Run:
                     outputs = self.rpc_call("run_turns", prompts,
                                             timeout=self.batch_timeout(), output_schema=WORK_SCHEMA if stage == "work" else REVIEW_SCHEMA)
                 except TransportFault as exc:
-                    if isinstance(exc.__cause__, MissingPeerAnswers):
-                        outputs = exc.__cause__.replies
+                    origin = exc.__cause__
+                    if isinstance(origin, MissingPeerAnswers):
+                        outputs = origin.replies
                         for thread, job in launches.items():
                             if thread not in outputs:
                                 self.apply(job, error="Peer completed without a final answer")
                     else:
+                        for thread, output in getattr(origin, "completed_replies", {}).items():
+                            if thread in launches:
+                                self.apply(launches[thread], output)
+                        failures = getattr(origin, "failed_turns", {})
+                        if failures:
+                            for thread, diagnosis in failures.items():
+                                if thread in launches:
+                                    self.mark_failed_turn(launches[thread], diagnosis)
+                            raise PeerTurnFailure(self.terminal_turn_error() or str(exc)) from exc
                         try:
-                            recovered = [self.reconcile_turn(job, thread) for thread, job in launches.items()]
+                            states = [self.reconcile_turn(job, thread) for thread, job in launches.items()]
                         except TransportFault:
                             raise exc
-                        if "missing" in recovered:
+                        if "peer_failed" in states:
+                            raise PeerTurnFailure(self.terminal_turn_error()) from exc
+                        if "missing" in states:
                             raise exc
                         continue
                 for thread, output in outputs.items():
@@ -747,6 +786,9 @@ class Run:
 
     def execute(self):
         self.setup()
+        failure = self.terminal_turn_error()
+        if failure:
+            return self.report("peer_failed", failure)
         state = self.finish_if_ready()
         if state != "active":
             return self.report(state, f"Task board is {state}.")
@@ -765,9 +807,17 @@ class Run:
                         return self.report(state, f"Task board is {state}.")
                     return self.report("blocked", "No remaining route is eligible for work or review within the current round limits.")
                 self.dispatch(pending, peers)
+        except PeerTurnFailure as exc:
+            return self.report("peer_failed", str(exc))
         except TimeoutError as exc:
+            failure = self.terminal_turn_error()
+            if failure:
+                return self.report("peer_failed", failure)
             return self.report("timeout", str(exc))
         except TransportFault as exc:
+            failure = self.terminal_turn_error()
+            if failure:
+                return self.report("peer_failed", failure)
             status = "timeout" if time.monotonic() >= self.deadline else "transport_error"
             return self.report(status, str(exc))
 

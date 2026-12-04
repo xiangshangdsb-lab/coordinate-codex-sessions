@@ -18,7 +18,7 @@ FILES = (
     "references/development.md", "references/test-cleanup.md", "references/workflow.md",
     "scripts/auto.py", "scripts/auto_run.py", "scripts/board.py", "scripts/develop.py",
     "scripts/develop_files.py", "scripts/install_codex.py", "scripts/install_files.py", "scripts/notify.py",
-    "scripts/peer_files.py", "scripts/peer_rpc.py", "scripts/test_cleanup.py",
+    "scripts/peer_files.py", "scripts/peer_interaction.py", "scripts/peer_permissions.py", "scripts/peer_rpc.py", "scripts/test_cleanup.py",
     "scripts/test_session_store.py", "scripts/worker_models.py",
 )
 
@@ -48,7 +48,7 @@ ROUTING = """## Codex Team 项目开发分工
 
 按技能所述，在启动每位作者、复核人或各层原生助手前，逐项选择配置。同批按各自职责配置。V1 常规默认 gpt-6.2-sol / ultra，困难或重要默认 gpt-6.2-astra / ultra。用户指定的模型和思考强度分别优先。使用当前宿主支持的设置，报告不可用项，实际配置不可见时标为未知。替换配置须经用户授权。
 
-独立会话的开发与互审经上述 V1 入口执行。每份候选由另一名独立组员复核，可依据静态检查批准。主聊天核对同一运行回执中的作者、复核人、改动及批准，在原项目运行测试并检查退出码。已有运行先查状态，沿用仍有效的证据，确认需要时再续跑或交接。"""
+独立会话的开发与互审经上述 V1 入口执行。每份候选由另一名独立组员复核，可依据静态检查批准。主聊天核对同一运行回执中的作者、复核人、改动及批准，在原项目运行测试并检查退出码。已有运行先查状态，沿用仍有效的证据，确认需要时再续跑或交接。运行中查看请求，宿主需要用户输入或批准时由主聊天转达并传回实际答复。"""
 
 
 def digest(data):

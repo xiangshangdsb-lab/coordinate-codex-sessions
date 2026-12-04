@@ -65,6 +65,19 @@ class Wave(unittest.TestCase):
         self.assertEqual([], list(self.root.glob(".dsh-*")))
         self.assertEqual(1, self.a.stat().st_nlink)
 
+    def test_current_markers_without_approvals_cannot_authorize_new_writes(self):
+        for marker in ("review_read_files", "review_workers"):
+            with self.subTest(marker=marker):
+                self.a.write_bytes(b"before")
+                self.b.unlink(missing_ok=True)
+                journal = self.transaction()
+                journal[marker] = {}
+                with self.assertRaisesRegex(ValueError, "approval"):
+                    self.settle(journal)
+                self.assertEqual(journal["phase"], "reviewed")
+                self.assertEqual(self.a.read_bytes(), b"before")
+                self.assertFalse(self.b.exists())
+
     def test_wrong_workspace_resume_preserves_result(self):
         j = self.transaction()
         j["workspace"] = str(self.root.resolve())
@@ -208,6 +221,52 @@ class Wave(unittest.TestCase):
         self.assertFalse(self.b.exists())
         self.assertEqual(b"before", self.a.read_bytes())
 
+    def test_review_with_extra_properties_cannot_approve_a_candidate(self):
+        class MockRPC:
+            def start_root(self):
+                return uuid4().hex
+
+            def run_turns(self, prompts, timeout, schema):
+                if schema == work.REVIEW:
+                    raw = '{"approved":true,"reason":"claimed approval","helpers":[]}'
+                else:
+                    raw = '{"outcome":"satisfied","summary":"already done","edits":[]}'
+                return dict.fromkeys(prompts, raw)
+
+        result = {}
+        with self.assertRaisesRegex(ValueError, "Invalid review decision"):
+            work.collaborate(MockRPC(), self.plan, self.before, self.run, time.monotonic()+5, result)
+        self.assertEqual(result["evidence"], {})
+        self.assertFalse(self.b.exists())
+
+    def test_proposal_with_extra_properties_cannot_reach_formal_review(self):
+        for malformed in (
+            {"outcome": "satisfied", "summary": "claimed completion", "edits": [], "helpers": []},
+            {"outcome": "edit", "summary": "claimed change",
+             "edits": [{"path": "a.txt", "before": "before", "after": "target", "helpers": []}]},
+        ):
+            with self.subTest(malformed=malformed):
+                cases = self
+
+                class MockRPC:
+                    def start_root(self):
+                        return uuid4().hex
+
+                    def run_turns(self, prompts, timeout, schema):
+                        cases.assertEqual(schema, work.PROPOSAL, "Malformed proposal reached formal review")
+                        responses = {}
+                        for root, prompt in prompts.items():
+                            assignment = json.loads(prompt.split("\n", 1)[1])["your_assignment"]["id"]
+                            responses[root] = json.dumps(
+                                malformed if assignment == "a" else {
+                                    "outcome": "satisfied", "summary": "verified own file", "edits": [],
+                                })
+                        return responses
+
+                with self.assertRaisesRegex(ValueError, "fields"):
+                    work.collaborate(MockRPC(), self.plan, self.before, self.run, time.monotonic()+5, {})
+                self.assertFalse(self.b.exists())
+
     def test_cold_resume_after_completion_detects_later_user_change(self):
         j = self.transaction()
         self.settle(j)
@@ -276,7 +335,7 @@ class Wave(unittest.TestCase):
             self.assertEqual(hashlib.sha256(expected_basis).hexdigest(), result["evidence"][label]["baseline_sha256"])
 
     def test_missing_author_final_retries_only_missing_assignment(self):
-        calls = []
+        calls, review_calls = [], []
 
         class MockRPC:
             def start_root(self):
@@ -284,6 +343,7 @@ class Wave(unittest.TestCase):
 
             def run_turns(self, prompts, timeout, schema):
                 if schema == work.REVIEW:
+                    review_calls.append(set(prompts))
                     return dict.fromkeys(prompts, '{"approved":true,"reason":"checked"}')
                 calls.append(list(prompts))
                 answers = dict.fromkeys(prompts, '{"outcome":"satisfied","summary":"checked","edits":[]}')
@@ -295,9 +355,134 @@ class Wave(unittest.TestCase):
         result = {}
         self.assertEqual(work.collaborate(MockRPC(), self.plan, self.before, self.run, time.monotonic()+5, result), {})
         self.assertEqual(calls[1], [calls[0][0]])
-        self.assertEqual([result["evidence"][task]["round"] for task in ("a", "b")], [2, 1])
+        self.assertEqual(review_calls, [set(calls[0])])
+        self.assertEqual([result["evidence"][task]["round"] for task in ("a", "b")], [1, 1])
         self.assertTrue(all(record["author_thread_id"] != record["reviewer_thread_id"]
                             for record in result["evidence"].values()))
+
+    def test_review_rechecks_a_unchanged_candidate_against_revised_sibling(self):
+        author_calls, review_calls = [], []
+
+        class MockRPC:
+            def start_root(self):
+                return str(uuid4())
+
+            def run_turns(self, prompts, timeout, schema):
+                payloads = {root: json.loads(prompt.split("\n", 1)[1]) for root, prompt in prompts.items()}
+                if schema == work.REVIEW:
+                    review_calls.append({item["review_assignment"]["id"]: item for item in payloads.values()})
+                    return {root: json.dumps({
+                        "approved": item["review_assignment"]["id"] == "a" or len(review_calls) > 1,
+                        "reason": "independent composition check",
+                    }) for root, item in payloads.items()}
+                author_calls.append({item["your_assignment"]["id"] for item in payloads.values()})
+                replies = {}
+                for root, item in payloads.items():
+                    label = item["your_assignment"]["id"]
+                    rel = item["your_assignment"]["files"][0]
+                    after = "A" if label == "a" else ("unsupported" if len(author_calls) == 1 else "compatible")
+                    replies[root] = json.dumps({
+                        "outcome": "edit", "summary": after,
+                        "edits": [{"path": rel, "before": "before" if label == "a" else "", "after": after}],
+                    })
+                return replies
+
+        result = {}
+        self.assertEqual(work.collaborate(MockRPC(), self.plan, self.before, self.run, time.monotonic()+5, result),
+                         {"a.txt": b"A", "new.txt": b"compatible"})
+        self.assertEqual(author_calls, [{"a", "b"}, {"b"}])
+        self.assertEqual([set(batch) for batch in review_calls], [{"a", "b"}, {"a", "b"}])
+        self.assertEqual(review_calls[0]["a"]["other_proposals"]["b"]["edits"][0]["after"], "unsupported")
+        self.assertEqual(review_calls[1]["a"]["other_proposals"]["b"]["edits"][0]["after"], "compatible")
+        final_keys = {item["combination_sha256"] for item in result["evidence"].values()}
+        self.assertEqual(final_keys, {review_calls[1]["a"]["combination_sha256"]})
+        self.assertNotIn(review_calls[0]["a"]["combination_sha256"], final_keys)
+
+    def test_new_review_dependency_is_frozen_before_approval_and_checked_on_cold_resume(self):
+        rules = self.root / "rules.cfg"
+        rules.write_bytes(b"rules that the author did not report")
+        plan_path = self.run / "plan.json"
+        plan_path.write_text(json.dumps(self.plan), encoding="utf-8")
+        directory = self.run / "wave"
+        review_calls = []
+
+        def reply(prompts, timeout, schema):
+            if schema == work.PROPOSAL:
+                return {root: json.dumps({
+                    "outcome": "edit", "summary": f"{root} proposed useful work",
+                    "edits": [{"path": "a.txt" if root == "alpha" else "new.txt",
+                               "before": "before" if root == "alpha" else "", "after": "target"}],
+                }) for root in prompts}
+            payloads = {root: json.loads(prompt.split("\n", 1)[1]) for root, prompt in prompts.items()}
+            review_calls.append(payloads)
+            replies = dict.fromkeys(prompts, '{"approved":true,"reason":"reviewed current candidate"}')
+            if len(review_calls) == 1:
+                replies["beta"] = json.dumps({"approved": False, "reason": 'read_files: ["rules.cfg"]'})
+            return replies
+
+        args = ["--workspace", str(self.root), "--run-dir", str(directory)]
+        with patch.object(work, "PeerRPC") as transport, redirect_stdout(io.StringIO()) as output:
+            rpc = transport.return_value.__enter__.return_value
+            rpc.start_root.side_effect = ["alpha", "beta"]
+            rpc.profiles = {}
+            rpc.run_turns.side_effect = reply
+            self.assertEqual(work.main([*args, "--plan", str(plan_path)]), 0, output.getvalue())
+        self.assertEqual(len(review_calls), 2)
+        second = review_calls[-1]["beta"]
+        self.assertEqual(second["review_assignment"]["read_files"], ["rules.cfg"])
+        self.assertEqual(second["baseline_sha256"]["rules.cfg"], fs.sha(rules.read_bytes()))
+        journal = work.load(directory / "transaction.json")
+        self.assertIn("rules.cfg", journal["bindings"])
+        self.assertEqual(journal["baseline"]["rules.cfg"], fs.sha(rules.read_bytes()))
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(work.main([*args, "--resume"]), 0, output.getvalue())
+        revised_batch = work.load(directory / "proposals-2.json")
+        candidate_snapshot = directory / "proposals-2.json"
+        stale_batch = json.loads(json.dumps(revised_batch))
+        stale_batch["b"]["summary"] = "unapproved sibling evidence"
+        work.write_json(candidate_snapshot, stale_batch)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(work.main([*args, "--resume"]), 1)
+        self.assertIn("complete candidate combination", json.loads(output.getvalue())["error"])
+        work.write_json(candidate_snapshot, revised_batch)
+        rules.write_bytes(b"user's independent update")
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(work.main([*args, "--resume"]), 1)
+        self.assertIn("rules.cfg", json.loads(output.getvalue())["error"])
+        self.assertEqual(rules.read_bytes(), b"user's independent update")
+        self.assertEqual(self.a.read_bytes(), b"target")
+
+    def test_real_turn_error_records_completed_sibling_without_retry(self):
+        for stage in ("authors", "reviews"):
+            with self.subTest(stage=stage):
+                directory = self.run / stage
+                directory.mkdir()
+                calls = []
+                error = work.PeerRPCError("another turn failed")
+                schema_with_error = work.PROPOSAL if stage == "authors" else work.REVIEW
+                completed = ('{"outcome":"satisfied","summary":"completed author","edits":[]}'
+                             if stage == "authors" else '{"approved":true,"reason":"completed independent review"}')
+
+                class MockRPC:
+                    roots = iter(("first", "second"))
+
+                    def start_root(self):
+                        return next(self.roots)
+
+                    def run_turns(self, prompts, timeout, schema):
+                        calls.append(schema)
+                        if schema == schema_with_error:
+                            error.completed_replies = {next(iter(prompts)): completed}
+                            raise error
+                        return dict.fromkeys(prompts, '{"outcome":"satisfied","summary":"already done","edits":[]}')
+
+                with self.assertRaises(work.PeerRPCError) as raised:
+                    work.collaborate(MockRPC(), self.plan, self.before, directory, time.monotonic()+5, {})
+                self.assertIs(raised.exception, error)
+                self.assertEqual(calls, [work.PROPOSAL] if stage == "authors" else [work.PROPOSAL, work.REVIEW])
+                reply_files = list(directory.glob(f"partial-{stage}-*.json"))
+                self.assertEqual(len(reply_files), 1)
+                self.assertEqual(work.load(reply_files[0]), error.completed_replies)
 
 
 if __name__ == "__main__":

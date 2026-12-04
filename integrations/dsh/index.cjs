@@ -21,7 +21,7 @@ const profile = {
 const parameters = {
   type: "object", additionalProperties: false, required: ["mode"],
   properties: {
-    mode: { type: "string", enum: ["edit", "research", "status"] },
+    mode: { type: "string", enum: ["edit", "research", "status", "respond"] },
     goal: { type: "string", description: "The user's overall goal and acceptance criteria." },
     profile,
     peer_profiles: { type: "array", minItems: 2, maxItems: 8, items: profile,
@@ -45,19 +45,23 @@ const parameters = {
     },
     peers: { type: "integer", minimum: 2, maximum: 8 },
     routes: { type: "integer", minimum: 1, maximum: 128 },
-    run_id: { type: "string", description: "Identifier from a previous call to this tool in this chat." }
+    run_id: { type: "string", description: "Identifier from a previous call to this tool in this chat." },
+    request_id: { type: "string", description: "Exact pending request ID from status." },
+    response: { type: "object", additionalProperties: true,
+      description: "Codex protocol response for that request, carrying the answer or approval from the user." }
   }
 };
 
-function launch(python, codex, workspace, directory, request) {
+function launch(python, codex, workspace, directory, request, requestId) {
   const args = ["-X", "utf8", bridge, "--workspace", workspace, "--run-dir", directory];
-  if (!request) args.push("--status");
+  if (requestId) args.push("--respond", requestId);
+  else if (!request) args.push("--status");
   const env = codex ? { ...process.env, COORDINATE_CODEX_BIN: codex } : process.env;
   const child = spawn(python, args, { cwd: workspace, env, shell: false, windowsHide: true,
     stdio: ["pipe", "pipe", "ignore"] });
   let output = "";
   child.stdout.setEncoding("utf8");
-  child.stdout.on("data", chunk => { output = (output + chunk).slice(-262144); });
+  child.stdout.on("data", chunk => { output = (output + chunk).slice(-4194304); });
   child.stdin.on("error", () => {}); // close/error supplies the actionable process result.
   child.stdin.end(request ? JSON.stringify(request) : "");
   return new Promise(resolve => {
@@ -95,7 +99,7 @@ function apply(ctx, config) {
   const codex = config?.codex;
   ctx.tools.register({
     name: "codex_delegate",
-    description: "As DSH commander, delegate actual work to independent local Codex sessions. Use edit with 2–8 disjoint file assignments, research with a goal, or status with the returned run_id. Poll while running, then verify the deliverable with project tests.",
+    description: "Delegate to independent Codex sessions. Use edit with 2–8 disjoint file assignments or research with a goal. Poll status with run_id and relay pending requests in the main chat. Use respond with the same run_id, request_id and the user's answer or approval. Then verify the deliverable with project tests.",
     parameters,
     output: { schema: { type: "object", additionalProperties: true },
       render: (_args, result) => [{ type: "text", text: JSON.stringify(result) }] },
@@ -108,12 +112,21 @@ function apply(ctx, config) {
       const scope = createHash("sha256").update(String(session.id)).digest("hex").slice(0, 24);
       const parent = path.resolve(runRoot, scope);
       let runId, directory, job;
-      if (args.mode === "status") {
+      if (args.mode === "status" || args.mode === "respond") {
         runId = args.run_id;
         if (typeof runId !== "string" || !uuid.test(runId)) throw new Error("Invalid run_id.");
         directory = path.join(parent, runId);
+        if (args.mode === "respond") {
+          if (!/^[0-9a-f]{32}$/.test(args.request_id ?? "") || !args.response ||
+              typeof args.response !== "object" || Array.isArray(args.response) ||
+              Buffer.byteLength(JSON.stringify(args.response)) > 256 * 1024)
+            throw new Error("Provide the pending request ID and an answer object within 256 KiB.");
+          return { ...await launch(python, codex, workspace, directory, args.response, args.request_id), run_id: runId };
+        }
+        const current = await launch(python, codex, workspace, directory, null);
         job = jobs.get(directory);
-        if (!job) return { ...await launch(python, codex, workspace, directory, null), run_id: runId };
+        if (!job || current.status !== "running" || current.requests?.length)
+          return { ...current, run_id: runId };
       } else {
         if (args.mode !== "research" && args.mode !== "edit") throw new Error("Unknown delegation mode.");
         if (args.mode === "edit" && !["workspace-write", "danger-full-access"].includes(policy.mode))
@@ -125,6 +138,7 @@ function apply(ctx, config) {
               ...(args.routes != null ? {routes: args.routes} : {}),
               ...(args.peer_profiles ? {peer_profiles: args.peer_profiles} : {}) };
         if (args.profile !== undefined) request.profile = args.profile;
+        request.host_mode = policy.mode;
         if (Buffer.byteLength(JSON.stringify(request)) > 256 * 1024) throw new Error("Request exceeds 256 KiB.");
         await fs.mkdir(parent, { recursive: true, mode: 0o700 });
         runId = randomUUID();
@@ -135,7 +149,14 @@ function apply(ctx, config) {
       }
       const result = await waitBriefly(job, exec.signal);
       if (result) return { ...result, run_id: runId };
-      return { status: "running", run_id: runId, message: "Call codex_delegate with mode=status and this run_id." };
+      try {
+        await fs.access(path.join(directory, "receipt.json"));
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+        if (jobs.has(directory)) return { status: "running", run_id: runId };
+      }
+      const current = await launch(python, codex, workspace, directory, null);
+      return { ...current, run_id: runId };
     }
   });
 }

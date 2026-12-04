@@ -2,10 +2,12 @@
 
 给出一个项目目标，多个独立 Codex 会话分工推进、交叉复核，由发起方整合并在原项目测试。仓库提供两个独立安装包，分别由 Codex 主聊天和 DeepSeek Harness 发起协作。
 
+当前公开发行版为 Codex Team v1.5.1 和 DSH-Codex Task v2.2.1。两版核对工作会话的实际权限并支持转交宿主交互请求。V2 的独立批准绑定整批候选和关键依赖。外层命令仍可正常执行，无法确认其内层测试结果时将验收记为未核验。
+
 | 版本 | 在哪里给目标 | 谁负责交付 | 安装包 |
 | --- | --- | --- | --- |
-| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [下载 v1.5.0](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v1.5.0/dist/v1.5.0/codex-team.zip) · [发布说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.5.0) |
-| **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [下载 v2.2.0](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v2.2.0/dist/v2.2.0/dsh-codex-task.zip) · [发布说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.2.0) |
+| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [下载 v1.5.1 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.5.1/codex-team.zip) · [发布说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.5.1) |
+| **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [下载 v2.2.1 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.1/dsh-codex-task.zip) · [发布说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.2.1) |
 
 **Codex Team V1** 在派工前分别评估每项职责，包括复核和各层原生助手。常规任务默认用 `gpt-6.2-sol / ultra`，困难或重要任务默认用 `gpt-6.2-astra / ultra`，同一批可逐项选档。用户指定的模型和思考强度分别优先。**DSH-Codex Task V2** 默认用 `gpt-6.2-sol / ultra`，其 `routine` 档仍用 `gpt-6.2-sol / medium`。
 
@@ -76,7 +78,7 @@ python -X utf8 $entry --workspace . --peers 3 --routes 10 --goal '比较十条�
 
 ### 调研续跑与一次性测试收尾
 
-规划和综合阶段会复用已验证的完成记录。确认历史回合已停止时，在原总时限和尝试次数内纠正。回合仍在运行或存活状态未知时，继续等待或在预算耗尽后退出。
+规划和综合阶段会复用已验证的完成记录。历史状态仍是进行中但宿主确认进程已停止时，在原总时限和尝试次数内纠正。回合仍在运行或存活状态未知时，继续等待或在预算耗尽后退出。宿主明确报告回合失败或中断时保留同批有效答复，并报告该轮失败。
 
 一次性宿主验收按本轮登记的会话及已核验的原生后代从叶节点开始清理。仅用 CLI 做验收时，`test_cleanup.py run --cli-only` 会为本轮创建独立的 Codex 目录。该目录从未观测到 Desktop catalog 时，回执可将这项检查记为不适用。会话归属、置顶、状态、父子关系、日志和写锁仍须核验。原先存在的 catalog 消失、无法读取、结构不受支持或缺少置顶状态证据时，清理保持待处理。用原回执执行 `finish` 可重试收尾，复用原测试退出码。[一次性宿主测试收尾说明](references/test-cleanup.md)
 

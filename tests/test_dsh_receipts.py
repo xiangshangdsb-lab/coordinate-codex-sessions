@@ -1,7 +1,9 @@
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -58,7 +60,7 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(dsh_bridge.status(self.project, self.directory)["status"], "interrupted")
 
     def test_failed_worker_evidence_survives_the_bridge(self):
-        def fail(_):
+        def fail(_, **_options):
             child = self.directory / "work"
             child.mkdir()
             write_json(child / "result.json", {**self.receipt, "status": "failed", "error": "Review refused"})
@@ -70,7 +72,24 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(result["workers"], self.receipt["workers"])
         self.assertEqual(result["error"], "Review refused")
 
-    def check_observation(self, tool, command, output):
+    def test_failed_research_wave_keeps_its_completed_results_discoverable(self):
+        result_path = self.directory / "research.json"
+        report_path = self.directory / "research.md"
+        contact = {"alias": "a", "thread_id": self.receipt["workers"][0]["thread_id"]}
+        write_json(result_path, {"status": "peer_failed", "peers": [contact],
+                                 "routes": [{"id": "completed", "submission": {"findings": "Retained"}}]})
+        report_path.write_text("Retained", encoding="utf-8")
+        summary = {"status": "peer_failed", "message": "Other turn interrupted", "result_file": str(result_path),
+                   "report_file": str(report_path)}
+        with patch("auto.main", return_value=(1, summary)):
+            result = dsh_bridge.start(self.project, self.directory, {"mode": "research", "goal": "Compare two routes"})
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error"], "Other turn interrupted")
+        self.assertEqual(result["workers"], [contact])
+        self.assertEqual(result["result_file"], str(result_path))
+        self.assertEqual(result["report_file"], str(report_path))
+
+    def check_observation(self, tool, command, output, *, all_checks=False):
         def shell(call):
             return {"type": "tool_call", "tool": tool, "callId": call, "input": {"command": command}}
         def response(call, value):
@@ -84,7 +103,7 @@ class ReceiptTests(unittest.TestCase):
         verifier = Path(__file__).resolve().parents[1] / "scripts/dsh_check.py"
         dsh_headless.collect(io.BytesIO(b"startup log\n" + b"\n".join(json.dumps(e).encode() for e in events)),
                              observation, verifier=verifier, project=self.project)
-        return observation["project_checks"]
+        return observation if all_checks else observation["project_checks"]
 
     def test_pipeline_shell_status_cannot_count_as_passed_process(self):
         command = 'python failing.py | tee test.log\nrc=$?\nprintf "DSH_CHECK_EXIT=%s\\n" "$rc"\nexit "$rc"'
@@ -100,6 +119,46 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual([c["exit"] for c in self.check_observation("pwsh", command, result.stdout)], [7])
         self.assertEqual(self.check_observation("pwsh", command + " | Tee-Object log.txt", result.stdout), [])
         self.assertEqual(self.check_observation("pwsh", command.replace("Exit(7)", "Exit(0)"), result.stdout), [])
+
+    def test_nested_pipeline_runs_without_counting_its_shell_exit_as_test_evidence(self):
+        verifier = Path(__file__).resolve().parents[1] / "scripts/dsh_check.py"
+        if os.name == "nt":
+            shell = shutil.which("pwsh") or shutil.which("powershell.exe")
+            argv = [shell, "-NoProfile", "-Command", "cmd /d /c exit 7 | Out-File pipeline-ran.txt; exit 0"]
+            tool = "pwsh"
+        else:
+            shell = shutil.which("sh")
+            argv = [shell, "-c", "false | cat > pipeline-ran.txt"]
+            tool = "bash"
+        if shell is None:
+            self.skipTest("No platform shell was available")
+        result = subprocess.run([sys.executable, "-X", "utf8", str(verifier), "--", *argv],
+                                cwd=self.project, capture_output=True, text=True, encoding="utf-8", check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.project / "pipeline-ran.txt").is_file())
+        command = f"python -X utf8 '{verifier}' -- " + " ".join(f"'{part}'" for part in argv)
+        observation = self.check_observation(tool, command, result.stdout, all_checks=True)
+        self.assertEqual(observation["project_checks"], [])
+        [unverified] = observation["unverified_checks"]
+        self.assertEqual(unverified["wrapper_exit"], 0)
+        self.assertTrue(unverified["reason"])
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable scripts use shebangs")
+    def test_extensionless_scripts_distinguish_shell_from_direct_test_process(self):
+        verifier = Path(__file__).resolve().parents[1] / "scripts/dsh_check.py"
+        for name, source, exit_code, verification in (
+            ("shell-wrapper", "#!/usr/bin/env sh\nfalse | cat\n", 0, "unverified"),
+            ("direct-check", "#!/usr/bin/env python3\nraise SystemExit(7)\n", 7, "process_exit"),
+        ):
+            with self.subTest(name=name):
+                script = self.project / name
+                script.write_text(source, encoding="utf-8")
+                script.chmod(0o700)
+                result = subprocess.run([sys.executable, "-X", "utf8", str(verifier), "--", str(script)],
+                                        cwd=self.project, capture_output=True, text=True, encoding="utf-8", check=False)
+                self.assertEqual(result.returncode, exit_code, result.stderr)
+                receipt = json.loads(result.stdout.split("DSH_CHECK_RECEIPT=")[-1])
+                self.assertEqual(receipt["verification"], verification)
 
 
 if __name__ == "__main__":

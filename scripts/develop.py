@@ -12,6 +12,7 @@ from auto import identifier, load, nonempty, run_lock, write_json
 from develop_files import (as_text, baseline_read, cleanup_one, decode, edited, encode, install_one,
                            local_name, rollback_one, sha, snapshot, transaction_scope, verify_after)
 from peer_files import bind_workspace
+from peer_interaction import pending_requests
 from peer_rpc import MissingPeerAnswers, PeerRPC, PeerRPCError
 from worker_models import V1_PRESETS, options
 
@@ -436,7 +437,8 @@ def run(args, root, directory, result):
         profile = dict(plan["profile"])
         profile.update({k: getattr(args, k) for k in ("model", "effort", "difficulty") if getattr(args, k, None)})
         with PeerRPC(root, codex=args.codex, worker_profile=profile, deadline=deadline,
-                     team_members=True, workspace=workspace) as rpc:
+                     team_members=True, workspace=workspace, inherit_permissions=True,
+                     interaction_dir=directory / "interactions") as rpc:
             try:
                 updated = collaborate(rpc, plan, before, directory, deadline, result, project=root.name or root.anchor)
             finally:
@@ -489,6 +491,8 @@ def main(argv=None):
             receipt = load(path if path.is_file() else directory / "progress.json")
             if receipt.get("workspace") != str(root):
                 raise ValueError("Run directory is bound to a different workspace")
+            if not path.is_file():
+                receipt["requests"] = pending_requests(directory / "interactions")
             print(json.dumps(receipt, ensure_ascii=False), flush=True)
             return 1 if receipt.get("status") == "failed" else 0
         if args.resume:

@@ -3,7 +3,6 @@
 import tempfile
 import hashlib
 import json
-import os
 import unittest
 from pathlib import Path
 import sys
@@ -11,6 +10,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from unittest.mock import patch
 from install_dsh import codex_executable, install as install_skill, merge_profile
+import install_files
 
 
 def install(directory, **kwargs):
@@ -65,15 +65,14 @@ class DshInstallTests(unittest.TestCase):
             profile.parent.mkdir(parents=True)
             profile.write_bytes(b"# previous note\n")
             latest = b"# concurrent editor note\n"
+            move = install_files.move
 
-            def inject(move):
-                def moved(source, destination, *args, **kwargs):
-                    if profile in (Path(source), Path(destination)):
-                        profile.write_bytes(latest)
-                    return move(source, destination, *args, **kwargs)
-                return moved
+            def write_then_move(source, destination, src, dst):
+                if source == profile:
+                    profile.write_bytes(latest)
+                return move(source, destination, src, dst)
 
-            with patch.object(os, "rename", side_effect=inject(os.rename)), patch.object(os, "replace", side_effect=inject(os.replace)):
+            with patch.object(install_files, "move", side_effect=write_then_move):
                 with self.assertRaisesRegex(ValueError, "changed during installation"):
                     install(home)
             self.assertEqual(profile.read_bytes(), latest)

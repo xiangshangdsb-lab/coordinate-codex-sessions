@@ -3,6 +3,10 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const path = require("node:path");
+const fs = require("node:fs/promises");
+const os = require("node:os");
+const { spawn } = require("node:child_process");
+const { once } = require("node:events");
 const plugin = require("../integrations/dsh/index.cjs");
 const routing = require("../integrations/dsh/project-routing.cjs");
 const editRouting = require("../integrations/dsh/edit-routing.cjs");
@@ -58,16 +62,16 @@ test("routing is assembled for concrete root project chats, including ordinary g
   assert.equal(section.text({}), "");
 });
 
-function registered(mode, cwd) {
+function registered(mode, cwd, config, id = "session-test") {
   let tool;
-  const session = { id: "session-test", header: { cwd } };
+  const session = { id, header: { cwd } };
   plugin.apply({
     tools: { register: definition => { tool = definition; } },
     sandboxPolicy: { resolve({ session: caller }) {
       assert.equal(caller, session);
       return { mode, workspaceRoot: cwd };
     } }
-  }, {});
+  }, config || {});
   return args => tool.execute(args, { agent: { session } });
 }
 
@@ -86,4 +90,50 @@ test("status accepts an opaque run ID, and rejects path input", async () => {
 test("drive and filesystem roots cannot become collaboration projects", async () => {
   const call = registered("workspace-write", path.parse(__dirname).root);
   await assert.rejects(call({ mode: "research", goal: "read" }), /specific project/);
+});
+
+test("the owning DSH chat can retrieve and answer a pending server request", async () => {
+  const { createHash, randomUUID } = require("node:crypto");
+  const runs = await fs.mkdtemp(path.join(os.tmpdir(), "dsh-peer-request-"));
+  const prior = process.env.COORDINATE_RUNS_ROOT;
+  process.env.COORDINATE_RUNS_ROOT = runs;
+  let owner;
+  try {
+    const python = process.env.PYTHON || (process.platform === "win32" ? "python.exe" : "python3");
+    const call = registered("workspace-write", __dirname, { python });
+    const workspace = await fs.realpath(__dirname);
+    const scope = createHash("sha256").update("session-test").digest("hex").slice(0, 24);
+    const run_id = randomUUID();
+    const request_id = randomUUID().replaceAll("-", "");
+    const directory = path.join(runs, scope, run_id);
+    const interactions = path.join(directory, "interactions");
+    await fs.mkdir(interactions, { recursive: true });
+    await fs.writeFile(path.join(directory, "receipt.json"), JSON.stringify({
+      workspace, mode: "research", status: "running", run_id
+    }));
+    owner = spawn(python, ["-u", "-c", [
+      "from auto import run_lock", "from pathlib import Path", "import sys",
+      "with run_lock(Path(sys.argv[1])):", "    print('ready')", "    sys.stdin.read()"
+    ].join("\n"), directory], { cwd: path.resolve(__dirname, "../scripts") });
+    assert.match(String((await once(owner.stdout, "data"))[0]), /ready/);
+    const request = { id: request_id, method: "mcpServer/elicitation/request",
+      params: { mode: "form", serverName: "fixture" } };
+    await fs.writeFile(path.join(interactions, request_id + ".request.json"), JSON.stringify(request));
+    const status = await call({ mode: "status", run_id });
+    assert.deepEqual(status.requests, [request]);
+    const response = { action: "decline", content: null };
+    const another = registered("workspace-write", __dirname, { python }, "different-chat");
+    assert.equal((await another({ mode: "respond", run_id, request_id, response })).status, "failed");
+    assert.equal((await call({ mode: "respond", run_id, request_id, response })).status, "submitted");
+    assert.deepEqual(JSON.parse(await fs.readFile(path.join(interactions, request_id + ".response.json"), "utf8")), response);
+    assert.equal((await call({ mode: "respond", run_id, request_id, response })).status, "failed");
+  } finally {
+    if (owner && owner.exitCode === null) {
+      owner.stdin.end();
+      await once(owner, "close");
+    }
+    if (prior === undefined) delete process.env.COORDINATE_RUNS_ROOT;
+    else process.env.COORDINATE_RUNS_ROOT = prior;
+    await fs.rm(runs, { recursive: true, force: true });
+  }
 });

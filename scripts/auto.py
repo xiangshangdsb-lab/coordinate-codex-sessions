@@ -12,7 +12,8 @@ import sys
 import tempfile
 import time
 from auto_run import MAX_ROUTES, route_disposition
-from peer_rpc import MissingPeerAnswers
+from peer_interaction import pending_requests
+from peer_rpc import MissingPeerAnswers, PeerRPCError
 from worker_models import PRESETS, V1_PRESETS, options
 
 
@@ -183,6 +184,9 @@ def structured_turn(rpc, root, marker, prompt, schema, validate, remaining, look
         while previous and previous["status"] == "inProgress" and previous.get("live") is not False:
             time.sleep(min(1, remaining()))
             previous = rpc.find_turn(root, label, timeout=remaining())
+        if previous and previous["status"] in ("failed", "interrupted"):
+            diagnosis = f"{previous['status']}: {previous.get('error') or 'No host diagnostic'}"
+            raise PeerRPCError(f"Peer {root} turn {diagnosis}", failed_turns={root: diagnosis})
         if previous and previous["status"] != "completed":
             correction = "The last turn did not complete. Return the requested JSON."
             continue
@@ -371,17 +375,22 @@ def snapshot(directory):
         with closing(sqlite3.connect((directory / "board.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
             if db.execute("select 1 from sqlite_master where name='tasks'").fetchone():
                 result["route_counts"] = dict(db.execute("select state,count(*) from tasks group by state"))
+    if result["status"] in {"starting", "planning", "running", "integrating", "reconnecting"}:
+        result["requests"] = pending_requests(directory / "interactions")
     return result
 
 
-def execute(request, directory, paths, deadline, remaining):
+def execute(request, directory, paths, deadline, remaining, *, interaction_dir=None):
     from peer_rpc import PeerRPC, PeerRPCError
     from auto_run import run
     # Runs recorded before the opt-in used the isolated transport.
     team_members = request.get("team_members") is True
     for attempt in (1, 2):
+        result = None
         transport = PeerRPC(Path(request["cwd"]), worker_profile=request.get("worker_profile"),
-                            team_members=team_members, team_presets=research_presets(request))
+                            team_members=team_members, team_presets=research_presets(request),
+                            inherit_permissions=team_members, host_mode=request.get("host_mode"),
+                            interaction_dir=interaction_dir or (directory / "interactions" if team_members else None))
         transport.deadline = deadline
         try:
             with transport as rpc:
@@ -399,6 +408,8 @@ def execute(request, directory, paths, deadline, remaining):
                 for peer in result.get("peers", []):
                     if peer["thread_id"] in rpc.profiles:
                         peer["profile"] = rpc.profiles[peer["thread_id"]]
+                    if peer["thread_id"] in getattr(rpc, "permissions", {}):
+                        peer["host_permissions"] = rpc.permissions[peer["thread_id"]]
                 if result["status"] == "completed":
                     write_json(directory / "progress.json", {"status": "integrating", **paths})
                     result["synthesis"] = synthesize(rpc, plan, result, directory, remaining)
@@ -406,6 +417,9 @@ def execute(request, directory, paths, deadline, remaining):
                     return result
                 reason = result["message"]
         except PeerRPCError as error:
+            if error.failed_turns:
+                evidence = result or {"goal": request.get("goal") or request["plan"]["goal"]}
+                return {**evidence, "status": "peer_failed", "message": str(error)}
             if attempt == 2 or time.monotonic() >= deadline:
                 raise
             reason = str(error)
@@ -414,8 +428,8 @@ def execute(request, directory, paths, deadline, remaining):
         write_json(directory / "progress.json", {"status": "reconnecting", **paths})
 
 
-def main(argv=None, *, team_members=False):
-    """Keep the imported DSH research entry isolated; the V1 CLI opts in below."""
+def main(argv=None, *, team_members=False, interaction_dir=None, host_mode=None):
+    """Keep legacy imports isolated; V1 and the DSH native bridge pass the host grant."""
     presets = V1_PRESETS if team_members else PRESETS
     args = arguments(argv, presets=presets)
     directory = None
@@ -433,6 +447,8 @@ def main(argv=None, *, team_members=False):
         if args.resume:
             directory = args.resume.resolve(strict=True)
             request = load(directory / "request.json")
+            if host_mode is not None and request.get("team_members") is True:
+                request["host_mode"] = host_mode
         else:
             profile = {k: getattr(args, k) for k in ("model", "effort", "difficulty") if getattr(args, k)}
             if args.plan:
@@ -459,9 +475,11 @@ def main(argv=None, *, team_members=False):
                     for peer, value in zip(request["peers"], profiles):
                         peer["profile"] = options(value, presets=presets)
             request["worker_profile"] = options(profile, presets=presets)
-            request["team_members"] = team_members
+            request["team_members"] = team_members or host_mode is not None
             if team_members:
                 request["v1_profiles"] = True
+            if host_mode is not None:
+                request["host_mode"] = host_mode
             codex_root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
             parent = (args.runs_root or codex_root / "coordination-runs").resolve()
             parent.mkdir(parents=True, exist_ok=True)
@@ -474,14 +492,16 @@ def main(argv=None, *, team_members=False):
             paths = {"run_dir": str(directory), "result_file": str(result_path), "report_file": str(report_path)}
             if args.resume and result_path.exists():
                 result = load(result_path)
-                if result["status"] == "completed":
+                if result["status"] in ("completed", "peer_failed"):
                     write_text(report_path, report(result))
-                    summary = {**paths, "status": "completed", "historical": True}
+                    summary = {**paths, "status": result["status"], "historical": True}
+                    if result["status"] == "peer_failed":
+                        summary["message"] = result["message"]
                     write_json(directory / "progress.json", summary)
-                    return 0, summary
+                    return int(result["status"] != "completed"), summary
             try:
                 write_json(directory / "progress.json", {"status": "starting", **paths})
-                result = execute(request, directory, paths, deadline, remaining)
+                result = execute(request, directory, paths, deadline, remaining, interaction_dir=interaction_dir)
                 write_json(result_path, result)
                 write_text(report_path, report(result))
                 summary = {**paths, "status": result["status"], "message": result.get("message", ""),

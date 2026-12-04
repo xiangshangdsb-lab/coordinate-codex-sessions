@@ -107,7 +107,8 @@ def install(home, headless_only=False, codex=None):
                          ("references", "*.yml"), ("integrations/dsh", "*.cjs")):
         for source in sorted((ROOT / subdir).glob(glob)):
             files[source.relative_to(ROOT).as_posix()] = source.read_bytes()
-    for required in ("scripts/dsh_bridge.py", "scripts/dsh_work.py", "scripts/dsh_check.py", "integrations/dsh/index.cjs",
+    for required in ("scripts/dsh_bridge.py", "scripts/dsh_work.py", "scripts/dsh_check.py", "scripts/peer_interaction.py",
+                     "scripts/peer_permissions.py", "integrations/dsh/index.cjs",
                      "integrations/dsh/project-routing.cjs", "integrations/dsh/edit-routing.cjs"):
         if required not in files:
             raise ValueError(f"Skill source is incomplete: {required} is missing.")

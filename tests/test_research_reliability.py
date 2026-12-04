@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -300,6 +301,87 @@ class ResearchReliabilityTests(unittest.TestCase):
         self.assertEqual(result["status"], "transport_error")
         self.assertIn("Connection dropped", result["message"])
         self.assertEqual(len(host.prompts), 1)
+
+    def test_terminal_turn_failure_preserves_completed_sibling_and_is_not_retried(self):
+        class FailedTurnHost(Host):
+            def __init__(self, failure_status, cold):
+                super().__init__(lambda data: work(data["context"], findings=data["route"]["id"] + " finding"))
+                self.failure_status = failure_status
+                self.cold = cold
+
+            def run_turns(self, prompts, **options):
+                if self.prompts:
+                    raise AssertionError("A real failed turn cannot be retried")
+                outputs = super().run_turns(prompts, **options)
+                failed = next(root for root, prompt in prompts.items() if '"id":"one"' in prompt)
+                self.turns[failed, prompts[failed].splitlines()[0]] = {"status": self.failure_status,
+                                                                      "error": "Deliberate test failure"}
+                outputs.pop(failed)
+                if self.cold:
+                    raise KeyboardInterrupt
+                error = PeerRPCError("Deliberate test failure")
+                error.completed_replies = outputs
+                error.failed_turns = {failed: self.failure_status + ": Deliberate test failure"}
+                raise error
+
+        plan = self.plan(route("one"), route("two"))
+        for failure_status in ("failed", "interrupted"):
+            for cold in (False, True):
+                with self.subTest(failure_status=failure_status, cold=cold):
+                    directory = self.directory / f"{failure_status}-{cold}"
+                    host = FailedTurnHost(failure_status, cold)
+                    if cold:
+                        with self.assertRaises(KeyboardInterrupt):
+                            run(plan, directory, host, timeout_seconds=10)
+                    result = run(plan, directory, host, timeout_seconds=10)
+                    self.assertEqual(result["status"], "peer_failed", result["message"])
+                    routes = {item["id"]: item for item in result["routes"]}
+                    self.assertIn(failure_status, routes["one"]["last_dispatch_error"])
+                    self.assertIsNone(routes["one"]["submission"])
+                    self.assertEqual(routes["two"]["submission"]["findings"], "two finding")
+                    self.assertEqual(routes["two"]["state"], "review")
+                    self.assertEqual(len(host.prompts), 2)
+                    result = run(plan, directory, host, timeout_seconds=10)
+                    self.assertEqual(result["status"], "peer_failed")
+                    self.assertEqual(len(host.prompts), 2)
+
+    def test_failed_synthesis_retains_route_evidence_without_reconnecting(self):
+        class FailedSynthesisHost(Host):
+            def __init__(self, *_arguments, **_options):
+                super().__init__(lambda data: review(data["context"]) if "submission" in data["context"]
+                                 else work(data["context"], findings=data["route"]["id"] + " finding"))
+                self.profiles = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def run_turns(self, prompts, **options):
+                if options.get("output_schema") == auto.SUMMARY_SCHEMA:
+                    error = PeerRPCError("Synthesis interrupted")
+                    error.failed_turns = {next(iter(prompts)): "interrupted: Synthesis interrupted"}
+                    raise error
+                return super().run_turns(prompts, **options)
+
+        plan_path = self.directory / "fixture.json"
+        auto.write_json(plan_path, self.plan(route("one"), route("two")))
+        with patch("peer_rpc.PeerRPC", side_effect=FailedSynthesisHost) as factory:
+            code, summary = auto.main(["--plan", str(plan_path), "--runs-root", str(self.directory / "runs")])
+            self.assertEqual(code, 1)
+            self.assertEqual(summary["status"], "peer_failed", summary)
+            result = auto.load(Path(summary["result_file"]))
+            self.assertIn("Synthesis interrupted", result["message"])
+            self.assertEqual({item["submission"]["findings"] for item in result["routes"]},
+                             {"one finding", "two finding"})
+            self.assertTrue(all(item["review"]["verdict"] == "accept" for item in result["routes"]))
+            factory.assert_called_once()
+            code, resumed = auto.main(["--resume", summary["run_dir"]])
+            self.assertEqual(code, 1)
+            self.assertEqual(resumed["status"], "peer_failed")
+            self.assertTrue(resumed["historical"])
+            factory.assert_called_once()
 
 
 if __name__ == "__main__":

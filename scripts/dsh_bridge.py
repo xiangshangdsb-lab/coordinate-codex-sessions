@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 
 from auto import load, nonempty, run_lock, write_json
+from peer_interaction import pending_requests, respond
 from worker_models import options
 
 
@@ -17,6 +18,7 @@ def start(root, directory, spec):
     mode = spec.get("mode")
     goal = nonempty(spec.get("goal"), "goal")
     profile = options(spec.get("profile", {}))
+    host_mode = spec.get("host_mode")
     if mode == "edit":
         from dsh_work import main as work, parse_plan
         plan = parse_plan({"goal": goal, "tasks": spec.get("tasks"), "profile": profile})
@@ -37,7 +39,8 @@ def start(root, directory, spec):
         write_json(plan_file, plan)
         child = directory / "work"
         with redirect_stdout(io.StringIO()):
-            code = work(["--workspace", str(root), "--run-dir", str(child), "--plan", str(plan_file)])
+            code = work(["--workspace", str(root), "--run-dir", str(child), "--plan", str(plan_file)],
+                        interaction_dir=directory / "interactions", host_mode=host_mode)
         if not (child / "result.json").is_file():
             raise ValueError("Codex work driver did not produce a result")
         result = load(child / "result.json")
@@ -59,13 +62,16 @@ def start(root, directory, spec):
             arguments += ["--" + key, value]
         if "peer_profiles" in spec:
             arguments += ["--peer-profiles", json.dumps(spec["peer_profiles"])]
-        code, summary = research(arguments)
-        if code:
+        code, summary = research(arguments, interaction_dir=directory / "interactions", host_mode=host_mode)
+        if code and not summary.get("result_file"):
             raise ValueError(summary.get("message") or summary["status"])
         result = load(Path(summary["result_file"]))
-        record.update(status=result["status"], workers=result["peers"],
-                      result_file=summary["result_file"], report_file=summary["report_file"],
-                      conclusion=result["synthesis"]["conclusion"], limits=result["synthesis"]["limits"])
+        record.update(status=result["status"], workers=result.get("peers", []),
+                      result_file=summary["result_file"], report_file=summary["report_file"])
+        if code:
+            record.update(status="failed", error=(summary.get("message") or summary["status"])[:4000])
+        else:
+            record.update(conclusion=result["synthesis"]["conclusion"], limits=result["synthesis"]["limits"])
     write_json(directory / "receipt.json", record)
     return record
 
@@ -87,6 +93,8 @@ def status(root, directory):
             if progress.is_file():
                 item = load(progress)
                 receipt.update(workers=item.get("workers", []), phase=item.get("status"))
+        if receipt["status"] == "running":
+            receipt["requests"] = pending_requests(directory / "interactions")[:8]
     return receipt
 
 
@@ -94,7 +102,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--run-dir", type=Path, required=True)
-    parser.add_argument("--status", action="store_true")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--status", action="store_true")
+    action.add_argument("--respond", help="Forward a JSON response to a pending request from this run")
     args = parser.parse_args()
     owned = False
     try:
@@ -104,6 +114,14 @@ def main():
         directory = args.run_dir.resolve()
         if args.status:
             result = status(root, directory)
+        elif args.respond:
+            if status(root, directory)["status"] != "running":
+                raise ValueError("This run is no longer waiting for peer input")
+            raw = sys.stdin.buffer.read(256 * 1024 + 1)
+            if len(raw) > 256 * 1024:
+                raise ValueError("DSH response exceeds 256 KiB")
+            respond(directory / "interactions", args.respond, json.loads(raw))
+            result = {"status": "submitted", "request_id": args.respond}
         else:
             directory.mkdir(mode=0o700, parents=True, exist_ok=False)
             owned = True

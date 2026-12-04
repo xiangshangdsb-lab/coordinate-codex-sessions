@@ -1,5 +1,6 @@
 """Research member modes and structured replies across new and resumed runs."""
 import json
+import os
 from pathlib import Path
 import runpy
 import sys
@@ -104,18 +105,30 @@ class ResearchMemberTests(unittest.TestCase):
                     self.assertEqual([peer["profile"] for peer in request.get("plan", request)["peers"]], profiles)
                     self.assertIs(request["v1_profiles"], True)
 
-    def test_only_codex_research_enables_member_helpers(self):
+    def test_native_research_keeps_legacy_modes_and_model_profiles(self):
         class AtTransport(BaseException):
             pass
 
         def resume_effort(transport):
             client = PeerRPC(*transport.call_args.args, codex=sys.executable, **transport.call_args.kwargs)
             client.catalog = {"gpt-6.2-sol": {"medium", "ultra"}}
-            client._request = Mock(side_effect=AtTransport)
-            with self.assertRaises(AtTransport):
+
+            def resume_request(method, params, **kwargs):
+                if method == "config/read":
+                    return {"config": {"sandbox_mode": "danger-full-access", "approval_policy": "on-request"}}
+                raise AtTransport
+
+            client._request = Mock(side_effect=resume_request)
+            with self.assertRaises(AtTransport), patch.dict(os.environ, {"CODEX_THREAD_ID": "",
+                                                                       "CODEX_PERMISSION_PROFILE": ""}):
                 client.resume_root(str(uuid4()))
             method, params = client._request.call_args.args
             self.assertEqual((method, params["model"]), ("thread/resume", "gpt-6.2-sol"))
+            if client.team_members:
+                self.assertEqual(params["permissions"], ":danger-full-access")
+                self.assertEqual(params["approvalPolicy"], "on-request")
+            else:
+                self.assertEqual(params["sandbox"], "read-only")
             return params["config"]["model_reasoning_effort"]
 
         def codex_cli(*args):
@@ -145,6 +158,16 @@ class ResearchMemberTests(unittest.TestCase):
                     codex_cli("--resume", str(dsh_research_run))
                 self.assertIs(rpc.call_args.kwargs.get("team_members", False), False)
 
+                self.assertEqual(resume_effort(rpc), "medium")
+
+                dsh_native = workspace / "dsh-native"
+                dsh_native.mkdir()
+                with self.assertRaises(AtTransport):
+                    dsh_bridge.start(workspace, dsh_native, {"mode": "research", "goal": "Compare options",
+                                                           "host_mode": "danger-full-access",
+                                                           "profile": {"difficulty": "routine"}})
+                self.assertIs(rpc.call_args.kwargs.get("team_members", False), True)
+                self.assertEqual(rpc.call_args.kwargs["host_mode"], "danger-full-access")
                 self.assertEqual(resume_effort(rpc), "medium")
 
                 legacy_run = workspace / "legacy-run"

@@ -69,9 +69,8 @@ def check_receipt(output, arguments, project):
         value = json.loads(lines[0][len(RECEIPT_PREFIX):])
     except ValueError:
         return None
-    if (isinstance(value, dict) and value.get("argv") == arguments and value.get("workspace") == str(project)
-            and type(value.get("exit")) is int):
-        return value["exit"]
+    if isinstance(value, dict) and value.get("argv") == arguments and value.get("workspace") == str(project):
+        return value
     return None
 
 
@@ -115,16 +114,19 @@ def collect(stream, observation, *, verifier=None, project=None):
                         applied.add(receipt["run_id"])
                         observation["project_checks"] = []
                         observation["unverified_checks"] = []
-                code = None
+                receipt = None
                 if coverage and arguments and isinstance(output, str) and project is not None:
-                    code = check_receipt(output, arguments, project)
-                    if code is not None:
-                        observation.setdefault("project_checks", []).append(
-                            {"description": summary, "exit": code, "after_runs": coverage,
-                             "tool_status": event.get("status")})
-                if coverage and attempted and code is None:
-                    observation.setdefault("unverified_checks", []).append(
-                        {"description": summary, "after_runs": coverage})
+                    receipt = check_receipt(output, arguments, project)
+                if receipt and receipt.get("verification") == "process_exit" and type(receipt.get("exit")) is int:
+                    observation.setdefault("project_checks", []).append(
+                        {"description": summary, "exit": receipt["exit"], "after_runs": coverage,
+                         "tool_status": event.get("status")})
+                elif coverage and attempted:
+                    record = {"description": summary, "after_runs": coverage}
+                    if receipt and receipt.get("verification") == "unverified":
+                        record["reason"] = receipt.get("reason")
+                        record["wrapper_exit"] = receipt.get("wrapper_exit")
+                    observation.setdefault("unverified_checks", []).append(record)
             elif kind == "status" and event.get("phase") == "turn_end":
                 reason = event.get("reason") or {}
                 observation["turn_end"] = reason.get("kind")
