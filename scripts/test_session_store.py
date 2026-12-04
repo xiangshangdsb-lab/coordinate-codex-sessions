@@ -334,9 +334,15 @@ def _catalog_write_guard(db, thread_id):
 
 
 def _check_pins(home, thread_id, state_row, catalog_row):
-    flags = [row[key] for row in (state_row, catalog_row) for key in PIN_KEYS if key in row]
-    if any(flags):
-        raise Hold('thread is pinned in local state')
+    verified = False
+    for row in (state_row, catalog_row):
+        for key in PIN_KEYS:
+            if key in row:
+                value = row[key]
+                if value:
+                    raise Hold('thread is pinned in local state')
+                if value == 0 or (key == 'pinned_at' and value is None):
+                    verified = True
     path = home / '.codex-global-state.json'
     if _file(path) is not None:
         data = json.loads(path.read_text(encoding='utf-8'))
@@ -354,8 +360,8 @@ def _check_pins(home, thread_id, state_row, catalog_row):
                     raise Hold('unsupported Desktop pin list')
                 if thread_id in ids:
                     raise Hold('thread is pinned in Desktop preferences')
-                flags.append(False)
-    if not flags:
+                verified = True
+    if not verified:
         raise Hold('no supported local pin state could be verified')
 
 
@@ -457,7 +463,8 @@ def _repair_catalog(path, state, home, workspace, thread_id, tree, resources, re
     result['catalog'].update(present=False, repaired=bool(row))
 
 
-def _verify(state, home, workspace, thread_id, tree, started, ended, result, intent, *, repair=False):
+def _verify(state, home, workspace, thread_id, tree, started, ended, result, intent, *,
+            desktop_catalog, repair=False):
     proof = tree[thread_id]
     paths = [Path(path) for path in proof['paths']]
     if not paths or paths != _paths(home, paths[0], _uuid(thread_id)):
@@ -489,20 +496,28 @@ def _verify(state, home, workspace, thread_id, tree, started, ended, result, int
                 or terminal['event'] not in ('task_complete', 'turn_aborted') or not terminal['turn_id']
                 or not started <= evidence['created'] <= ended or not started <= terminal['at'] <= ended):
             raise Hold('missing sealed ownership evidence for the absent source')
-    path = home / 'sqlite' / 'codex.db'
-    with _read_db(path) as db:
-        catalog_row = _catalog_row(db, thread_id, workspace, proof)
-        result['catalog'] = {'database': str(path), 'uuid_column': 'thread_id', 'host_id': 'local',
-                             'present': bool(catalog_row)}
-        if row is None and catalog_row:
-            _catalog_write_guard(db, thread_id)
+    path = desktop_catalog()
+    catalog_row = {}
+    catalog_pins = {}
+    if path is None:
+        result['catalog'] = {'status': 'not_applicable'}
+    else:
+        with _read_db(path) as db:
+            catalog_row = _catalog_row(db, thread_id, workspace, proof)
+            result['catalog'] = {'database': str(path), 'uuid_column': 'thread_id', 'host_id': 'local',
+                                 'present': bool(catalog_row)}
+            if row is None and catalog_row:
+                _catalog_write_guard(db, thread_id)
+            if row is None and not catalog_row:
+                # A missing row can only establish unpinned if the schema supports a pin field.
+                catalog_pins = dict.fromkeys(_catalog_columns(db, 'local_thread_catalog').keys() & set(PIN_KEYS), False)
     if row is None:
         pins = _absent_source(state, thread_id, tree, resources, result, intent)
+        _check_pins(home, thread_id, pins, catalog_row or catalog_pins)
         proof['confirmed_absent'] = True
         if catalog_row:
             if _file(intent) is None or json.loads(intent.read_text(encoding='utf-8')) != evidence['sha256']:
                 raise Hold('orphan repair needs a verified deletion attempt for this transcript')
-            _check_pins(home, thread_id, pins, catalog_row)
             if repair:
                 _repair_catalog(path, state, home, workspace, thread_id, tree, resources, result, intent)
         return None
@@ -541,14 +556,18 @@ def _delete_cli(workspace, env):
     raise Hold('Codex CLI unavailable outside the fixture; check the launching PATH or COORDINATE_CODEX_BIN')
 
 
-def _delete_leaf(state, home, workspace, thread_id, tree, started, ended, result, intent):
+def _delete_leaf(state, home, workspace, thread_id, tree, started, ended, result, intent, *,
+                 desktop_catalog, cli_only):
     with _read_db(state) as db:
         present = _row(db, thread_id) is not None
         if present:
             intent.unlink(missing_ok=True)
     env = dict(os.environ, CODEX_HOME=str(home))
+    if cli_only:
+        env['CODEX_SQLITE_HOME'] = str(home)
     executable = _delete_cli(workspace, env) if present else None
-    row = _verify(state, home, workspace, thread_id, tree, started, ended, result, intent, repair=True)
+    row = _verify(state, home, workspace, thread_id, tree, started, ended, result, intent,
+                  desktop_catalog=desktop_catalog, repair=True)
     if row is None:
         return
     if executable is None:
@@ -560,7 +579,8 @@ def _delete_leaf(state, home, workspace, thread_id, tree, started, ended, result
     parent = tree[thread_id]['parent']
     while parent is not None:
         parent_intent = intent.parent / f'delete-{parent}.json'
-        ancestors[parent] = _verify(state, home, workspace, parent, tree, started, ended, {}, parent_intent)
+        ancestors[parent] = _verify(state, home, workspace, parent, tree, started, ended, {}, parent_intent,
+                                    desktop_catalog=desktop_catalog)
         if ancestors[parent] is None:
             raise Hold('ancestor is missing immediately before deletion')
         parent = tree[parent]['parent']
@@ -593,12 +613,13 @@ def _delete_leaf(state, home, workspace, thread_id, tree, started, ended, result
     if failed:
         remaining = [path for path in paths if _file(path) is not None]
         result['lock_owners'] = _owners(remaining) if remaining else {'status': 'no_resource_remains'}
-    if _verify(state, home, workspace, thread_id, tree, started, ended, result, intent, repair=True) is not None:
+    if _verify(state, home, workspace, thread_id, tree, started, ended, result, intent,
+               desktop_catalog=desktop_catalog, repair=True) is not None:
         raise Hold('CLI left the exact state row present')
 
 
 def clean_registered(home: Path, workspace: Path, roots: list[str], started: float,
-                     ended: float, directory: Path) -> dict:
+                     ended: float, directory: Path, *, cli_only=False) -> dict:
     """Clean a sealed run and return exact per-target status plus an argv for retry."""
     results = {root: {'status': 'pending'} for root in roots}
     response = {'status': 'pending', 'results': results}
@@ -613,16 +634,57 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
             response['status'] = 'complete'
             return response
         sqlite_home = os.environ.get('CODEX_SQLITE_HOME')
-        if sqlite_home and _absolute(sqlite_home) != home:
+        if not cli_only and sqlite_home and _absolute(sqlite_home) != home:
             raise Hold('CLI SQLite home differs from the bound home')
         state = home / 'state_5.sqlite'
         store = directory / 'session-store.json'
         binding = {'home': str(home), 'workspace': str(workspace), 'roots': roots,
                    'started': started, 'ended': ended}
-        if _file(store) is None:
+        if cli_only:
+            if home != directory / 'cli-home':
+                raise Hold('CLI-only cleanup needs the private home allocated for this run')
+            binding['cli_only'] = True
+        fresh = _file(store) is None
+        if fresh:
             saved = {'version': 1, 'binding': binding, 'trees': {r: {} for r in roots},
                      'errors': {r: (r, 'no complete ownership graph recorded', None, None) for r in roots}}
             _save(store, saved)
+        else:
+            saved = json.loads(store.read_text(encoding='utf-8'))
+            if saved['version'] != 1 or saved['binding'] != binding:
+                raise Hold('retry does not match the frozen run binding')
+
+        def desktop_catalog():
+            path = home / 'sqlite' / 'codex.db'
+            if not cli_only or saved.get('desktop_catalog_observed'):
+                return path
+            # Once seen (even if unreadable), the catalog stays required on retry.
+            try:
+                for name in ('codex.db', 'codex.db-wal', 'codex.db-shm', 'codex.db-journal'):
+                    try:
+                        path.with_name(name).lstat()
+                    except FileNotFoundError:
+                        continue
+                    break
+                else:
+                    if path.parent.resolve() != path.parent:
+                        raise Hold('linked Desktop catalog directory in the private CLI home')
+                    return None
+            except (OSError, RuntimeError, Hold):
+                saved['desktop_catalog_observed'] = True
+                _save(store, saved)
+                raise
+            saved['desktop_catalog_observed'] = True
+            _save(store, saved)
+            return path
+
+        catalog_error = None
+        try:
+            desktop_catalog()
+        except CHECK_ERRORS as error:
+            catalog_error = error
+
+        if fresh:
             for root in roots:
                 def freeze_edges(parents):
                     saved['errors'][root] = (root, 'awaiting transcript verification', None, parents)
@@ -639,11 +701,8 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                 else:
                     del saved['errors'][root]
                 _save(store, saved)
-        else:
-            saved = json.loads(store.read_text(encoding='utf-8'))
-            if saved['version'] != 1 or saved['binding'] != binding:
-                raise Hold('retry does not match the frozen run binding')
-
+        if catalog_error:
+            raise catalog_error
         ready = {}
         previous = saved.get('last_result', {}).get('results', {})
         for root in roots:
@@ -676,7 +735,8 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                     raise Hold('snapshot is missing its registered root')
                 for thread_id in tree:
                     intent = directory / f'delete-{_uuid(thread_id)}.json'
-                    _verify(state, home, workspace, thread_id, tree, started, ended, results[thread_id], intent)
+                    _verify(state, home, workspace, thread_id, tree, started, ended, results[thread_id], intent,
+                            desktop_catalog=desktop_catalog)
                 ready[root] = tree
             except CHECK_ERRORS as error:
                 results.setdefault(thread_id, {'status': 'pending'})['reason'] = str(error)
@@ -694,7 +754,8 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                            if tree[child]['parent'] == thread_id):
                         raise Hold('a frozen child still has pending cleanup')
                     intent = directory / f'delete-{_uuid(thread_id)}.json'
-                    _delete_leaf(state, home, workspace, thread_id, tree, started, ended, result, intent)
+                    _delete_leaf(state, home, workspace, thread_id, tree, started, ended, result, intent,
+                                 desktop_catalog=desktop_catalog, cli_only=cli_only)
                     result['status'] = 'complete'
                 except CHECK_ERRORS as error:
                     result['reason'] = str(error)

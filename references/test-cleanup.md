@@ -9,7 +9,9 @@ python scripts/test_cleanup.py run --run-dir NEWDIR --workspace FIXTURE -- COMMA
 python scripts/test_cleanup.py finish --run-dir DIR
 ```
 
-`FIXTURE` 是专用测试工作区，`NEWDIR` 是工作区之外尚未创建的私有回执目录。`COMMAND` 是测试程序及其实参，由启动器在该工作区直接运行。启动器保留现有环境，包括 `CODEX_HOME`，仅在测试子进程的环境中设置绝对路径 `CODEX_TEAM_TEST_RUN` 和本轮登记凭据。测试退出后回执封存，成功或失败都自动收尾，常规情况无需点击或确认。组长保留回执目录并分别核对测试退出码和收尾状态。测试失败或收尾待处理时返回非零。
+`FIXTURE` 是专用测试工作区，`NEWDIR` 是工作区之外尚未创建的私有回执目录。`COMMAND` 是测试程序及其实参，由启动器在该工作区直接运行。启动器默认沿用当前 `CODEX_HOME`，并给测试子进程设置绝对路径 `CODEX_TEAM_TEST_RUN` 和本轮登记凭据。测试退出后回执封存，成功或失败都自动收尾，常规情况无需点击或确认。组长保留回执目录并分别核对测试退出码和收尾状态。测试失败或收尾待处理时返回非零。
+
+只用 CLI 或 stdio App Server 的宿主验收可在 `run` 的 `--` 前加 `--cli-only`。启动器在新回执目录内创建私有的 `cli-home`，并把测试进程的 `CODEX_HOME` 与 `CODEX_SQLITE_HOME` 绑定到这里。测试脚本按需在这个目录配置 CLI，并在整个测试期间专用此目录，无需启动 Desktop。回执中 `catalog.status = "not_applicable"` 表示这个独立目录没有 Desktop catalog，置顶、归属、状态、父子关系、日志和写锁的核验仍然适用。一旦检测到 catalog 或其 SQLite 辅助文件，同一运行后续核验仍要求有效 catalog。目录消失、无法读取、结构不受支持或缺少置顶证据时保留 `pending`。已有回执和默认运行继续按 Desktop catalog 流程核验。
 
 用原目录中的 `seal.json` 确认测试进程已退出后，组长执行 `finish` 重试待处理的收尾，原测试只执行一次。即使已知进程退出，缺少有效的 `seal.json` 仍无法补跑。保留回执和 `pending` 诊断，禁止手工补写封存记录。
 
@@ -30,4 +32,4 @@ V1 的 `PeerRPC.start_root` 在验证新建会话后、设置标题前自动登�
 1. 遇到写锁或 CLI 仅报告 `failed to delete session` 时，按回执核对准确 UUID、活动及归档日志和 `CODEX_HOME/thread-writer-locks/UUID.lock`，记录能查到的持锁 PID。禁止终止进程、强制关闭句柄或手动删除锁文件。
 2. 仅对已证明归属本轮且回合已结束的目标，通过可用宿主界面按 UUID 定位并归档，按实际控件操作。确认锁已释放后，组长自动用原目录执行 `finish`。即使归档曾报错，也重新核验，仅在仍有已验证源记录时通过 `codex delete --force UUID` 重试。需要宿主释放占用而界面不可用，或占用仍在时，保留 `pending` 并记录目标、诊断和重试目录。用 Windows-MCP 尝试桌面操作后，在转做其他工作、等待或回复前调用 `ControlStatus(release=true)`，确认返回 `user` 或 `ready`。操作失败或取消时也执行释放检查。
 3. 已有本轮归属证据且状态行、双向关联边、日志和写锁均已消失时，后端可自动修复遗留的本地 Recents 行。在已知目录结构中，事务内复核 `host_id='local'`、UUID、规范工作目录、已有标题证据、置顶和扫描状态，仅删除精确匹配的一行，提交后重新只读打开核验。遇到未知表结构、触发器、级联或扫描冲突时保留 `pending`。远端同 UUID 记录及其他工作目录的记录均受保护。
-4. 含已登记根的每次 `finish` 都按原封存回执重查，包括上次已返回 `complete` 的情况。它沿用原测试退出码。桌面可用时刷新侧栏并核验对应 UUID。界面不可用时，记录后端实测结果并将侧栏标为「未核验」。回执留在本机私有目录。
+4. 含已登记根的每次 `finish` 都按原封存回执重查，包括上次已返回 `complete` 的情况。它沿用原测试退出码。测试使用 Desktop 且界面可用时，刷新侧栏并核验对应 UUID。界面不可用时，记录后端实测结果并将侧栏标为「未核验」。回执留在本机私有目录。

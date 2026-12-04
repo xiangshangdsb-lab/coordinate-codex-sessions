@@ -178,7 +178,7 @@ def structured_turn(rpc, root, marker, prompt, schema, validate, remaining, look
     for attempt in range(2):
         label = f"{marker}-{attempt + 1}"
         previous = rpc.find_turn(root, label, timeout=remaining()) if lookup_existing else None
-        while previous and previous["status"] == "inProgress":
+        while previous and previous["status"] == "inProgress" and previous.get("live") is not False:
             time.sleep(min(1, remaining()))
             previous = rpc.find_turn(root, label, timeout=remaining())
         if previous and previous["status"] != "completed":

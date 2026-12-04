@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -90,10 +91,17 @@ class CleanupStoreTests(unittest.TestCase):
             "status": "no_owner_reported", "pids": [],
         }))
         self.paths = {}
+        # Use one clock for the sealed interval and transcript timestamps.
+        self.now = time.time()
+        self.stack.enter_context(patch.object(launcher.time, "time", side_effect=self.tick))
 
-    def add_thread(self, *, parent=None, active=False):
+    def tick(self):
+        self.now += 0.01
+        return self.now
+
+    def add_thread(self, *, parent=None, active=False, catalog=True):
         thread, turn = str(uuid4()), str(uuid4())
-        now = datetime.now(timezone.utc)
+        now = datetime.fromtimestamp(time.time(), timezone.utc)
         source = {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 1}}} if parent else "cli"
         path = self.home / "sessions" / f"rollout-{now:%Y-%m-%dT%H-%M-%S}-{thread}.jsonl"
         self.paths[thread] = path
@@ -108,16 +116,18 @@ class CleanupStoreTests(unittest.TestCase):
         with database(self.state) as db:
             db.execute("INSERT INTO threads(id,cwd,rollout_path,name,created_at) VALUES(?,?,?,'same title',?)",
                        (thread, str(self.workspace), str(path), int(now.timestamp())))
-        self.add_catalog(thread)
+        if catalog:
+            self.add_catalog(thread)
         return thread
 
-    def link(self, child):
+    def link(self, child, *, parent=None):
         with database(self.state) as db:
-            db.execute("INSERT INTO thread_spawn_edges VALUES(?,?,'running')", (self.root, child))
+            db.execute("INSERT INTO thread_spawn_edges VALUES(?,?,'running')", (parent or self.root, child))
 
     def add_catalog(self, thread, host="local"):
         with database(self.catalog) as db:
-            db.execute("INSERT INTO local_thread_catalog VALUES(?,?,?,'same title')",
+            db.execute("INSERT INTO local_thread_catalog(host_id,thread_id,cwd,display_title) "
+                       "VALUES(?,?,?,'same title')",
                        (host, thread, str(self.workspace)))
 
     def rows(self):
@@ -176,6 +186,141 @@ class CleanupStoreTests(unittest.TestCase):
         with database(self.state) as db:
             self.assertEqual(db.execute("SELECT id FROM threads").fetchall(), [(self.sibling,)])
         self.assertEqual(self.paths[self.sibling].read_bytes(), self.sibling_bytes)
+
+    def test_multilevel_tree_is_removed_leaf_first_and_finish_does_not_delete_twice(self):
+        def prepare():
+            child = self.add_thread(parent=self.root)
+            grandchild = self.add_thread(parent=child)
+            self.link(child)
+            self.link(grandchild, parent=child)
+            self.order = [grandchild, child, self.root]
+            self.add_catalog(grandchild, host="remote")
+
+        def remove_leaf(args, **kwargs):
+            thread = args[-1]
+            with database(self.state) as db:
+                self.assertIsNone(db.execute(
+                    "SELECT 1 FROM thread_spawn_edges WHERE parent_thread_id=?", (thread,)
+                ).fetchone())
+                db.execute("DELETE FROM thread_spawn_edges WHERE child_thread_id=?", (thread,))
+                db.execute("DELETE FROM threads WHERE id=?", (thread,))
+            self.paths[thread].unlink()
+            return subprocess.CompletedProcess(args, 0, stdout=b"", stderr=b"")
+
+        self.cli.side_effect = remove_leaf
+        self.assertEqual(self.start(prepare)["status"], "complete")
+        self.assertEqual(self.invoke("finish")["status"], "complete")
+        self.assertEqual(self.invoke("finish")["status"], "complete")
+        self.assertEqual([call.args[0][-1] for call in self.cli.call_args_list], self.order)
+        self.command.assert_called_once()
+        self.assertEqual(self.rows(), {("remote", self.order[0], str(self.workspace), "same title"),
+                                       ("local", self.sibling, str(self.workspace), "same title")})
+        self.assertTrue(self.paths[self.sibling].is_file())
+
+    def test_existing_catalog_disappears_then_returns_on_retry(self):
+        moved = self.catalog.with_suffix(".moved")
+        outcome = self.start(lambda: self.catalog.rename(moved))
+        self.assertEqual(outcome["status"], "pending")
+        self.assertIn("database unavailable", outcome["results"][self.root]["reason"])
+        self.cli.assert_not_called()
+        moved.rename(self.catalog)
+        self.assertEqual(self.invoke("finish")["status"], "complete")
+        self.command.assert_called_once()
+
+    def test_unreadable_or_unknown_catalog_stays_pending(self):
+        def unknown_table():
+            with database(self.catalog) as db:
+                db.execute("ALTER TABLE local_thread_catalog RENAME TO unknown_catalog")
+
+        for damage in (lambda: self.catalog.write_bytes(b"not a SQLite database"), unknown_table):
+            with self.subTest(damage=damage):
+                previous = self.catalog.read_bytes()
+                outcome = self.start(damage)
+                self.assertEqual(outcome["status"], "pending")
+                self.assertTrue(self.paths[self.root].is_file())
+                self.cli.assert_not_called()
+                self.catalog.write_bytes(previous)
+                self.run_dir = self.run_dir.with_name(self.run_dir.name + "-next")
+
+    def start_cli_only(self, *, pin_evidence=True, prepare=None):
+        def harness(command, workspace, env):
+            self.home = Path(env["CODEX_HOME"])
+            self.assertEqual(self.home, self.run_dir / "cli-home")
+            self.assertEqual(Path(env["CODEX_SQLITE_HOME"]), self.home)
+            self.assertEqual(list(self.home.iterdir()), [])
+            (self.home / "sessions").mkdir()
+            self.state = self.home / "state_5.sqlite"
+            self.catalog = self.home / "sqlite" / "codex.db"
+            with database(self.state) as db:
+                db.executescript("""
+                    CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, rollout_path TEXT,
+                        name TEXT, created_at INTEGER);
+                    CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT);
+                """)
+                if pin_evidence is not False:
+                    definition = "INTEGER NOT NULL DEFAULT 0" if pin_evidence else "INTEGER"
+                    db.execute(f"ALTER TABLE threads ADD COLUMN is_pinned {definition}")
+            self.root = self.add_thread(catalog=False)
+            self.sibling = self.add_thread(catalog=False)
+            with patch.dict(os.environ, env):
+                launcher.record_created(workspace, self.root)
+            if prepare:
+                prepare()
+            return {"status": "passed", "exit_code": 0}
+
+        self.command.side_effect = harness
+        return self.invoke("run", "--workspace", str(self.workspace), "--cli-only", "--", "fixture-test")
+
+    def test_fresh_bound_cli_home_completes_without_a_desktop_catalog(self):
+        outcome = self.start_cli_only()
+        self.assertEqual(outcome["status"], "complete")
+        self.assertEqual(outcome["results"][self.root]["catalog"], {"status": "not_applicable"})
+        self.assertEqual(self.invoke("finish")["status"], "complete")
+        self.assertTrue(self.paths[self.sibling].is_file())
+        self.cli.assert_called_once()
+        self.command.assert_called_once()
+
+    def test_cli_only_without_supported_pin_evidence_stays_pending(self):
+        outcome = self.start_cli_only(pin_evidence=False)
+        self.assertEqual(outcome["status"], "pending")
+        self.assertIn("no supported local pin state", outcome["results"][self.root]["reason"])
+        self.assertTrue(self.paths[self.root].is_file())
+        self.cli.assert_not_called()
+
+    def test_cli_only_with_unknown_pin_flag_stays_pending(self):
+        outcome = self.start_cli_only(pin_evidence=None)
+        self.assertEqual(outcome["status"], "pending")
+        self.assertIn("no supported local pin state", outcome["results"][self.root]["reason"])
+        self.assertTrue(self.paths[self.root].is_file())
+        self.cli.assert_not_called()
+
+    def test_desktop_finish_requires_pin_evidence_after_the_source_is_gone(self):
+        with database(self.state) as db:
+            db.execute("ALTER TABLE threads DROP COLUMN is_pinned")
+        (self.home / ".codex-global-state.json").unlink()
+        with database(self.catalog) as db:
+            db.execute("ALTER TABLE local_thread_catalog ADD COLUMN is_pinned INTEGER DEFAULT 0")
+
+        self.assertEqual(self.start()["status"], "complete")
+        self.assertEqual(self.invoke("finish")["status"], "complete")
+        with database(self.catalog) as db:
+            db.execute("ALTER TABLE local_thread_catalog DROP COLUMN is_pinned")
+        outcome = self.invoke("finish")
+        self.assertEqual(outcome["status"], "pending")
+        self.assertIn("no supported local pin state", outcome["results"][self.root]["reason"])
+        self.cli.assert_called_once()
+
+    def test_cli_only_never_downgrades_a_catalog_it_already_observed(self):
+        def add_unreadable_catalog():
+            self.catalog.parent.mkdir()
+            self.catalog.write_bytes(b"not a SQLite database")
+
+        self.assertEqual(self.start_cli_only(prepare=add_unreadable_catalog)["status"], "pending")
+        self.catalog.unlink()
+        outcome = self.invoke("finish")
+        self.assertEqual(outcome["status"], "pending")
+        self.assertIn("database unavailable", outcome["results"][self.root]["reason"])
+        self.cli.assert_not_called()
 
     def test_generic_delete_error_reports_writer_owner_then_retries_after_release(self):
         def busy(args, **kwargs):
@@ -573,7 +718,7 @@ class CleanupStoreTests(unittest.TestCase):
 
     def test_retry_preserves_root_reused_for_a_new_completed_turn(self):
         self.freeze_after_failed_delete()
-        now, turn = datetime.now(timezone.utc).isoformat(), str(uuid4())
+        now, turn = datetime.fromtimestamp(time.time(), timezone.utc).isoformat(), str(uuid4())
         with self.paths[self.root].open("a", encoding="utf-8") as stream:
             for kind in ("task_started", "task_complete"):
                 stream.write(json.dumps({"timestamp": now, "type": "event_msg",

@@ -31,6 +31,13 @@ def _home():
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser().resolve()
 
 
+def _cli_home_identity(path):
+    if path.resolve(strict=True) != path or not path.is_dir():
+        raise ValueError("The private CLI home is missing or linked")
+    info = path.stat()
+    return [info.st_dev, info.st_ino]
+
+
 def _private_mkdir(path):
     if os.name != "nt":
         path.mkdir(mode=0o700)
@@ -93,6 +100,9 @@ def _run_record(directory):
             or home.resolve() != home or workspace.resolve() != workspace
             or directory.is_relative_to(workspace)):
         raise ValueError("The test home or workspace no longer matches its recorded path")
+    if "cli_home_identity" in run and (
+            home != directory / "cli-home" or _cli_home_identity(home) != run["cli_home_identity"]):
+        raise ValueError("The private CLI home no longer matches its creation record")
     return run
 
 
@@ -234,7 +244,8 @@ def _finish(directory, run):
             blocked = set(run["protected"]) | set(_protected_threads(home, run["coordinator"]))
             if blocked.intersection(roots):
                 raise ValueError("Protected coordinator lineage overlaps the sealed root list")
-            cleanup = clean_registered(home, workspace, roots, run["started"], seal["ended"], directory)
+            options = {"cli_only": True} if "cli_home_identity" in run else {}
+            cleanup = clean_registered(home, workspace, roots, run["started"], seal["ended"], directory, **options)
             if not isinstance(cleanup, dict) or cleanup.get("status") not in ("complete", "pending"):
                 raise ValueError("Cleanup did not return a verification status")
     except (Exception, KeyboardInterrupt) as exc:
@@ -254,13 +265,13 @@ def _finish(directory, run):
     return result
 
 
-def _run(directory, workspace, command):
+def _run(directory, workspace, command, *, cli_only=False):
     workspace = workspace.expanduser().resolve(strict=True)
     requested = directory.expanduser().absolute()
     directory = requested.parent.resolve(strict=True) / requested.name
     if not workspace.is_dir() or directory.is_relative_to(workspace):
         raise ValueError("Use a new run directory outside the test workspace")
-    home = _home()
+    home = directory / "cli-home" if cli_only else _home()
     coordinator = os.environ.get("CODEX_THREAD_ID") or None
     protected = _protected_threads(home, _uuid(coordinator) if coordinator else None)
 
@@ -277,6 +288,10 @@ def _run(directory, workspace, command):
         run = {"version": 1, "directory": str(directory), "identity": [info.st_dev, info.st_ino],
                "run_id": _run_id(token), "home": str(home), "workspace": str(workspace),
                "started": time.time(), "coordinator": coordinator, "protected": protected}
+        if cli_only:
+            _private_mkdir(home)
+            run["cli_home_identity"] = _cli_home_identity(home)
+            env.update(CODEX_HOME=str(home), CODEX_SQLITE_HOME=str(home))
         write_json(directory / "run.json", run)
         test = _run_command(command, workspace, env)
         ended = time.time()
@@ -289,7 +304,7 @@ def _run(directory, workspace, command):
                 except (OSError, TypeError, KeyError, ValueError) as exc:
                     seal["receipt_error"] = str(exc)
                 write_json(seal_path, seal)
-            return _finish(directory, run)
+            return _finish(directory, _run_record(directory))
         except (Exception, KeyboardInterrupt) as exc:
             cleanup = {"status": "pending", "reason": f"Could not seal or verify {seal_path}: {str(exc) or type(exc).__name__}"}
             return {"directory": str(directory), **seal, "cleanup": cleanup}
@@ -301,6 +316,8 @@ def main(argv=None):
     run = actions.add_parser("run")
     run.add_argument("--run-dir", required=True, type=Path)
     run.add_argument("--workspace", required=True, type=Path)
+    run.add_argument("--cli-only", action="store_true",
+                     help="allocate a private Codex home for a trusted test that never launches Desktop")
     run.add_argument("command", nargs=argparse.REMAINDER)
     finish = actions.add_parser("finish")
     finish.add_argument("--run-dir", required=True, type=Path)
@@ -310,7 +327,7 @@ def main(argv=None):
         if args.action == "run":
             if len(args.command) < 2 or args.command[0] != "--":
                 run.error("provide the test command after --")
-            result = _run(args.run_dir, args.workspace, args.command[1:])
+            result = _run(args.run_dir, args.workspace, args.command[1:], cli_only=args.cli_only)
         else:
             directory = args.run_dir.expanduser().resolve(strict=True)
             record = _run_record(directory)
