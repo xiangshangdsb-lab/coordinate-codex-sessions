@@ -1,12 +1,11 @@
-你好 欢迎你使用我的第一个skill 我认为它还算不错 
 # Codex Team 与 DSH-Codex Task
 
-这个仓库维护两个可分别安装的版本。
+给出一个项目目标，多个独立 Codex 会话分工推进、交叉复核，由发起方整合并在原项目测试。仓库提供两个独立安装包，分别由 Codex 主聊天和 DeepSeek Harness 发起协作。
 
 | 版本 | 在哪里给目标 | 谁负责交付 | 安装包 |
 | --- | --- | --- | --- |
-| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [V1 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v1.4.2/dist/v1.4.2/codex-team.zip) |
-| **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [V2 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v2.1.1/dist/v2.1.1/dsh-codex-task.zip) |
+| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [下载 v1.4.3](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v1.4.3/dist/v1.4.3/codex-team.zip) · [发布说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.4.3) |
+| **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [下载 v2.1.1](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v2.1.1/dist/v2.1.1/dsh-codex-task.zip) · [发布说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.1.1) |
 
 **Codex Team V1** 在派工前分别评估每项职责，包括复核和各层原生助手。常规任务默认用 `gpt-6.2-sol / ultra`，困难或重要任务默认用 `gpt-6.2-astra / ultra`，同一批可逐项选档。用户指定的模型和思考强度分别优先。**DSH-Codex Task V2** 默认用 `gpt-6.2-sol / ultra`，其 `routine` 档仍用 `gpt-6.2-sol / medium`。
 
@@ -27,7 +26,7 @@ Codex Team 的主聊天担任研发组长，按职责给组员命名，例如「
 两版都需要 Python 和已登录、支持 App Server 动态工具的 Codex CLI。
 
 - **第一版**　解压 V1 安装包，在解压出的技能目录运行 `python -X utf8 scripts/install_codex.py`。安装器将运行文件放入 `$CODEX_HOME/skills/coordinate-codex-sessions`（默认 `~/.codex/skills/coordinate-codex-sessions`），并在当前生效的用户级 Codex 指引中登记自动分工规则。新开的 Codex 主聊天会读取该规则。已有技能目录内也可直接运行此安装器。
-- **第二版**：安装并配置 DeepSeek Harness 后，解压 V2 安装包，在解压出的技能目录运行 `python -X utf8 scripts/install_dsh.py`。随后在 DSH 里选择项目，说出业务目标。
+- **第二版**　安装并配置 DeepSeek Harness 后，解压 V2 安装包，在解压出的技能目录运行 `python -X utf8 scripts/install_dsh.py`。随后在 DSH 里选择项目，说出业务目标。
 
 从源码安装时，克隆仓库并进入源码目录，再执行所需版本的安装命令。
 
@@ -40,7 +39,7 @@ python -X utf8 scripts/install_codex.py
 python -X utf8 scripts/install_dsh.py
 ```
 
-升级可使用对应的新安装包，或在已有源码克隆中执行 `git pull --ff-only`，然后重新运行对应版本的安装器。第一版可用 `python -X utf8 scripts/install_codex.py --remove-routing` 关闭自动派工。已有技能仍可通过 `$codex-team` 显式调用。[第一版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.4.2) · [第二版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.1.1)
+已安装的用户可解压对应的新安装包，重新运行安装器。通过源码安装的用户可先执行 `git pull --ff-only`，再运行对应的安装命令。第一版可用 `python -X utf8 scripts/install_codex.py --remove-routing` 关闭自动派工。已有技能仍可通过 `$codex-team` 显式调用。
 
 ### 不打开聊天窗口也能派工
 
@@ -75,10 +74,18 @@ python -X utf8 $entry --workspace . --peers 3 --routes 10 --goal '比较十条�
 
 默认自动模式为本次任务创建独立工作会话。计划中可用 `peers[].profile` 逐人配置，`--goal` 模式对应 `--peer-profiles`。查看配置示例、进度和续跑方式，参见[自动运行说明](references/automatic.md)。需要让指定的已有聊天参与时，参见[已有会话通信与任务板](references/workflow.md)。
 
+### 调研续跑与一次性测试收尾
+
+规划和综合阶段会复用已验证的完成记录。确认历史回合已停止时，在原总时限和尝试次数内纠正。回合仍在运行或存活状态未知时，继续等待或在预算耗尽后退出。
+
+一次性宿主验收按本轮登记的会话及已核验的原生后代从叶节点开始清理。仅用 CLI 做验收时，`test_cleanup.py run --cli-only` 会为本轮创建独立的 Codex 目录。该目录从未观测到 Desktop catalog 时，回执可将这项检查记为不适用。会话归属、置顶、状态、父子关系、日志和写锁仍须核验。原先存在的 catalog 消失、无法读取、结构不受支持或缺少置顶状态证据时，清理保持待处理。用原回执执行 `finish` 可重试收尾，复用原测试退出码。[一次性宿主测试收尾说明](references/test-cleanup.md)
+
 ## 已验证的场景
 
 | 场景 | Windows 本机实测 |
 | --- | --- |
+| 第一版 v1.4.3 · 规划与综合续跑 | 实际中断规划和综合回合后，App Server 将历史回合记为 `interrupted`。两个阶段各自完成一次纠正，再连线时均复用已完成的结果。`inProgress` 同时带 `live: false` 的组合由离线回归覆盖。 |
+| 第一版 v1.4.3 · 独立 CLI 一次性验收 | 实际启动根会话和两层原生助手，按孙会话、子会话、根会话的顺序删除。重复 `finish` 沿用测试结果，发起零次删除。另一个未登记的会话在自动收尾中得到保留。 |
 | 第一版 · 在全新 Codex CLI 主聊天里只给一个开发目标 | 用户只要求完成电影节放映值班单。Codex 主聊天自行调用第一版，4 个独立根会话并行实现节目修订、拷贝选择、放映计时和影厅冲突，四项均经另一会话批准。原项目 9 项测试从 6 项失败变为全部通过，独立验收另通过 72 组事先冻结的命令行样例。没有使用原生子代理或 DSH。 |
 | 第二版 · 普通 DSH Desktop 聊天，只给一个业务目标 | 用户只要求修好快递柜到件通知。DSH 自行分出收件人、柜格、取件码、保管期限四项，启动四个独立 Codex 会话，查询原任务两次并收到写回回执。每项有另一会话批准。原项目 7 项测试从 4 项失败变为全部通过，额外 70 组命令行输入逐项匹配预期。 |
 | 第一版 · 单独解压 Codex 版运行 | 两个独立工作会话交叉核算库存，得出北仓可用 27 件、南仓 25 件的结果，选出能一次交付 26 件的北仓。 |
