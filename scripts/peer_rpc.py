@@ -22,6 +22,14 @@ class PeerRPCError(RuntimeError):
     """The Codex process did not complete the requested peer operation."""
 
 
+class MissingPeerAnswers(PeerRPCError):
+    """All peer turns completed, but at least one had no final answer."""
+
+    def __init__(self, message, replies):
+        super().__init__(message)
+        self.replies = replies
+
+
 class NoRolloutError(PeerRPCError):
     """The requested root has no persisted Codex rollout to resume."""
 
@@ -597,17 +605,22 @@ class PeerRPC:
 
         texts = {}
         failed = []
+        turn_failed = False
         for thread_id, key in turns.items():
             turn = self.finished_turns.pop(key)
             output = _agent_text(self.agent_outputs.pop(key, turn.get("items", [])))
             if turn.get("status") != "completed":
+                turn_failed = True
                 failed.append(f"{thread_id} {_error_summary(turn.get('error'))}")
             elif not output.strip():
                 failed.append(f"{thread_id} produced no final answer")
             else:
                 texts[thread_id] = output
         if failed:
-            raise PeerRPCError("Peer turns failed: " + ", ".join(failed))
+            message = "Peer turns failed: " + ", ".join(failed)
+            if turn_failed:
+                raise PeerRPCError(message)
+            raise MissingPeerAnswers(message, texts)
         return texts
 
     def find_turn(self, thread_id, dispatch_marker, timeout=_REQUEST_TIMEOUT):

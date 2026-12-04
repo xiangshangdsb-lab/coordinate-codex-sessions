@@ -11,7 +11,7 @@ from uuid import uuid4
 from auto import identifier, load, nonempty, run_lock, write_json
 from develop_files import (as_text, decode, edited, encode, install_one, local_name,
                             read_bytes, rollback_one, sha, target, transaction_file)
-from peer_rpc import PeerRPC, PeerRPCError
+from peer_rpc import MissingPeerAnswers, PeerRPC, PeerRPCError
 from worker_models import options
 
 
@@ -209,21 +209,49 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
             continue
         # A revision can invalidate an earlier approval across a module boundary.
         # Review the entire new candidate set, including unchanged proposals.
-        prompts = {reviewers[label]: review_prompt(plan, by_id[label], proposals[label],
-                                                   adjacent_proposals(label, proposals)) for label in ids}
-        verdicts = rpc.run_turns(prompts, max(0, deadline - time.monotonic()), REVIEW)
+        prompts = {label: review_prompt(plan, by_id[label], proposals[label],
+                                        adjacent_proposals(label, proposals)) for label in ids}
         evidence = {}
-        for label in ids:
-            answer = proposals[label]
-            verdict = json.loads(verdicts[reviewers[label]])
-            reason = nonempty(verdict.get("reason"), "review reason")
-            evidence[label] = {"summary": answer["summary"], "outcome": answer["outcome"],
-                               "review": reason, "round": round_number, "approved": verdict.get("approved") is True}
-            if not evidence[label]["approved"]:
-                feedback[label] = reason
-                del proposals[label]
+        pending_reviews = ids
+        for _ in range(2):
+            try:
+                verdicts = rpc.run_turns(
+                    {reviewers[label]: prompts[label] for label in pending_reviews},
+                    max(0, deadline - time.monotonic()), REVIEW)
+            except MissingPeerAnswers as exc:
+                verdicts = exc.replies
+            malformed = {}
+            for label in pending_reviews:
+                reviewer = reviewers[label]
+                try:
+                    if reviewer not in verdicts:
+                        raise ValueError("Missing reviewer response")
+                    verdict = json.loads(verdicts[reviewer])
+                    if not isinstance(verdict, dict):
+                        raise ValueError("Review must be a JSON object")
+                    if verdict.keys() - REVIEW["properties"].keys():
+                        raise ValueError("Review contains unexpected fields")
+                    if not isinstance(verdict.get("approved"), bool):
+                        raise ValueError("Review approval must be a JSON boolean")
+                    reason = nonempty(verdict.get("reason"), "review reason")
+                except (ValueError, TypeError, RecursionError) as exc:
+                    malformed[label] = str(exc)
+                    continue
+                answer = proposals[label]
+                evidence[label] = {"summary": answer["summary"], "outcome": answer["outcome"],
+                                   "review": reason, "round": round_number, "approved": verdict["approved"]}
+            if not malformed:
+                break
+            pending_reviews = list(malformed)
+        evidence = {label: evidence[label] for label in ids if label in evidence}
         result["evidence"] = evidence
         write_json(directory / f"reviews-{round_number}.json", evidence)
+        if malformed:
+            raise ValueError("Malformed review responses after retry: " + json.dumps(malformed, ensure_ascii=False))
+        for label, row in evidence.items():
+            if not row["approved"]:
+                feedback[label] = row["review"]
+                del proposals[label]
         if len(proposals) == len(tasks):
             return {rel: data for label in ids for rel, data in changes[label].items()}
     raise ValueError("Unresolved assignments: " + json.dumps(
@@ -231,13 +259,20 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
         ensure_ascii=False))
 
 
+def check_baseline(root, baseline, message):
+    for rel, fingerprint in baseline.items():
+        if sha(read_bytes(target(root, rel))) != fingerprint:
+            raise ValueError(f"{message}: {rel}")
+
+
 def settle(root, directory, journal):
     state_file = directory / "transaction.json"
     changes = journal["changes"]
+    changed_paths = {change["path"] for change in changes}
+    baseline_only = {rel: fingerprint for rel, fingerprint in journal["baseline"].items()
+                     if rel not in changed_paths}
     if journal["phase"] == "reviewed":
-        for rel, fingerprint in journal["baseline"].items():
-            if sha(read_bytes(target(root, rel))) != fingerprint:
-                raise ValueError(f"Changed since dispatch: {rel}")
+        check_baseline(root, journal["baseline"], "Changed since dispatch")
         journal["phase"] = "applying"
         write_json(state_file, journal)
     if journal["phase"] == "applying":
@@ -250,6 +285,7 @@ def settle(root, directory, journal):
             for change in changes:
                 if read_bytes(target(root, change["path"], change["nonce"])) != decode(change["after"]):
                     raise ValueError(f"Subsequent concurrent change in {change['path']}")
+            check_baseline(root, baseline_only, "Subsequent concurrent change in assigned file")
             journal["phase"] = "committed"
             write_json(state_file, journal)
         except (OSError, ValueError) as exc:
@@ -283,6 +319,7 @@ def settle(root, directory, journal):
     for change in changes:
         if read_bytes(target(root, change["path"])) != decode(change["after"]):
             raise ValueError(f"Committed file has since changed: {change['path']}")
+    check_baseline(root, baseline_only, "Committed file has since changed")
 
 
 def run(args, root, directory, result):

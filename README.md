@@ -5,7 +5,7 @@
 
 | 版本 | 在哪里给目标 | 谁负责交付 | 安装包 |
 | --- | --- | --- | --- |
-| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [V1 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v1.3.0/dist/v1.3.0/codex-team.zip) |
+| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [V1 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v1.3.1/dist/v1.3.1/codex-team.zip) |
 | **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [V2 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v2.1.1/dist/v2.1.1/dsh-codex-task.zip) |
 
 两版的新工作会话默认使用 **`gpt-6.2-sol / ultra`**。用户可以指定模型或思考强度，也可以让指挥方按难度选择。在同一批任务中可给不同工作会话分配不同配置。
@@ -40,7 +40,7 @@ python -X utf8 scripts/install_codex.py
 python -X utf8 scripts/install_dsh.py
 ```
 
-升级可使用对应的新安装包，或在已有源码克隆中执行 `git pull --ff-only`，然后重新运行对应版本的安装器。第一版可用 `python -X utf8 scripts/install_codex.py --remove-routing` 关闭自动派工。已有技能仍可通过 `$codex-team` 显式调用。[第一版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.3.0) · [第二版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.1.1)
+升级可使用对应的新安装包，或在已有源码克隆中执行 `git pull --ff-only`，然后重新运行对应版本的安装器。第一版可用 `python -X utf8 scripts/install_codex.py --remove-routing` 关闭自动派工。已有技能仍可通过 `$codex-team` 显式调用。[第一版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.3.1) · [第二版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.1.1)
 
 ### 不打开聊天窗口也能派工
 
