@@ -4,12 +4,10 @@
 
 | 版本 | 在哪里给目标 | 谁负责交付 | 安装包 |
 | --- | --- | --- | --- |
-| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [下载 v1.4.3](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v1.4.3/dist/v1.4.3/codex-team.zip) · [发布说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.4.3) |
-| **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [下载 v2.1.1](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v2.1.1/dist/v2.1.1/dsh-codex-task.zip) · [发布说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.1.1) |
+| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [下载 v1.5.0](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v1.5.0/dist/v1.5.0/codex-team.zip) · [发布说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.5.0) |
+| **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [下载 v2.2.0](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v2.2.0/dist/v2.2.0/dsh-codex-task.zip) · [发布说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.2.0) |
 
 **Codex Team V1** 在派工前分别评估每项职责，包括复核和各层原生助手。常规任务默认用 `gpt-6.2-sol / ultra`，困难或重要任务默认用 `gpt-6.2-astra / ultra`，同一批可逐项选档。用户指定的模型和思考强度分别优先。**DSH-Codex Task V2** 默认用 `gpt-6.2-sol / ultra`，其 `routine` 档仍用 `gpt-6.2-sol / medium`。
-
-当前源码附带 [Codex Team v1.5.0](dist/v1.5.0/codex-team.zip) 和 [DSH-Codex Task v2.2.0](dist/v2.2.0/dsh-codex-task.zip) 的候选安装包。上表链接到已发布的版本。
 
 安装第一版后，在目标项目打开新的 Codex 聊天，可以直接说出这样的业务目标。
 
@@ -86,6 +84,8 @@ python -X utf8 $entry --workspace . --peers 3 --routes 10 --goal '比较十条�
 
 | 场景 | Windows 本机实测 |
 | --- | --- |
+| 第一版 v1.5.0 · 开发与权限 | 两个独立组员交叉批准，项目测试从 2 项失败变为 2 项通过。同内容的依赖替换在冷恢复时被识别。根会话与两层原生助手实际执行终端读写，配置的 MCP 在根会话、孙助手和冷续接中成功返回。 |
+| 第二版 v2.2.0 · 验收退出码 | Windows PowerShell 实测中，外层退出码为 1，验收回执保留实际测试进程退出码 7。 |
 | 第一版 v1.4.3 · 规划与综合续跑 | 实际中断规划和综合回合后，App Server 将历史回合记为 `interrupted`。两个阶段各自完成一次纠正，再连线时均复用已完成的结果。`inProgress` 同时带 `live: false` 的组合由离线回归覆盖。 |
 | 第一版 v1.4.3 · 独立 CLI 一次性验收 | 实际启动根会话和两层原生助手，按孙会话、子会话、根会话的顺序删除。重复 `finish` 沿用测试结果，发起零次删除。另一个未登记的会话在自动收尾中得到保留。 |
 | 第一版 · 在全新 Codex CLI 主聊天里只给一个开发目标 | 用户只要求完成电影节放映值班单。Codex 主聊天自行调用第一版，4 个独立根会话并行实现节目修订、拷贝选择、放映计时和影厅冲突，四项均经另一会话批准。原项目 9 项测试从 6 项失败变为全部通过，独立验收另通过 72 组事先冻结的命令行样例。没有使用原生子代理或 DSH。 |
