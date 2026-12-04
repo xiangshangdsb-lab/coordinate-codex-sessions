@@ -14,10 +14,11 @@ NAME = "coordinate-codex-sessions"
 SOURCE = Path(__file__).resolve().parents[1]
 FILES = (
     "SKILL.md", "agents/openai.yaml", "references/automatic.md",
-    "references/development.md", "references/workflow.md", "scripts/auto.py",
-    "scripts/auto_run.py", "scripts/board.py", "scripts/develop.py",
+    "references/development.md", "references/test-cleanup.md", "references/workflow.md",
+    "scripts/auto.py", "scripts/auto_run.py", "scripts/board.py", "scripts/develop.py",
     "scripts/develop_files.py", "scripts/install_codex.py", "scripts/notify.py",
-    "scripts/peer_files.py", "scripts/peer_rpc.py", "scripts/worker_models.py",
+    "scripts/peer_files.py", "scripts/peer_rpc.py", "scripts/test_cleanup.py",
+    "scripts/test_session_store.py", "scripts/worker_models.py",
 )
 
 # v1.1.0 was distributed as a ZIP without an install manifest.
@@ -43,6 +44,8 @@ ROUTING = """## Codex Team 项目开发分工
 在直接接收用户开发目标的 Codex 主聊天里，先检查项目的验收条件、源码职责和测试入口。若工作包含可分别验收的实现职责，应由主聊天先读取已安装的 `$codex-team`，按真实文件和依赖拆分任务，并在首次源码修改前运行该技能的 `scripts/develop.py --workspace . --plan -`。用 UTF-8 输入含 `goal`、`tasks` 的计划，每个 task 的 title 填简明职责名称，由 2–8 个独立 Codex 根会话分别提交具体改动和复核其他会话的成果。只给业务目标即可启动，主聊天自行决定如何拆分及需要几位作者。
 
 子任务能并行交付独立结果或对关键结论提供独立核验时，组长和组员可在用户授权范围内用宿主原生工具委派，也可按宿主上限递归委派。只传子任务所需的规则、证据和验收条件。独立组员及各层助手仅在本项范围内只读工作，缺资料向直接委派者索取。父级负责核对决定性证据、裁定冲突、整合结果并收尾。单项小改、纯问答或受宿主限制且能自行完成的工作可直接处理。用户指定单人或范围时，按其要求执行。
+
+按技能所述，在启动每位作者、复核人或各层原生助手前，逐项选择配置。同批按各自职责配置。V1 常规默认 gpt-6.2-sol / ultra，困难或重要默认 gpt-6.2-astra / ultra。用户指定的模型和思考强度分别优先。使用当前宿主支持的设置，报告不可用项，实际配置不可见时标为未知。替换配置须经用户授权。
 
 独立会话的开发与互审经上述 V1 入口执行。每份候选由另一名独立组员复核，可依据静态检查批准。主聊天核对同一运行回执中的作者、复核人、改动及批准，在原项目运行测试并检查退出码。已有运行先查状态，沿用仍有效的证据，确认需要时再续跑或交接。"""
 

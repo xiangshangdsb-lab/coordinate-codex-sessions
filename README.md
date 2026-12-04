@@ -5,10 +5,10 @@
 
 | 版本 | 在哪里给目标 | 谁负责交付 | 安装包 |
 | --- | --- | --- | --- |
-| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [V1 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v1.4.1/dist/v1.4.1/codex-team.zip) |
+| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [V1 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v1.4.2/dist/v1.4.2/codex-team.zip) |
 | **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [V2 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v2.1.1/dist/v2.1.1/dsh-codex-task.zip) |
 
-两版的新工作会话默认使用 **`gpt-6.2-sol / ultra`**。用户可以指定模型或思考强度，也可以让指挥方按难度选择。在同一批任务中可给不同工作会话分配不同配置。
+**Codex Team V1** 在派工前分别评估每项职责，包括复核和各层原生助手。常规任务默认用 `gpt-6.2-sol / ultra`，困难或重要任务默认用 `gpt-6.2-astra / ultra`，同一批可逐项选档。用户指定的模型和思考强度分别优先。**DSH-Codex Task V2** 默认用 `gpt-6.2-sol / ultra`，其 `routine` 档仍用 `gpt-6.2-sol / medium`。
 
 安装第一版后，在目标项目打开新的 Codex 聊天，可以直接说出这样的业务目标。
 
@@ -40,7 +40,7 @@ python -X utf8 scripts/install_codex.py
 python -X utf8 scripts/install_dsh.py
 ```
 
-升级可使用对应的新安装包，或在已有源码克隆中执行 `git pull --ff-only`，然后重新运行对应版本的安装器。第一版可用 `python -X utf8 scripts/install_codex.py --remove-routing` 关闭自动派工。已有技能仍可通过 `$codex-team` 显式调用。[第一版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.4.1) · [第二版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.1.1)
+升级可使用对应的新安装包，或在已有源码克隆中执行 `git pull --ff-only`，然后重新运行对应版本的安装器。第一版可用 `python -X utf8 scripts/install_codex.py --remove-routing` 关闭自动派工。已有技能仍可通过 `$codex-team` 显式调用。[第一版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.4.2) · [第二版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.1.1)
 
 ### 不打开聊天窗口也能派工
 
@@ -63,7 +63,7 @@ python -X utf8 $entry --workspace . --goal '把预约系统修到符合当前营
 
 ## 直接从 Codex 使用
 
-第一版开发分工支持普通 UTF-8 文本文件，单文件最多 2 MiB，文件系统需支持硬链接。可以给整个任务或某个工作会话指定模型、思考强度，也可以让主聊天按难度选择。`routine` 使用 Sol/medium，`standard` 使用 Sol/ultra，`complex` 使用 Astra/ultra。开发回执记录经核对的独立根会话模型和思考强度。[开发模式与运行回执](references/development.md)
+第一版开发分工支持普通 UTF-8 文本文件，单文件最多 2 MiB，文件系统需支持硬链接。按执行和轮审职责给每位工作者配置 `tasks[].profile`。困难或重要的职责分别可用 `{"difficulty":"complex"}` 或 `{"difficulty":"important"}`。整批适用同一设置时可用计划顶层 `profile`。开发回执记录经核对的独立根会话模型和思考强度。[开发模式与运行回执](references/development.md)
 
 只读调研可以直接说「用 `$codex-team` 分十条路线调查这个问题」。在要分析的项目目录运行下例也能生成协作报告。
 
@@ -73,7 +73,7 @@ $entry = Join-Path $codexRoot 'skills/coordinate-codex-sessions/scripts/auto.py'
 python -X utf8 $entry --workspace . --peers 3 --routes 10 --goal '比较十条候选路线，列出每条的依据、适用条件和结论'
 ```
 
-默认自动模式为本次任务创建独立工作会话。需要按已有分工执行、查看进度或恢复某次运行时，参见[自动运行说明](references/automatic.md)。需要让指定的已有聊天参与时，参见[已有会话通信与任务板](references/workflow.md)。
+默认自动模式为本次任务创建独立工作会话。计划中可用 `peers[].profile` 逐人配置，`--goal` 模式对应 `--peer-profiles`。查看配置示例、进度和续跑方式，参见[自动运行说明](references/automatic.md)。需要让指定的已有聊天参与时，参见[已有会话通信与任务板](references/workflow.md)。
 
 ## 已验证的场景
 
@@ -82,7 +82,7 @@ python -X utf8 $entry --workspace . --peers 3 --routes 10 --goal '比较十条�
 | 第一版 · 在全新 Codex CLI 主聊天里只给一个开发目标 | 用户只要求完成电影节放映值班单。Codex 主聊天自行调用第一版，4 个独立根会话并行实现节目修订、拷贝选择、放映计时和影厅冲突，四项均经另一会话批准。原项目 9 项测试从 6 项失败变为全部通过，独立验收另通过 72 组事先冻结的命令行样例。没有使用原生子代理或 DSH。 |
 | 第二版 · 普通 DSH Desktop 聊天，只给一个业务目标 | 用户只要求修好快递柜到件通知。DSH 自行分出收件人、柜格、取件码、保管期限四项，启动四个独立 Codex 会话，查询原任务两次并收到写回回执。每项有另一会话批准。原项目 7 项测试从 4 项失败变为全部通过，额外 70 组命令行输入逐项匹配预期。 |
 | 第一版 · 单独解压 Codex 版运行 | 两个独立工作会话交叉核算库存，得出北仓可用 27 件、南仓 25 件的结果，选出能一次交付 26 件的北仓。 |
-| 工作会话模型和思考强度 | 三个真实 Codex 会话分别按默认值使用 Sol/ultra、按常规难度使用 Sol/medium、按显式设置使用 Astra/high；持久化回合记录与回执一致。 |
+| 工作会话模型和思考强度（旧档位实测） | 三个真实 Codex 会话分别按默认值使用 Sol/ultra、按当时的常规档使用 Sol/medium、按显式设置使用 Astra/high；持久化回合记录与回执一致。 |
 | DSH 指挥两位 Codex 修改同一个项目 | 一条中文请求。两位独立会话分别修复住宿上限、入住截止时间，互审后写回。DSH 在原项目运行原有 4 项测试，2 项失败变为全部通过。独立验收核对了源文件哈希、Git 索引、HEAD 和未跟踪草稿。 |
 | DSH 指挥两位 Codex 做只读决策 | 一条请求核对预约人数和可用席位。两方交叉核算，早场 43 席、晚场 49 席，为 46 人的预约选择晚场。 |
 | 三个独立会话并行探索十条路线 | 一次调用完成，三方分别负责 1、3、6 条。十项结果均与独立预期相符，每项均由另一会话复核。该测试约用时 165 秒。 |

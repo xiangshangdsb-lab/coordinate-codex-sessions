@@ -1,0 +1,587 @@
+"""Exercise sealed test cleanup against disposable state and Desktop catalogs."""
+
+from contextlib import closing, contextmanager, ExitStack, redirect_stdout
+from datetime import datetime, timezone
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import test_cleanup as launcher
+import test_session_store as store
+
+
+@contextmanager
+def database(path):
+    with closing(sqlite3.connect(path)) as db, db:
+        yield db
+
+
+def link_test_directory(target, link):
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+class StoreRootTests(unittest.TestCase):
+    def test_configured_archive_root_allows_only_the_root_junction(self):
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            actual = home / "archive-volume"
+            actual.mkdir()
+            archive = home / "archived_sessions"
+            link_test_directory(actual, archive)
+            tid = str(uuid4())
+            name = f"rollout-2026-01-01T01-02-03-{tid}.jsonl"
+            self.assertEqual(store._paths(home, archive / name, tid)[0], actual / name)
+            self.assertIn(actual / name, store._paths(home, home / "sessions" / name, tid))
+            external = home / "outside"
+            external.mkdir()
+            link_test_directory(external, actual / "nested")
+            with self.assertRaises(store.Hold):
+                store._paths(home, archive / "nested" / name, tid)
+
+
+class CleanupStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        base = Path(self.stack.enter_context(TemporaryDirectory())).resolve()
+        self.home, self.workspace, self.run_dir = base / "home", base / "project", base / "receipts"
+        for path in (self.workspace, self.home / "sessions", self.home / "archived_sessions",
+                     self.home / "thread-writer-locks", self.home / "sqlite"):
+            path.mkdir(parents=True)
+        self.state = self.home / "state_5.sqlite"
+        self.catalog = self.home / "sqlite" / "codex.db"
+        with database(self.state) as db:
+            db.executescript("""
+                CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, rollout_path TEXT,
+                    name TEXT, created_at INTEGER, is_pinned INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT);
+            """)
+        with database(self.catalog) as db:
+            db.executescript("""
+                CREATE TABLE local_thread_catalog (host_id TEXT, thread_id TEXT, cwd TEXT, display_title TEXT,
+                    PRIMARY KEY(host_id, thread_id));
+                CREATE TABLE local_thread_catalog_scan_checkpoints (host_id TEXT, checkpoint TEXT, failed_at TEXT);
+                CREATE TABLE local_thread_catalog_scan_entries (host_id TEXT, thread_id TEXT, removed INTEGER);
+            """)
+        (self.home / ".codex-global-state.json").write_text('{"pinned-thread-ids":[]}', encoding="utf-8")
+        cli = base / ("codex.exe" if os.name == "nt" else "codex")
+        cli.touch(mode=0o700)
+        self.stack.enter_context(patch.dict(os.environ, {
+            "CODEX_HOME": str(self.home), "CODEX_SQLITE_HOME": str(self.home),
+            "CODEX_THREAD_ID": "", "COORDINATE_CODEX_BIN": str(cli),
+        }))
+        self.stack.enter_context(patch("shutil.which", return_value=str(cli)))
+        self.command = self.stack.enter_context(patch.object(launcher, "_run_command"))
+        self.cli = self.stack.enter_context(patch.object(store.subprocess, "run", side_effect=self.delete_source))
+        self.owners = self.stack.enter_context(patch.object(store, "_owners", return_value={
+            "status": "no_owner_reported", "pids": [],
+        }))
+        self.paths = {}
+
+    def add_thread(self, *, parent=None, active=False):
+        thread, turn = str(uuid4()), str(uuid4())
+        now = datetime.now(timezone.utc)
+        source = {"subagent": {"thread_spawn": {"parent_thread_id": parent, "depth": 1}}} if parent else "cli"
+        path = self.home / "sessions" / f"rollout-{now:%Y-%m-%dT%H-%M-%S}-{thread}.jsonl"
+        self.paths[thread] = path
+        events = [("session_meta", {"id": thread, "cwd": str(self.workspace), "source": source,
+                                    "timestamp": now.isoformat()}),
+                  ("event_msg", {"type": "task_started", "turn_id": turn})]
+        if not active:
+            events.append(("event_msg", {"type": "task_complete", "turn_id": turn}))
+        with path.open("w", encoding="utf-8") as stream:
+            for kind, payload in events:
+                stream.write(json.dumps({"timestamp": now.isoformat(), "type": kind, "payload": payload}) + "\n")
+        with database(self.state) as db:
+            db.execute("INSERT INTO threads(id,cwd,rollout_path,name,created_at) VALUES(?,?,?,'same title',?)",
+                       (thread, str(self.workspace), str(path), int(now.timestamp())))
+        self.add_catalog(thread)
+        return thread
+
+    def link(self, child):
+        with database(self.state) as db:
+            db.execute("INSERT INTO thread_spawn_edges VALUES(?,?,'running')", (self.root, child))
+
+    def add_catalog(self, thread, host="local"):
+        with database(self.catalog) as db:
+            db.execute("INSERT INTO local_thread_catalog VALUES(?,?,?,'same title')",
+                       (host, thread, str(self.workspace)))
+
+    def rows(self):
+        with database(self.catalog) as db:
+            return set(db.execute("SELECT host_id,thread_id,cwd,display_title FROM local_thread_catalog"))
+
+    def remove_source(self):
+        self.paths[self.root].unlink()
+        with database(self.state) as db:
+            db.execute("DELETE FROM threads WHERE id=?", (self.root,))
+
+    def delete_source(self, args, **kwargs):
+        self.assertEqual(args[1:], ["delete", "--force", self.root])
+        self.assertEqual(Path(kwargs["env"]["CODEX_HOME"]), self.home)
+        self.remove_source()
+        return subprocess.CompletedProcess(args, 0, stdout=b"", stderr=b"")
+
+    def invoke(self, action, *args):
+        with redirect_stdout(io.StringIO()) as output:
+            code = launcher.main([action, "--run-dir", str(self.run_dir), *args])
+        receipt = json.loads(output.getvalue())
+        self.assertEqual(receipt["test"], {"status": "passed", "exit_code": 0})
+        cleanup = receipt["cleanup"]
+        self.assertEqual(code, 0 if cleanup["status"] == "complete" else 1)
+        return cleanup
+
+    def start(self, prepare=None):
+        def harness(command, workspace, env):
+            self.root = self.add_thread()
+            self.sibling = self.add_thread(active=True)
+            self.lock = self.home / "thread-writer-locks" / f"{self.root}.lock"
+            with patch.dict(os.environ, env):
+                launcher.record_created(workspace, self.root)
+            if prepare:
+                prepare()
+            return {"status": "passed", "exit_code": 0}
+
+        self.command.side_effect = harness
+        return self.invoke("run", "--workspace", str(self.workspace), "--", "fixture-test")
+
+    def test_completed_finish_rechecks_exact_local_projection(self):
+        def prepare():
+            self.add_catalog(self.root, host="remote")
+            self.sibling_bytes = self.paths[self.sibling].read_bytes()
+
+        self.assertEqual(self.start(prepare)["status"], "complete")
+        expected = {("remote", self.root, str(self.workspace), "same title"),
+                    ("local", self.sibling, str(self.workspace), "same title")}
+        self.assertEqual(self.rows(), expected)
+        self.add_catalog(self.root)
+        for _ in range(2):
+            self.assertEqual(self.invoke("finish")["status"], "complete")
+            self.assertEqual(self.rows(), expected)
+        self.cli.assert_called_once()
+        self.command.assert_called_once()
+        with database(self.state) as db:
+            self.assertEqual(db.execute("SELECT id FROM threads").fetchall(), [(self.sibling,)])
+        self.assertEqual(self.paths[self.sibling].read_bytes(), self.sibling_bytes)
+
+    def test_generic_delete_error_reports_writer_owner_then_retries_after_release(self):
+        def busy(args, **kwargs):
+            self.held = self.stack.enter_context(self.lock.open("wb"))
+            return subprocess.CompletedProcess(args, 1, stdout=b"", stderr=b"failed to delete session")
+
+        def owners(paths):
+            if self.lock.exists() and self.lock in map(Path, paths):
+                return {"status": "owner_reported", "pids": [1234]}
+            return {"status": "no_owner_reported", "pids": []}
+
+        self.owners.side_effect = owners
+        self.cli.side_effect = busy
+        result = self.start()
+        self.assertEqual(result["status"], "pending")
+        self.assertIn(1234, result["results"][self.root]["lock_owners"]["pids"])
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.cli.assert_called_once()
+        self.assertTrue(self.lock.exists())
+        self.held.close()
+        self.lock.unlink()  # Simulate release by the fixture's writer.
+        self.cli.side_effect = self.delete_source
+        self.assertEqual(self.invoke("finish")["status"], "complete")
+        self.command.assert_called_once()
+
+    def test_remaining_writer_lock_alone_prevents_complete(self):
+        def delete_except_lock(args, **kwargs):
+            result = self.delete_source(args, **kwargs)
+            with database(self.catalog) as db:
+                db.execute("DELETE FROM local_thread_catalog WHERE host_id='local' AND thread_id=?", (self.root,))
+            self.stack.enter_context(self.lock.open("wb"))
+            return result
+
+        self.cli.side_effect = delete_except_lock
+        self.assertEqual(self.start()["status"], "pending")
+        self.cli.assert_called_once()
+        self.assertTrue(self.lock.is_file())
+
+    def test_matching_catalog_without_source_proof_is_preserved(self):
+        self.assertEqual(self.start(self.remove_source)["status"], "pending")
+        self.cli.assert_not_called()
+        self.assertIn(("local", self.root, str(self.workspace), "same title"), self.rows())
+
+    def test_orphan_with_another_cwd_is_preserved(self):
+        other = str(self.workspace.parent)
+
+        def changed_projection(args, **kwargs):
+            result = self.delete_source(args, **kwargs)
+            with database(self.catalog) as db:
+                db.execute("UPDATE local_thread_catalog SET cwd=? WHERE host_id='local' AND thread_id=?",
+                           (other, self.root))
+            return result
+
+        self.cli.side_effect = changed_projection
+        self.assertEqual(self.start()["status"], "pending")
+        self.cli.assert_called_once()
+        self.assertIn(("local", self.root, other, "same title"), self.rows())
+
+    def test_reappearing_source_revokes_disk_grant_across_interruption(self):
+        self.assertEqual(self.start()["status"], "complete")
+        self.add_catalog(self.root)
+        intent = self.run_dir / f"delete-{self.root}.json"
+        self.assertTrue(intent.exists())
+        check = store._absent_source
+        def revive(state, thread, tree, resources, result, grant):
+            with database(self.state) as db:
+                db.execute("INSERT INTO threads(id,cwd,rollout_path,name,created_at,is_pinned) "
+                           "VALUES(?,?,?,?,?,1)",
+                           (self.root,str(self.workspace),str(self.paths[self.root]),"same title",0))
+            try:
+                check(state, thread, tree, resources, result, grant)
+            finally:
+                with database(self.state) as db:
+                    db.execute("DELETE FROM threads WHERE id=?", (self.root,))
+                raise KeyboardInterrupt
+        with patch.object(store, "_absent_source", side_effect=revive):
+            self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.assertFalse(intent.exists())
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.assertIn(("local", self.root, str(self.workspace), "same title"), self.rows())
+
+    def test_pin_committed_while_flushing_grant_prevents_dispatch(self):
+        save = store._save
+        def pin_on_grant(path, obj):
+            save(path, obj)
+            if path.name == f"delete-{self.root}.json":
+                with database(self.state) as db:
+                    db.execute("UPDATE threads SET is_pinned=1 WHERE id=?", (self.root,))
+        with database(self.state) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+        with patch.object(store, "_save", side_effect=pin_on_grant):
+            self.assertEqual(self.start()["status"], "pending")
+        self.cli.assert_not_called()
+        self.assertFalse((self.run_dir / f"delete-{self.root}.json").exists())
+        self.assertTrue(self.paths[self.root].exists())
+
+    def test_interrupt_after_publishing_grant_leaves_no_orphan_permission(self):
+        save = store._save
+        def interrupt_after_publish(path, value):
+            save(path, value)
+            if path.name == f"delete-{self.root}.json":
+                with database(self.state) as db:
+                    db.execute("UPDATE threads SET is_pinned=1 WHERE id=?", (self.root,))
+                raise KeyboardInterrupt
+        with patch.object(store, "_save", side_effect=interrupt_after_publish):
+            self.assertEqual(self.start()["status"], "pending")
+        self.cli.assert_not_called()
+        self.assertFalse((self.run_dir / f"delete-{self.root}.json").exists())
+        self.remove_source()
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.assertIn(("local", self.root, str(self.workspace), "same title"), self.rows())
+
+    def test_interrupted_official_delete_can_finish_verified_orphan(self):
+        def delete_then_interrupt(args, **kwargs):
+            self.delete_source(args, **kwargs)
+            raise KeyboardInterrupt
+        self.cli.side_effect = delete_then_interrupt
+        self.assertEqual(self.start()["status"], "pending")
+        self.assertEqual(self.invoke("finish")["status"], "complete")
+        self.cli.assert_called_once()
+        self.assertNotIn(("local", self.root, str(self.workspace), "same title"), self.rows())
+
+    def test_pinned_ancestor_at_leaf_dispatch_holds_entire_branch(self):
+        def make_child():
+            self.child = self.add_thread(parent=self.root)
+            self.link(self.child)
+        save = store._save
+        def change_ancestor(path, data):
+            save(path, data)
+            if path.name == f"delete-{self.child}.json":
+                with database(self.state) as db:
+                    db.execute("UPDATE threads SET is_pinned=1 WHERE id=?", (self.root,))
+        with patch.object(store, "_save", side_effect=change_ancestor):
+            self.assertEqual(self.start(make_child)["status"], "pending")
+        self.cli.assert_not_called()
+        self.assertTrue(self.paths[self.child].exists())
+
+    def test_pin_observed_at_dispatch_revokes_prior_orphan_proof(self):
+        select_cli = store._delete_cli
+        def pin_before_dispatch(*args):
+            executable = select_cli(*args)
+            with database(self.state) as db:
+                db.execute("UPDATE threads SET is_pinned=1 WHERE id=?", (self.root,))
+            return executable
+
+        with patch.object(store, "_delete_cli", side_effect=pin_before_dispatch):
+            self.assertEqual(self.start()["status"], "pending")
+        self.cli.assert_not_called()
+        self.remove_source()
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.assertIn(("local", self.root, str(self.workspace), "same title"), self.rows())
+
+    def test_interrupted_first_transcript_read_cannot_recapture_smaller_tree(self):
+        def make_child():
+            self.child = self.add_thread(parent=self.root)
+            self.link(self.child)
+        with patch.object(store, "_source", side_effect=KeyboardInterrupt):
+            self.assertEqual(self.start(make_child)["status"], "pending")
+        frozen = json.loads((self.run_dir / "session-store.json").read_text(encoding="utf-8"))
+        self.assertEqual(frozen["errors"][self.root][3], {self.root: None, self.child: self.root})
+        with database(self.state) as db:
+            db.execute("DELETE FROM thread_spawn_edges WHERE child_thread_id=?", (self.child,))
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.cli.assert_not_called()
+        self.assertTrue(self.paths[self.child].exists())
+
+    def test_failed_edge_scan_cannot_later_infer_a_singleton(self):
+        original = store._edges
+        def make_child():
+            self.child = self.add_thread(parent=self.root)
+            self.link(self.child)
+        def unavailable(db, thread, *, parents=False):
+            if thread == self.child and parents:
+                raise sqlite3.OperationalError("child parent lookup unavailable")
+            return original(db, thread, parents=parents)
+        with patch.object(store, "_edges", side_effect=unavailable):
+            self.assertEqual(self.start(make_child)["status"], "pending")
+        with database(self.state) as db:
+            db.execute("DELETE FROM thread_spawn_edges WHERE child_thread_id=?", (self.child,))
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.cli.assert_not_called()
+        self.assertTrue(self.paths[self.child].exists())
+
+    def test_transient_read_records_both_siblings_before_verification(self):
+        def children():
+            self.first, self.second = (self.add_thread(parent=self.root) for _ in range(2))
+            self.link(self.first)
+            self.link(self.second)
+
+        original = store._source
+        def unavailable(home, workspace, thread, *args, **kwargs):
+            if thread == self.second:
+                raise PermissionError("fixture file is busy")
+            return original(home, workspace, thread, *args, **kwargs)
+
+        with patch.object(store, "_source", side_effect=unavailable):
+            self.assertEqual(self.start(children)["status"], "pending")
+        self.cli.assert_not_called()
+        frozen = json.loads((self.run_dir / "session-store.json").read_text(encoding="utf-8"))
+        self.assertEqual(frozen["errors"][self.root][3],
+                         {self.root: None, self.first: self.root, self.second: self.root})
+        with database(self.state) as db:
+            db.execute("DELETE FROM thread_spawn_edges WHERE child_thread_id=?", (self.first,))
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.cli.assert_not_called()
+        self.assertTrue(self.paths[self.first].exists())
+
+    def test_pinned_source_vanishes(self):
+        def pin():
+            with database(self.state) as db:
+                db.execute('update threads set is_pinned=1 where id=?',(self.root,))
+        self.assertEqual(self.start(pin)['status'],'pending')
+        self.remove_source()
+        self.assertEqual(self.invoke('finish')['status'],'pending')
+        self.cli.assert_not_called()
+        self.assertTrue(any(r[:2]==('local',self.root) for r in self.rows()))
+    def test_last_row_clock_change(self):
+        save = store._save
+        def add_clock():
+            with database(self.state) as db:
+                db.execute("ALTER TABLE threads ADD COLUMN updated_at INTEGER")
+        def update_on_flush(path, data):
+            save(path, data)
+            if path.name == f"delete-{self.root}.json":
+                with database(self.state) as db:
+                    db.execute("UPDATE threads SET updated_at=created_at+1 WHERE id=?", (self.root,))
+        with patch.object(store, "_save", side_effect=update_on_flush):
+            self.assertEqual(self.start(add_clock)["status"], "pending")
+        self.cli.assert_not_called()
+
+    def test_state_pin_protects_root(self):
+        def pin():
+            with database(self.state) as db:
+                db.execute("UPDATE threads SET is_pinned=1 WHERE id=?", (self.root,))
+
+        self.assertEqual(self.start(pin)["status"], "pending")
+        self.cli.assert_not_called()
+        self.assertTrue(self.paths[self.root].exists())
+
+    def test_edge_with_wrong_rollout_parent_protects_tree(self):
+        def wrong_parent():
+            self.link(self.add_thread(parent=self.sibling))
+
+        self.assertEqual(self.start(wrong_parent)["status"], "pending")
+        self.cli.assert_not_called()
+
+    def test_active_owned_child_protects_tree(self):
+        def active_child():
+            self.link(self.add_thread(parent=self.root, active=True))
+
+        self.assertEqual(self.start(active_child)["status"], "pending")
+        self.cli.assert_not_called()
+
+    def freeze_after_failed_delete(self, prepare=None):
+        self.cli.side_effect = None
+        self.cli.return_value = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"busy")
+        self.assertEqual(self.start(prepare)["status"], "pending")
+        self.cli.assert_called_once()
+        self.cli.reset_mock()
+
+    def test_terminal_event_cannot_predate_its_own_start(self):
+        thread = self.add_thread()
+        path = self.paths[thread]
+        events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        created = datetime.fromisoformat(events[0]["timestamp"]).timestamp()
+        events[1]["timestamp"] = datetime.fromtimestamp(created + 1, timezone.utc).isoformat()
+        path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        with self.assertRaisesRegex(store.Hold, "terminal event precedes"):
+            store._transcript(path, thread, None, self.workspace, created - 1, created + 2)
+
+    def test_unavailable_owner_query_holds_without_a_marker(self):
+        error = {"status": "unavailable", "winerror": 5}
+        self.owners.return_value = error
+        result = self.start()
+        self.assertEqual(result["status"], "pending")
+        self.assertEqual(result["results"][self.root]["lock_owners"], error)
+        self.cli.assert_not_called()
+        self.assertFalse(self.lock.exists())
+        self.assertTrue(self.paths[self.root].is_file())
+
+    def test_reappearing_source_is_never_deleted_again(self):
+        def remember_source():
+            self.original = self.paths[self.root].read_bytes()
+            with database(self.state) as db:
+                self.row = db.execute("SELECT * FROM threads WHERE id=?", (self.root,)).fetchone()
+
+        self.assertEqual(self.start(remember_source)["status"], "complete")
+        self.paths[self.root].write_bytes(self.original)
+        with database(self.state) as db:
+            db.execute("INSERT INTO threads VALUES(?,?,?,?,?,?)", self.row)
+        self.add_catalog(self.root)
+        for _ in range(2):
+            self.assertEqual(self.invoke("finish")["status"], "pending")
+            self.assertEqual(self.paths[self.root].read_bytes(), self.original)
+            self.assertIn(("local", self.root, str(self.workspace), "same title"), self.rows())
+        self.cli.assert_called_once()
+        self.command.assert_called_once()
+
+    def test_alternate_state_home_holds_orphan_repair(self):
+        self.assertEqual(self.start()["status"], "complete")
+        self.add_catalog(self.root)
+        before = self.rows()
+        with patch.dict(os.environ, {"CODEX_SQLITE_HOME": str(self.workspace)}):
+            self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.assertEqual(self.rows(), before)
+        self.cli.assert_called_once()
+
+    def test_retry_checks_state_update_clocks_and_allows_a_verified_archive_move(self):
+        with database(self.state) as db:
+            db.execute("ALTER TABLE threads ADD COLUMN updated_at INTEGER")
+            db.execute("ALTER TABLE threads ADD COLUMN updated_at_ms INTEGER")
+        self.freeze_after_failed_delete()
+        seal = json.loads((self.run_dir / "seal.json").read_text(encoding="utf-8"))
+        for column, scale in (("updated_at", 1), ("updated_at_ms", 1000)):
+            with self.subTest(column=column):
+                with database(self.state) as db:
+                    db.execute(f"UPDATE threads SET {column}=? WHERE id=?",
+                               (int(seal["ended"] * scale) + 1, self.root))
+                self.assertEqual(self.invoke("finish")["status"], "pending")
+                self.cli.assert_not_called()
+                with database(self.state) as db:
+                    db.execute(f"UPDATE threads SET {column}=NULL WHERE id=?", (self.root,))
+        original = self.paths[self.root]
+        archived = self.home / "archived_sessions" / original.name
+        original.rename(archived)
+        self.paths[self.root] = archived
+        with database(self.state) as db:
+            db.execute("UPDATE threads SET rollout_path=?, updated_at=? WHERE id=?",
+                       (str(archived), int(seal["ended"]) + 1, self.root))
+        with patch.object(store.time, "time", return_value=seal["ended"] + 2):
+            self.assertEqual(self.invoke("finish")["status"], "pending")
+            self.cli.assert_called_once()
+            self.cli.reset_mock()
+            with database(self.state) as db:
+                db.execute("UPDATE threads SET updated_at=updated_at+1 WHERE id=?", (self.root,))
+            self.cli.side_effect = self.delete_source
+            self.assertEqual(self.invoke("finish")["status"], "complete")
+            self.cli.assert_called_once()
+
+    def test_incomplete_tree_cannot_drop_or_reassign_an_observed_child(self):
+        def wrong_edge():
+            branch = self.add_thread(parent=self.root)
+            self.link(branch)
+            self.child = self.add_thread(parent=self.root)
+            with database(self.state) as db:
+                db.execute("INSERT INTO thread_spawn_edges VALUES(?,?,'running')", (branch, self.child))
+
+        self.assertEqual(self.start(wrong_edge)["status"], "pending")
+        with database(self.state) as db:
+            db.execute("DELETE FROM thread_spawn_edges WHERE child_thread_id=?", (self.child,))
+        before = self.rows()
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.link(self.child)
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.cli.assert_not_called()
+        self.assertEqual(self.rows(), before)
+
+    def test_writer_lock_appearing_after_preflight_prevents_dispatch(self):
+        resolve_cli = store._delete_cli
+
+        def lock_target(workspace, env):
+            self.lock.touch()
+            return resolve_cli(workspace, env)
+
+        with patch.object(store, "_delete_cli", side_effect=lock_target):
+            self.assertEqual(self.start()["status"], "pending")
+        self.cli.assert_not_called()
+        self.assertTrue(self.lock.exists())
+
+    def test_leaf_holds_if_its_root_gains_an_external_parent_after_preflight(self):
+        def prepare():
+            self.link(self.add_thread(parent=self.root))
+
+        resolve_cli = store._delete_cli
+
+        def reparent(workspace, env):
+            with database(self.state) as db:
+                db.execute("INSERT INTO thread_spawn_edges VALUES(?,?,'running')", (self.sibling, self.root))
+            return resolve_cli(workspace, env)
+
+        with patch.object(store, "_delete_cli", side_effect=reparent):
+            self.assertEqual(self.start(prepare)["status"], "pending")
+        self.cli.assert_not_called()
+
+    def test_retry_refuses_child_added_to_frozen_tree(self):
+        def unattached():
+            self.child = self.add_thread(parent=self.root)
+
+        self.freeze_after_failed_delete(unattached)
+        before = self.rows()
+        self.link(self.child)  # A terminal transcript already inside the sealed time interval.
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.cli.assert_not_called()
+        self.assertEqual(self.rows(), before)
+
+    def test_retry_preserves_root_reused_for_a_new_completed_turn(self):
+        self.freeze_after_failed_delete()
+        now, turn = datetime.now(timezone.utc).isoformat(), str(uuid4())
+        with self.paths[self.root].open("a", encoding="utf-8") as stream:
+            for kind in ("task_started", "task_complete"):
+                stream.write(json.dumps({"timestamp": now, "type": "event_msg",
+                                         "payload": {"type": kind, "turn_id": turn}}) + "\n")
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.cli.assert_not_called()
+        self.assertTrue(self.paths[self.root].is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

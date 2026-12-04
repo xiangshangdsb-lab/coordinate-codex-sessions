@@ -11,7 +11,7 @@ import re
 import sys
 import tempfile
 import time
-from worker_models import options
+from worker_models import PRESETS, V1_PRESETS, options
 
 
 def write_json(path, data):
@@ -66,7 +66,14 @@ def list_field(row, key, validate):
     return unique([validate(value, key) for value in items], key)
 
 
-def normalize(plan, base):
+def research_presets(request):
+    # Earlier team runs also saved team_members=True, with routine resolved to medium.
+    if request.get("team_members") is True and request.get("v1_profiles") is True:
+        return V1_PRESETS
+    return PRESETS
+
+
+def normalize(plan, base, *, presets=PRESETS):
     if not isinstance(plan, dict):
         raise ValueError("Plan must be a JSON object")
     cwd = (base / nonempty(plan.get("cwd", "."), "cwd")).resolve(strict=True)
@@ -108,7 +115,7 @@ def normalize(plan, base):
     for alias, peer in zip(aliases, peers):
         participant = {"alias": alias}
         if "profile" in peer:
-            participant["profile"] = options(peer["profile"])
+            participant["profile"] = options(peer["profile"], presets=presets)
         if peer.get("title") is not None:
             participant["title"] = nonempty(peer["title"], "peer title")
         participants.append(participant)
@@ -201,7 +208,7 @@ def create_plan(rpc, request, directory, remaining, *, name_root=False):
               "\nUser goal (preserve its constraints):\n" + request["goal"])
     def validate(data):
         plan = normalize({**data, "goal": request["goal"], "cwd": request["cwd"],
-                          "peers": request["peers"]}, Path(request["cwd"]))
+                          "peers": request["peers"]}, Path(request["cwd"]), presets=research_presets(request))
         if count and len(plan["routes"]) != count:
             raise ValueError(f"Planner returned {len(plan['routes'])} routes, expected {count}")
         return plan
@@ -304,7 +311,7 @@ def report(result):
     return "\n".join(rows)
 
 
-def arguments(argv):
+def arguments(argv, *, presets=PRESETS):
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--goal", help="Natural-language goal; ask Codex to plan the routes")
@@ -318,7 +325,7 @@ def arguments(argv):
     parser.add_argument("--timeout", type=int, default=1800, help="Time budget in seconds for this invocation")
     parser.add_argument("--model", help="Worker model ID from the Codex catalog")
     parser.add_argument("--effort", help="Worker reasoning effort advertised for the model")
-    parser.add_argument("--difficulty", choices=("routine", "standard", "complex"))
+    parser.add_argument("--difficulty", choices=presets)
     parser.add_argument("--peer-profiles", help="For --goal, a JSON array of individual worker profiles in alias order")
     args = parser.parse_args(argv)
     if args.timeout < 1 or (args.routes is not None and not 1 <= args.routes <= 128):
@@ -354,7 +361,7 @@ def execute(request, directory, paths, deadline, remaining):
     team_members = request.get("team_members") is True
     for attempt in (1, 2):
         transport = PeerRPC(Path(request["cwd"]), worker_profile=request.get("worker_profile"),
-                            team_members=team_members)
+                            team_members=team_members, team_presets=research_presets(request))
         transport.deadline = deadline
         try:
             with transport as rpc:
@@ -389,7 +396,8 @@ def execute(request, directory, paths, deadline, remaining):
 
 def main(argv=None, *, team_members=False):
     """Keep the imported DSH research entry isolated; the V1 CLI opts in below."""
-    args = arguments(argv)
+    presets = V1_PRESETS if team_members else PRESETS
+    args = arguments(argv, presets=presets)
     directory = None
     deadline = time.monotonic() + args.timeout
 
@@ -414,8 +422,8 @@ def main(argv=None, *, team_members=False):
                 else:
                     path = Path(args.plan).resolve(strict=True)
                     raw, base = load(path), path.parent
-                plan = normalize(raw, base)
-                profile = {**options(raw.get("profile", {})), **profile}
+                plan = normalize(raw, base, presets=presets)
+                profile = {**options(raw.get("profile", {}), presets=presets), **profile}
                 request = {"format": 1, "plan": plan, "cwd": plan["cwd"]}
             else:
                 cwd = (args.workspace or Path.cwd()).resolve(strict=True)
@@ -429,9 +437,11 @@ def main(argv=None, *, team_members=False):
                     if not isinstance(profiles, list) or len(profiles) != len(aliases):
                         raise ValueError("Provide one profile per research peer")
                     for peer, value in zip(request["peers"], profiles):
-                        peer["profile"] = options(value)
-            request["worker_profile"] = options(profile)
+                        peer["profile"] = options(value, presets=presets)
+            request["worker_profile"] = options(profile, presets=presets)
             request["team_members"] = team_members
+            if team_members:
+                request["v1_profiles"] = True
             codex_root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
             parent = (args.runs_root or codex_root / "coordination-runs").resolve()
             parent.mkdir(parents=True, exist_ok=True)

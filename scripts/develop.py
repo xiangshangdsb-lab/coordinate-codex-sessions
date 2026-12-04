@@ -12,7 +12,7 @@ from auto import identifier, load, nonempty, run_lock, write_json
 from develop_files import (as_text, decode, edited, encode, install_one, local_name,
                             read_bytes, rollback_one, sha, target, transaction_file)
 from peer_rpc import MissingPeerAnswers, PeerRPC, PeerRPCError
-from worker_models import options
+from worker_models import V1_PRESETS, options
 
 
 def obj(properties):
@@ -63,11 +63,11 @@ def parse_plan(data):
         if role == "check":
             row["role"] = role
         if "profile" in task:
-            row["profile"] = options(task["profile"])
+            row["profile"] = options(task["profile"], presets=V1_PRESETS)
         parsed.append(row)
     if not seen_files:
         raise ValueError("An edit wave needs an implementation owner; use research for a read-only goal")
-    return {"goal": goal, "tasks": parsed, "profile": options(data.get("profile", {}))}
+    return {"goal": goal, "tasks": parsed, "profile": options(data.get("profile", {}), presets=V1_PRESETS)}
 
 
 def freeze(root, directory, plan):
@@ -377,7 +377,7 @@ def main(argv=None):
     parser.add_argument("--codex", default="codex")
     parser.add_argument("--model")
     parser.add_argument("--effort")
-    parser.add_argument("--difficulty", choices=("routine", "standard", "complex"))
+    parser.add_argument("--difficulty", choices=V1_PRESETS)
     parser.add_argument("--timeout", type=int, default=900, help="Total Codex wall time in seconds")
     args = parser.parse_args(argv)
     result = {"status": "failed"}

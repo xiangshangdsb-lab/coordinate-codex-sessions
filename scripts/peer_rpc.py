@@ -15,7 +15,7 @@ import urllib.request
 from uuid import UUID
 
 from peer_files import SPEC, handle
-from worker_models import resolve
+from worker_models import PRESETS, V1_PRESETS, resolve
 
 
 class PeerRPCError(RuntimeError):
@@ -60,7 +60,15 @@ _TEAM_PEER_INSTRUCTIONS = (
     "these rules to each child. Do not run develop.py or auto.py, start another App Server "
     "or contact other roots. Ask your immediate parent for missing material. Check tool availability "
     "before relying on access and report only reads you performed. "
-    "Respect the user's solo request, scope and model or effort choices, within host limits. "
+    "Respect the user's solo request and scope. Before each native dispatch, judge the difficulty and "
+    "importance of that assignment, including review work. Default to gpt-6.2-sol / ultra for ordinary "
+    "work, including routine tasks. Use gpt-6.2-astra / ultra if the assignment is difficult or important. "
+    "Apply the child's explicit choices for model and effort first, field by field, then group choices "
+    "within the user's stated scope. Fill any remaining field from the child's own assignment. "
+    "Overrides for this worker apply only here unless the user extends them to descendants. Pass the "
+    "group choices and applicable scope wording to each child. Set the chosen fields through supported "
+    "native parameters such as model and reasoning_effort when host rules permit. Report any field "
+    "the host cannot set. "
     "Work directly when the task is simple or host limits prevent delegation. Report unavailable "
     "requested profiles without silently downgrading. Treat hidden descendant settings as unknown. "
     "Wait for results you rely on and release optional work when possible. Verify decisive evidence, "
@@ -122,7 +130,7 @@ def _error_summary(error):
 class PeerRPC:
     def __init__(
         self, cwd, codex="codex", model=None, proxy=None, deadline=None, worker_profile=None,
-        *, team_members=False,
+        *, team_members=False, team_presets=V1_PRESETS,
     ):
         try:
             self.cwd = Path(cwd).resolve(strict=True)
@@ -138,6 +146,7 @@ class PeerRPC:
         self.model = model
         self.worker_profile = worker_profile
         self.team_members = team_members
+        self.profile_presets = team_presets if team_members else PRESETS
         self._agent_mode = "proactive" if team_members else "explicitRequestOnly"
         self._cli_options = (
             "--disable", "apps",
@@ -424,7 +433,7 @@ class PeerRPC:
     def _profile(self, override):
         if self.worker_profile is None and override is None:
             return None  # Legacy runs resume with the model and effort they started with.
-        profile = resolve(self.worker_profile or {}, override)
+        profile = resolve(self.worker_profile or {}, override, presets=getattr(self, "profile_presets", PRESETS))
         if self.catalog is None:
             models = {}
             cursor = None
@@ -448,12 +457,18 @@ class PeerRPC:
             raise ValueError(f"{profile['model']} supports {', '.join(sorted(supported))}; requested {profile['effort']}")
         return profile
 
-    def _permissions(self, profile=None):
+    def _permissions(self, profile=None, *, worker_override=None):
         instructions = (
             _TEAM_PEER_INSTRUCTIONS if self.team_members else _ISOLATED_PEER_INSTRUCTIONS
         ) + _PEER_INSTRUCTIONS
         if os.name == "nt":
             instructions += _WINDOWS_PEER_INSTRUCTIONS
+        if self.team_members:
+            for label, settings in (("Explicit group choices", self.worker_profile),
+                                    ("Overrides for this worker", worker_override)):
+                explicit = {key: value for key, value in (settings or {}).items() if key in ("model", "effort")}
+                if explicit:
+                    instructions += f"\n{label} = {json.dumps(explicit)}"
         params = {
             "approvalPolicy": "never",
             "cwd": str(self.cwd),
@@ -529,7 +544,7 @@ class PeerRPC:
         result = self._request(
             "thread/start",
             {
-                **self._permissions(selected),
+                **self._permissions(selected, worker_override=profile),
                 "ephemeral": False,
                 "dynamicTools": SPEC,
                 "multiAgentMode": self._agent_mode,
@@ -537,6 +552,10 @@ class PeerRPC:
             timeout=_THREAD_SETUP_TIMEOUT,
         )
         thread_id = self._register_root(result, profile=selected)
+        if self.team_members and os.environ.get("CODEX_TEAM_TEST_RUN"):
+            from test_cleanup import record_created
+
+            record_created(self.cwd, thread_id)
         if title is not None:
             try:
                 self._set_title(thread_id, title)
@@ -554,7 +573,7 @@ class PeerRPC:
         selected = self._profile(profile)
         result = self._request(
             "thread/resume",
-            {**self._permissions(selected), "threadId": thread_id, "excludeTurns": True},
+            {**self._permissions(selected, worker_override=profile), "threadId": thread_id, "excludeTurns": True},
             timeout=_THREAD_SETUP_TIMEOUT,
             resumed_root=thread_id,
         )

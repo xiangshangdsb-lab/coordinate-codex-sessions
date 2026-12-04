@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import auto
 from auto_run import Run
 import dsh_bridge
+from peer_rpc import PeerRPC
 
 
 class ResearchMemberTests(unittest.TestCase):
@@ -81,9 +82,41 @@ class ResearchMemberTests(unittest.TestCase):
                 self.assertNotIn("Compare rail times", title)
                 self.assertNotIn("Compare bus times", title)
 
+    def test_v1_goal_and_plan_accept_group_and_peer_difficulties(self):
+        group = {"difficulty": "important"}
+        profiles = [{"difficulty": "routine"}, {"difficulty": "important", "effort": "low"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = self.make_plan(Path(tmp))
+            plan["profile"] = group
+            for peer, profile in zip(plan["peers"], profiles):
+                peer["profile"] = profile
+            path = Path(tmp) / "input.json"
+            auto.write_json(path, plan)
+            inputs = (["--plan", str(path)],
+                      ["--goal", plan["goal"], "--workspace", tmp, "--difficulty", "important",
+                       "--peer-profiles", json.dumps(profiles)])
+            for args in inputs:
+                with self.subTest(mode=args[0]), patch.object(auto, "execute") as run:
+                    run.return_value = {"status": "blocked", "goal": plan["goal"]}
+                    auto.main([*args, "--runs-root", tmp], team_members=True)
+                    request = run.call_args.args[0]
+                    self.assertEqual(request["worker_profile"], group)
+                    self.assertEqual([peer["profile"] for peer in request.get("plan", request)["peers"]], profiles)
+                    self.assertIs(request["v1_profiles"], True)
+
     def test_only_codex_research_enables_member_helpers(self):
         class AtTransport(BaseException):
             pass
+
+        def resume_effort(transport):
+            client = PeerRPC(*transport.call_args.args, codex=sys.executable, **transport.call_args.kwargs)
+            client.catalog = {"gpt-6.2-sol": {"medium", "ultra"}}
+            client._request = Mock(side_effect=AtTransport)
+            with self.assertRaises(AtTransport):
+                client.resume_root(str(uuid4()))
+            method, params = client._request.call_args.args
+            self.assertEqual((method, params["model"]), ("thread/resume", "gpt-6.2-sol"))
+            return params["config"]["model_reasoning_effort"]
 
         def codex_cli(*args):
             with patch.object(sys, "argv", [auto.__file__, *args]):
@@ -95,24 +128,37 @@ class ResearchMemberTests(unittest.TestCase):
             dsh_run.mkdir()
             with patch("peer_rpc.PeerRPC", side_effect=AtTransport) as rpc:
                 with self.assertRaises(AtTransport):
-                    codex_cli("--goal", "Compare options", "--workspace", tmp, "--runs-root", tmp)
+                    codex_cli("--goal", "Compare options", "--difficulty", "routine",
+                              "--workspace", tmp, "--runs-root", tmp)
                 self.assertIs(rpc.call_args.kwargs.get("team_members", False), True)
                 v1_run = next(workspace.glob("*/request.json")).parent
                 with self.assertRaises(AtTransport):
                     codex_cli("--resume", str(v1_run))
                 self.assertIs(rpc.call_args.kwargs.get("team_members", False), True)
+                self.assertEqual(resume_effort(rpc), "ultra")
                 with self.assertRaises(AtTransport):
-                    dsh_bridge.start(workspace, dsh_run, {"mode": "research", "goal": "Compare options"})
+                    dsh_bridge.start(workspace, dsh_run, {"mode": "research", "goal": "Compare options",
+                                                          "profile": {"difficulty": "routine"}})
                 self.assertIs(rpc.call_args.kwargs.get("team_members", False), False)
                 dsh_research_run = next((dsh_run / "analysis").glob("*/request.json")).parent
                 with self.assertRaises(AtTransport):
                     codex_cli("--resume", str(dsh_research_run))
                 self.assertIs(rpc.call_args.kwargs.get("team_members", False), False)
 
+                self.assertEqual(resume_effort(rpc), "medium")
+
                 legacy_run = workspace / "legacy-run"
                 legacy_run.mkdir()
                 request_path = legacy_run / "request.json"
                 request = auto.load(v1_run / "request.json")
+                del request["v1_profiles"]
+                auto.write_json(request_path, request)
+                with self.assertRaises(AtTransport):
+                    codex_cli("--resume", str(legacy_run))
+                self.assertIs(rpc.call_args.kwargs["team_members"], True)
+                self.assertEqual(resume_effort(rpc), "medium")
+                self.assertEqual(auto.load(request_path), request)
+
                 del request["team_members"]
                 auto.write_json(request_path, request)
                 with self.assertRaises(AtTransport):
@@ -126,7 +172,8 @@ class ResearchStructuredTurnTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             request = {"goal": "Compare options", "cwd": tmp, "route_count": 128,
-                       "peers": [{"alias": "a"}, {"alias": "b"}]}
+                       "team_members": True, "v1_profiles": True,
+                       "peers": [{"alias": "a", "profile": {"difficulty": "important"}}, {"alias": "b"}]}
             routes = [{"id": f"route-{index}", "question": "Compare one option", "deliverable": "Evidence",
                        "acceptance": "Cite sources", "depends": []} for index in range(128)]
             routes[-1]["depends"] = [route["id"] for route in routes[:-1]]
@@ -140,6 +187,7 @@ class ResearchStructuredTurnTests(unittest.TestCase):
 
             self.assertEqual([route["id"] for route in result["routes"]], [route["id"] for route in routes])
             self.assertEqual(result["routes"][-1]["depends"], routes[-1]["depends"])
+            self.assertEqual(result["peers"], request["peers"])
             self.assertEqual(rpc.run_turns.call_count, 2)
             rpc.find_turn.assert_not_called()
 

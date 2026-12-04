@@ -20,12 +20,20 @@
 }
 ```
 
+## V1 工作者配置
+
+启动前逐人评估预计承担的调查和复核。`routine` 和 `standard` 默认用 `gpt-6.2-sol / ultra`，`complex` 和 `important` 默认用 `gpt-6.2-astra / ultra`。困难或重要的职责采用相应档位，同一批的其他职责各自选档。
+
+- `--plan` 中用 `peers[].profile` 配置个人，例如 `{"difficulty":"important"}`。需要指定某条路线的执行者时，在 `routes[].assignee` 填对应的参与者别名。独立复核由任务板分配。
+- `--goal` 中用 `--peer-profiles` 传入 JSON 数组，按 `a`、`b` 等参与者别名顺序排列，长度与参与者人数相同。例如默认两人时，`[{"difficulty":"important"}, {}]` 给 `a` 指定重要档，`b` 沿用组级设置。目标模式的规划会话使用组级设置。
+- 整组同档时可在计划顶层的 `profile` 指定，或用 `--difficulty` 选择 `routine`、`standard`、`complex` 或 `important`。同一字段按个人 `profile`、命令行组级设置、计划顶层 `profile` 的顺序取值。`difficulty` 只为未显式指定的 `model` 和 `effort` 提供默认值。组级模型和思考强度可以分别用 `--model` 和 `--effort` 指定。模型或思考强度不可用时报告错误。发起聊天继续使用自己的模型。
+
 ## 状态与恢复
 
 - 每次新的 `--goal` 或 `--plan` 都创建独立记录。即使目标文字相同，也会针对当前项目重新核查。`--resume` 针对一次指定运行。已完成任务返回带有 `historical: true` 的历史结果。
 - 默认运行记录在 `$CODEX_HOME/coordination-runs` 或用户目录下的 `.codex/coordination-runs`。`--runs-root` 可选择本轮的记录父目录。`report.md` 是便于阅读的结论，`result.json` 保留逐项证据、复核和会话标识，`board.sqlite3` 保存分工与投递记录。
 - 先用 `python -X utf8 $entry --status $run` 读取已有运行的本地状态。确认原启动器已退出且需要继续同一轮时，用 `python -X utf8 $entry --resume $run`。每次调用默认预算为 1800 秒，可用 `--timeout 秒数` 调整。同一轮由一个启动器持有运行锁。
-- 直接运行 `scripts/auto.py` 新建 V1 调研时，成员可在宿主允许时使用原生助手。Python 的 `auto.main()` 默认使用隔离模式，DSH 使用该入口。续跑沿用 `request.json` 记录的模式，缺少 `team_members` 的早期记录按隔离模式续跑。
+- 直接运行 `scripts/auto.py` 新建 V1 调研时，成员可在宿主允许时使用原生助手。Python 的 `auto.main()` 默认使用隔离模式，DSH 使用该入口。隔离模式沿用其既有档位，`routine` 为 `gpt-6.2-sol / medium`。续跑沿用 `request.json` 保存的模式和工作者设置。缺少 `team_members` 的早期记录按隔离模式续跑。
 - 团队调研或复核使用助手时，只在相应的 `findings` 或 `note` 简记实际角色、可见的助手标识、自行核对的关键证据和未决项。规划与汇总按各自的 JSON 结构提交。
 - 状态为 `blocked` 时查看各路线的退回理由和缺失证据。由当前聊天在授权范围内补足证据或修正计划后重新验证。无新证据的重复运行不会解决实质性分歧。项目变动后希望获得新结论时，发起新运行。
-- 新建工作会话默认使用 `gpt-6.2-sol / ultra`。`--model` 与 `--effort` 可分别指定，`--difficulty routine|standard|complex` 可按任务难度选择。计划中的顶层 `profile` 及每位参与者的 `profile` 同样可用。续跑保留原运行的设置。发起聊天继续使用自己的模型。Windows 下优先使用内建文件工具，可以分页列目录、读取项目内的 UTF-8 或带字节序标记的 UTF-16 文本，每个文件最多 8 MiB。需要写入、联网、访问项目外资料或执行原环境的测试时，由当前聊天在原授权范围内完成。
+- Windows 下优先使用内建文件工具，可以分页列目录、读取项目内的 UTF-8 或带字节序标记的 UTF-16 文本，每个文件最多 8 MiB。需要写入、联网、访问项目外资料或执行原环境的测试时，由当前聊天在原授权范围内完成。

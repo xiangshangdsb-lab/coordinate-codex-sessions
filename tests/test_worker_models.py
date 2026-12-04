@@ -1,4 +1,5 @@
 """Model policy and transport checks shared by both editions."""
+import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -7,6 +8,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from auto import normalize
+from develop import parse_plan as development_plan
 from dsh_work import parse_plan
 from peer_rpc import PeerRPC, PeerRPCError
 from worker_models import resolve
@@ -35,6 +37,17 @@ class WorkerModels(unittest.TestCase):
                               "routes": [{"id": "r", "question": "what", "deliverable": "facts",
                                           "acceptance": "reference"}]}, Path.cwd())
         self.assertEqual(research["peers"][0]["profile"], local)
+
+    def test_important_development_profile_is_v1_only(self):
+        important = {"difficulty": "important"}
+        data = {"goal": "fix", "profile": important,
+                "tasks": [{"id": "a", "goal": "a", "files": ["a.py"], "profile": important},
+                          {"id": "b", "goal": "b", "files": ["b.py"]}]}
+        plan = development_plan(data)
+        self.assertEqual(plan["profile"], important)
+        self.assertEqual(plan["tasks"][0]["profile"], important)
+        with self.assertRaisesRegex(ValueError, "difficulty"):
+            parse_plan(data)
 
     def test_reject_unavailable_profile_before_opening_thread(self):
         rpc = PeerRPC.__new__(PeerRPC)
@@ -86,6 +99,43 @@ class TeamMemberTransport(unittest.TestCase):
                      "sandbox": {"type": "readOnly", "networkAccess": False},
                      "approvalPolicy": "never"}
 
+    def test_v1_model_and_effort_reach_thread_and_turn(self):
+        sol, astra = "gpt-6.2-sol", "gpt-6.2-astra"
+        cases = [
+            ({}, None, sol, "ultra"),
+            ({"difficulty": "important"}, {"difficulty": "routine"}, sol, "ultra"),
+            ({"difficulty": "important"}, {"difficulty": "standard"}, sol, "ultra"),
+            ({"difficulty": "routine"}, {"difficulty": "important"}, astra, "ultra"),
+            ({"difficulty": "complex"}, None, astra, "ultra"),
+            ({"model": "custom"}, {"difficulty": "important"}, "custom", "ultra"),
+            ({"effort": "low"}, {"difficulty": "important"}, astra, "low"),
+            ({"model": "group", "effort": "high"}, {"model": "local"}, "local", "high"),
+        ]
+        for group, worker, model, effort in cases:
+            with self.subTest(group=group, worker=worker):
+                rpc = PeerRPC(Path.cwd(), codex=sys.executable, team_members=True, worker_profile=group)
+                rpc.catalog = {model: {effort}}
+                rpc._send = Mock()
+                rpc.messages.put({"id": 1, "result": {**self.root, "model": model, "reasoningEffort": effort}})
+                rpc.messages.put({"id": 2, "result": {"turn": {"id": "work"}}})
+                rpc.messages.put({"method": "turn/completed", "params": {"threadId": self.ident, "turn": {
+                    "id": "work", "status": "completed", "items": [{"type": "agentMessage", "text": "done"}],
+                }}})
+                root = rpc.start_root(profile=worker)
+                self.assertEqual(rpc.run_turns({root: "Inspect"}), {root: "done"})
+                start, turn = [entry.args[0] for entry in rpc._send.call_args_list]
+                self.assertEqual((start["method"], turn["method"]), ("thread/start", "turn/start"))
+                self.assertEqual((start["params"]["model"], start["params"]["config"]["model_reasoning_effort"]),
+                                 (model, effort))
+                self.assertEqual((turn["params"]["model"], turn["params"]["effort"]), (model, effort))
+
+    def test_unavailable_important_preset_stops_before_thread_creation(self):
+        self.rpc.catalog = {"gpt-6.2-sol": {"ultra"}, "gpt-6.2-astra": {"high"}}
+        self.rpc._request = Mock()
+        with self.assertRaisesRegex(ValueError, "ultra"):
+            self.rpc.start_root(profile={"difficulty": "important"})
+        self.rpc._request.assert_not_called()
+
     def test_team_root_sets_protocol_name_and_resume_preserves_it(self):
         rpc = self.rpc
         rpc._request = Mock(side_effect=[self.root, {}, self.root])
@@ -117,6 +167,31 @@ class TeamMemberTransport(unittest.TestCase):
         config_keys = {value.partition("=")[0].strip() for flag, value in flags if flag == "-c"}
         self.assertNotIn("agents.max_depth", config_keys)
         self.assertNotIn("agents.max_threads", config_keys)
+
+    def test_native_delegation_receives_separate_group_and_worker_choices_on_start_and_resume(self):
+        sol, astra = "gpt-6.2-sol", "gpt-6.2-astra"
+        cases = [
+            ({"model": astra, "effort": "high"}, {"model": sol}, sol, "high"),
+            ({"model": astra}, {"effort": "medium"}, astra, "medium"),
+        ]
+        for group, worker, model, effort in cases:
+            with self.subTest(group=group, worker=worker):
+                rpc = PeerRPC(Path.cwd(), codex=sys.executable, team_members=True, worker_profile=group)
+                rpc.catalog = {model: {effort}}
+                rpc._request = Mock(return_value={**self.root, "model": model, "reasoningEffort": effort})
+                override = {**worker, "difficulty": "routine"}
+                root = rpc.start_root(profile=override)
+                rpc.resume_root(root, profile=override)
+                self.assertEqual([call.args[0] for call in rpc._request.call_args_list],
+                                 ["thread/start", "thread/resume"])
+                for call in rpc._request.call_args_list:
+                    params = call.args[1]
+                    self.assertEqual((params["model"], params["config"]["model_reasoning_effort"]), (model, effort))
+                    lines = params["developerInstructions"].splitlines()
+                    for label, expected in (("Explicit group choices", group), ("Overrides for this worker", worker)):
+                        prefix = label + " = "
+                        values = [json.loads(line[len(prefix):]) for line in lines if line.startswith(prefix)]
+                        self.assertEqual(values, [expected])
 
     def test_team_turn_retries_name_after_rollout_creation(self):
         rpc = self.rpc
