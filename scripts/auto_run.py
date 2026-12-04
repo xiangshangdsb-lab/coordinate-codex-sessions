@@ -315,6 +315,12 @@ class Run:
             "Review relevant code suggestions and test expectations if present. Assess new input received since submission, "
             "and revise if it changes the conclusion. Identify what would settle any dispute and tell the worker precisely what to revise."
         )
+        if getattr(self.rpc, "team_members", False) is True:
+            field = "findings" if stage == "work" else "note"
+            role += (
+                f" Keep any delegation record in {field} only. Briefly state actual assistant roles and observed "
+                "handles when available, the decisive evidence you checked yourself, and any open items."
+            )
         prompt = "\n".join((
             self.marker(dispatch_id),
             f"You are peer {actor} in a group of independent Codex chats.",

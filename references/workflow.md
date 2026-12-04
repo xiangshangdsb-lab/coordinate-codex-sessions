@@ -12,9 +12,13 @@ $notify = Join-Path $skill 'scripts/notify.py'
 $db = Join-Path (Get-Location).Path 'session-collaboration.sqlite3'
 ```
 
+## 先查已有进度
+
+指定已有会话、任务板或运行目录时，组长先核对归属、状态和回执。用 `python $board --db $db status` 查看共享任务板，用相应入口的 `--status` 查看自动运行。任务仍在进行时继续跟进原任务。复用经核验且仍然有效的结果，确需恢复时按原入口接续。调研可恢复指定运行，开发的 `--resume` 用于已有的复核后文件事务。交接时传确认过的原会话 ID、职责、依据和待办，遵守用户指定的会话范围。
+
 ## 初始化和认领
 
-在 A 中初始化，再让 B 使用同一个数据库绝对路径并独立登记。以会话工具返回的 UUID，或该会话自身的 `CODEX_THREAD_ID` 为准。
+新建协作板时，在 A 中初始化，再让 B 使用同一个数据库绝对路径并独立登记。以会话工具返回的 UUID，或该会话自身的 `CODEX_THREAD_ID` 为准。
 
 ```powershell
 python $board --db $db init --goal '比较十条路线并交付结论' --acceptance '十条路线均有证据和他人验收，汇总注明推荐与排除依据' --lead a

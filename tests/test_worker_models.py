@@ -104,14 +104,7 @@ class TeamMemberTransport(unittest.TestCase):
                 params = request.args[1]
                 self.assertEqual(params["approvalPolicy"], "never")
                 self.assertEqual(params["sandbox"], "read-only")
-                instructions = params["developerInstructions"]
-                self.assertIn("multiple native read-only assistants in parallel", instructions)
-                self.assertIn("Native assistants may further delegate", instructions)
-                self.assertIn("Codex host settings", instructions)
-                self.assertIn("verify their results", instructions)
-                self.assertIn("Do not contact other independent roots", instructions)
-                for restriction in ("one native read-only assistant", "never delegate", "without spawning agents"):
-                    self.assertNotIn(restriction, instructions)
+        self.assertEqual(resume.args[1]["developerInstructions"], start.args[1]["developerInstructions"])
 
         flags = set(zip(rpc._cli_options, rpc._cli_options[1:]))
         self.assertTrue({

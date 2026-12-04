@@ -84,6 +84,8 @@ def freeze(root, directory, plan):
 
 
 def draft(task, proposal, before):
+    if proposal.keys() - PROPOSAL["properties"].keys():
+        raise ValueError("Worker proposal contains unexpected fields")
     nonempty(proposal.get("summary"), "worker summary")
     edits = proposal.get("edits")
     outcome = proposal.get("outcome")
@@ -97,6 +99,8 @@ def draft(task, proposal, before):
     for hunk in edits:
         if not isinstance(hunk, dict) or hunk.get("path") not in task["files"]:
             raise ValueError("Edit outside this task's file assignment")
+        if hunk.keys() - EDIT["properties"].keys():
+            raise ValueError("Worker edit contains unexpected fields")
         grouped.setdefault(hunk["path"], []).append(hunk)
     updated = {rel: edited(before[rel], hunks) for rel, hunks in grouped.items()}
     changes = {rel: data for rel, data in updated.items() if data != before[rel]}
@@ -107,21 +111,26 @@ def draft(task, proposal, before):
 
 def author_prompt(plan, task, before, feedback):
     inputs = {rel: sha(before[rel]) for rel in task["files"]}
+    contract = (
+        "Return only outcome, summary and edits. Use outcome=blocked for critical gaps. "
+        "In summary, briefly record any actual assistant roles and observed handles, what you verified, "
+        "and what remains unresolved. Include only confirmed links and distinguish tests run from pending checks.\n"
+    )
     if task.get("role") == "check":
-        return ("The coordinator assigned you an independent read-only verification task. Inspect the actual rules and "
-                "existing checks. Supply a concrete test oracle and boundary cases for the implementation owner, "
-                "citing project evidence. Return outcome=satisfied and edits=[] when this verification work is "
-                "complete. The software may still need the owner's changes. You will also cross-review an actual "
-                "proposal. Report constraints that cannot be verified.\n"
+        return ("Inspect the actual rules and existing checks for your independent read-only assignment. "
+                "Supply a concrete test oracle and boundary cases for the implementation owner, citing project "
+                "evidence. Return outcome=satisfied and edits=[] when your verification assignment is complete. "
+                "You will also cross-review an actual proposal. "
+                + contract
                 + json.dumps({"team_plan": plan, "assignment": task, "feedback": feedback}, ensure_ascii=False))
     return (
         "Implement your assigned task with precise text edits. "
         "Inspect the actual workspace files and existing test conventions using workspace_read/list. "
         "Return ordered {path, before, after} replacements using exact unique unchanged context, "
-        "or before=\"\" for a new or empty file. The coordinator applies these edits after peer review. "
+        "or before=\"\" for a new or empty file. The coordinator applies these edits after another root reviews them. "
         "Do not delete files or edit files assigned to others. Preserve existing user work. "
         "If the request is already satisfied, cite specific evidence and return outcome=satisfied. "
-        "If impossible within your assignment return blocked. Never claim you ran tests you did not run.\n"
+        + contract
         + json.dumps({"team_plan": plan, "your_assignment": task, "baseline_sha256": inputs,
                       "review_feedback": feedback}, ensure_ascii=False))
 
@@ -144,15 +153,14 @@ def adjacent_proposals(label, proposals):
 
 def review_prompt(plan, task, proposal, adjacent):
     return (
-        "Independently verify a different worker's proposal. Read relevant source and tests via "
-        "workspace_read/list, check semantics, scope and interactions with the other assignments. "
-        "Compare every replacement to the original and check shared contracts against the actual "
-        "neighbor proposals. If a truncated neighbor hides necessary evidence, withhold approval "
-        "and explain which contract must be verified. Review the proposed result even though the "
-        "coordinator has not applied it yet. Approve only if this resolves the assigned goal. "
-        "A satisfied/no-edit result must already be supported by concrete project evidence. "
-        "For a role=check assignment assess the independent contract or test oracle it delivered. "
-        "Give the specific reason for your verdict; reserve runtime tests for the coordinating chat's final verification.\n"
+        "As a different independent root, verify the worker's proposal and own the verdict. "
+        "Read relevant source and tests via workspace_read/list. Compare every replacement to the original "
+        "and check semantics, scope and shared contracts against the actual neighbor proposals. "
+        "Withhold approval and name the missing evidence if a truncated proposal or another gap prevents verification. "
+        "Approve only when the static candidate resolves the goal. A satisfied result needs concrete project evidence. "
+        "For role=check, assess the independent contract or test oracle. The coordinator runs runtime tests. "
+        "Return only approved and reason. In reason, give the basis for the verdict, actual assistant roles and "
+        "observed handles if used, what you verified and any unresolved items. Include only confirmed links.\n"
         + json.dumps({"team_plan": plan, "review_assignment": task, "proposal": proposal, "neighbors": adjacent},
                      ensure_ascii=False))
 
@@ -390,7 +398,10 @@ def main(argv=None):
             return 1 if receipt.get("status") == "failed" else 0
         if args.resume:
             if not (directory / "transaction.json").is_file():
-                raise ValueError("No reviewed transaction to recover; start a new wave")
+                raise ValueError(
+                    "No reviewed transaction to recover. Check --status with the same --workspace "
+                    "and --run-dir. Confirm any previous run owner has exited before handoff or replacement."
+                )
             if load(directory / "transaction.json").get("workspace") != str(root):
                 raise ValueError("Run directory is bound to a different workspace")
         else:

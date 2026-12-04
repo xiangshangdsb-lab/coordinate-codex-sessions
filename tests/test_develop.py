@@ -233,6 +233,18 @@ class Wave(unittest.TestCase):
             fs.edited(b"aaaa", [{"before":"aaa", "after":"bar"}])
         self.assertEqual({}, work.draft(self.plan["tasks"][0], {"outcome":"satisfied","edits":[],"summary":"already"}, self.before))
 
+    def test_draft_rejects_extra_proposal_and_edit_fields(self):
+        task = self.plan["tasks"][0]
+        hunk = {"path": "a.txt", "before": "before", "after": "after"}
+        proposal = {"outcome": "edit", "summary": "Update a", "edits": [hunk]}
+        self.assertEqual(work.draft(task, proposal, self.before), {"a.txt": b"after"})
+        for level, invalid in (
+            ("proposal", {**proposal, "unexpected": True}),
+            ("edit", {**proposal, "edits": [{**hunk, "unexpected": True}]}),
+        ):
+            with self.subTest(level=level), self.assertRaisesRegex(ValueError, f"{level} contains unexpected fields"):
+                work.draft(task, invalid, self.before)
+
     def test_paths_and_scope(self):
         for path in ("/etc/hosts", "../foo", "C:/foo", ".env", ".git/config", "NUL.txt", "file:ads", ".codex-wave-fake.stage"):
             with self.subTest(path=path), self.assertRaises(ValueError):

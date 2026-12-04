@@ -1,4 +1,5 @@
-"""Research member titles and caller permissions across new and resumed boards."""
+"""Research member modes and structured replies across new and resumed runs."""
+import json
 from pathlib import Path
 import runpy
 import sys
@@ -107,6 +108,87 @@ class ResearchMemberTests(unittest.TestCase):
                 with self.assertRaises(AtTransport):
                     codex_cli("--resume", str(dsh_research_run))
                 self.assertIs(rpc.call_args.kwargs.get("team_members", False), False)
+
+                legacy_run = workspace / "legacy-run"
+                legacy_run.mkdir()
+                request_path = legacy_run / "request.json"
+                request = auto.load(v1_run / "request.json")
+                del request["team_members"]
+                auto.write_json(request_path, request)
+                with self.assertRaises(AtTransport):
+                    codex_cli("--resume", str(legacy_run))
+                self.assertIs(rpc.call_args.kwargs.get("team_members", False), False)
+                self.assertEqual(auto.load(request_path), request)
+
+
+class ResearchStructuredTurnTests(unittest.TestCase):
+    def test_fresh_plan_retries_nested_extra_field_and_keeps_128_routes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            request = {"goal": "Compare options", "cwd": tmp, "route_count": 128,
+                       "peers": [{"alias": "a"}, {"alias": "b"}]}
+            routes = [{"id": f"route-{index}", "question": "Compare one option", "deliverable": "Evidence",
+                       "acceptance": "Cite sources", "depends": []} for index in range(128)]
+            routes[-1]["depends"] = [route["id"] for route in routes[:-1]]
+            valid = {"acceptance": "Cite sources", "routes": routes}
+            invalid = {**valid, "routes": [{**routes[0], "assistants": ["helper"]}, *routes[1:]]}
+            rpc = Mock()
+            rpc.start_root.return_value = "planner"
+            rpc.run_turns.side_effect = [{"planner": json.dumps(plan)} for plan in (invalid, valid)]
+
+            result = auto.create_plan(rpc, request, directory, lambda: 30)
+
+            self.assertEqual([route["id"] for route in result["routes"]], [route["id"] for route in routes])
+            self.assertEqual(result["routes"][-1]["depends"], routes[-1]["depends"])
+            self.assertEqual(rpc.run_turns.call_count, 2)
+            rpc.find_turn.assert_not_called()
+
+    def test_summary_repairs_recovered_output_missing_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            plan = {"goal": "Compare options", "acceptance": "Cite sources", "peers": [{"alias": "a"}]}
+            run = {"peers": [{"alias": "a", "thread_id": "lead"}],
+                   "routes": [{"id": "route-a", "result": "Adopt", "evidence": [], "review": "Accepted"}]}
+            valid = {"conclusion": "Adopt", "basis": [{"route": "route-a", "finding": "Grounded"}],
+                     "limits": ["Evidence is partial"]}
+            invalid = {key: value for key, value in valid.items() if key != "limits"}
+            rpc = Mock(roots={"lead"})
+            rpc.find_turn.side_effect = [{"status": "completed", "output": json.dumps(invalid)}, None]
+            rpc.run_turns.return_value = {"lead": json.dumps(valid)}
+
+            result = auto.synthesize(rpc, plan, run, directory, lambda: 30)
+
+            self.assertEqual(result, valid)
+            rpc.run_turns.assert_called_once()
+            self.assertTrue(rpc.run_turns.call_args.args[0]["lead"].startswith(
+                f"coordination-summary-{directory.name}-2\n"))
+            rpc.resume_root.assert_not_called()
+
+    def test_status_and_completed_legacy_resume_use_saved_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            request = {"format": 1, "cwd": tmp, "goal": "Compare options", "route_count": None,
+                       "peers": [{"alias": "a"}, {"alias": "b"}], "worker_profile": {}}
+            auto.write_json(directory / "request.json", request)
+            auto.write_json(directory / "progress.json", {"status": "error"})
+            saved = {"goal": "Compare options", "status": "completed",
+                     "synthesis": {"conclusion": "Adopt", "basis": []}}
+            auto.write_json(directory / "result.json", saved)
+
+            with patch("peer_rpc.PeerRPC") as transport:
+                status_code, status = auto.main(["--status", tmp])
+                self.assertEqual((status_code, status["status"]), (0, "error"))
+                self.assertFalse((directory / "report.md").exists())
+                self.assertFalse((directory / "launcher.lock").exists())
+                resume_code, resume = auto.main(["--resume", tmp])
+                transport.assert_not_called()
+
+            self.assertEqual((resume_code, resume["status"], resume["historical"]), (0, "completed", True))
+            report = (directory / "report.md").read_text(encoding="utf-8")
+            self.assertIn("Adopt", report)
+            self.assertIn("历史汇总中的限制信息缺失或格式无效。", report)
+            self.assertEqual(auto.load(directory / "request.json"), request)
+            self.assertEqual(auto.load(directory / "result.json"), saved)
 
 
 if __name__ == "__main__":

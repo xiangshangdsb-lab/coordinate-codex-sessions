@@ -5,7 +5,7 @@
 
 | 版本 | 在哪里给目标 | 谁负责交付 | 安装包 |
 | --- | --- | --- | --- |
-| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [V1 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v1.4.0/dist/v1.4.0/codex-team.zip) |
+| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [V1 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v1.4.1/dist/v1.4.1/codex-team.zip) |
 | **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [V2 独立安装包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/v2.1.1/dist/v2.1.1/dsh-codex-task.zip) |
 
 两版的新工作会话默认使用 **`gpt-6.2-sol / ultra`**。用户可以指定模型或思考强度，也可以让指挥方按难度选择。在同一批任务中可给不同工作会话分配不同配置。
@@ -16,7 +16,7 @@
 
 也可以用第一版的中文关键词 **「子主会话」** 明确要求协作。例如「子主会话，按现行营业规则修好预约系统并跑完测试」。如果当前聊天已经说清目标，单独发「子主会话」也可以。
 
-Codex Team 的主聊天担任研发组长，按职责给组员命名，例如「收款核算」和「交接报表」。组长和组员可按需并行启动多个原生子智能体并核查结果，简单任务可直接处理。助手可在 Codex 宿主允许时继续委派，数量和嵌套深度由宿主设置决定。独立组员及其各层助手保持只读。汇报实际使用的助手职责和已知会话链接，区分「未使用」和「原生委派不可用」。组长可以把每个组员的聊天链接随分工一起发出。
+Codex Team 的主聊天担任研发组长，按职责给组员命名，例如「收款核算」和「交接报表」。组长和组员可按需并行启动多个原生子智能体并核查结果，简单任务可直接处理。助手可在 Codex 宿主允许时继续委派，数量和嵌套深度由宿主设置决定。独立组员及其各层助手保持只读。每层先传完成子任务所需的简报，缺资料时再向直接委派者补取。组长可随分工提供用开发回执中根会话 ID 生成的聊天链接。汇报原生委派时，记录实际使用的助手职责和观察到的句柄，区分「未使用」与「原生委派不可用」。助手配置不可见时标为未知。[原生委派与交接](references/development.md#原生委派)
 
 第一版的 Codex 主聊天先读需求、源码和测试。存在多项可以分别验收的实现职责时，它把目标、文件归属及验收条件交给 `develop.py`，启动 2–8 个独立 Codex 根会话。每位负责人提交具体改动，由另一会话检查。全部通过后，程序核对文件基线并写回，主聊天在原项目运行测试。单项小改和纯问答可以直接处理。[第一版开发分工说明](references/development.md)
 
@@ -40,7 +40,7 @@ python -X utf8 scripts/install_codex.py
 python -X utf8 scripts/install_dsh.py
 ```
 
-升级可使用对应的新安装包，或在已有源码克隆中执行 `git pull --ff-only`，然后重新运行对应版本的安装器。第一版可用 `python -X utf8 scripts/install_codex.py --remove-routing` 关闭自动派工。已有技能仍可通过 `$codex-team` 显式调用。[第一版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.4.0) · [第二版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.1.1)
+升级可使用对应的新安装包，或在已有源码克隆中执行 `git pull --ff-only`，然后重新运行对应版本的安装器。第一版可用 `python -X utf8 scripts/install_codex.py --remove-routing` 关闭自动派工。已有技能仍可通过 `$codex-team` 显式调用。[第一版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.4.1) · [第二版更新说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.1.1)
 
 ### 不打开聊天窗口也能派工
 
@@ -63,7 +63,7 @@ python -X utf8 $entry --workspace . --goal '把预约系统修到符合当前营
 
 ## 直接从 Codex 使用
 
-第一版开发分工支持普通 UTF-8 文本文件，单文件最多 2 MiB，文件系统需支持硬链接。可以给整个任务或某个工作会话指定模型、思考强度，也可以让主聊天按难度选择。`routine` 使用 Sol/medium，`standard` 使用 Sol/ultra，`complex` 使用 Astra/ultra。回执记录每位会话实际使用的配置。[开发模式与运行回执](references/development.md)
+第一版开发分工支持普通 UTF-8 文本文件，单文件最多 2 MiB，文件系统需支持硬链接。可以给整个任务或某个工作会话指定模型、思考强度，也可以让主聊天按难度选择。`routine` 使用 Sol/medium，`standard` 使用 Sol/ultra，`complex` 使用 Astra/ultra。开发回执记录经核对的独立根会话模型和思考强度。[开发模式与运行回执](references/development.md)
 
 只读调研可以直接说「用 `$codex-team` 分十条路线调查这个问题」。在要分析的项目目录运行下例也能生成协作报告。
 
