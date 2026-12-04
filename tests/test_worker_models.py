@@ -94,26 +94,36 @@ class TeamMemberTransport(unittest.TestCase):
 
         start, name, resume = rpc._request.call_args_list
         self.assertEqual(start.args[0], "thread/start")
-        params = start.args[1]
-        self.assertEqual(params["multiAgentMode"], "proactive")
-        self.assertEqual(params["approvalPolicy"], "never")
-        self.assertEqual(params["sandbox"], "read-only")
-        self.assertIn("never delegate", params["developerInstructions"])
-        self.assertIn("Wait for the assistant", params["developerInstructions"])
+        self.assertEqual(start.args[1]["multiAgentMode"], "proactive")
         self.assertEqual(name.args, ("thread/name/set", {"threadId": self.ident, "name": self.title}))
         self.assertEqual(resume.args[0], "thread/resume")
         self.assertEqual(resume.args[1]["threadId"], self.ident)
+
+        for request in (start, resume):
+            with self.subTest(method=request.args[0]):
+                params = request.args[1]
+                self.assertEqual(params["approvalPolicy"], "never")
+                self.assertEqual(params["sandbox"], "read-only")
+                instructions = params["developerInstructions"]
+                self.assertIn("multiple native read-only assistants in parallel", instructions)
+                self.assertIn("Native assistants may further delegate", instructions)
+                self.assertIn("Codex host settings", instructions)
+                self.assertIn("verify their results", instructions)
+                self.assertIn("Do not contact other independent roots", instructions)
+                for restriction in ("one native read-only assistant", "never delegate", "without spawning agents"):
+                    self.assertNotIn(restriction, instructions)
 
         flags = set(zip(rpc._cli_options, rpc._cli_options[1:]))
         self.assertTrue({
             ("--enable", "multi_agent"),
             ("--enable", "multi_agent_v2"),
-            ("-c", "agents.max_depth=1"),
-            ("-c", "agents.max_threads=1"),
             ("-c", 'sandbox_mode="read-only"'),
             ("-c", 'approval_policy="never"'),
             ("-c", 'web_search="disabled"'),
         }.issubset(flags))
+        config_keys = {value.partition("=")[0].strip() for flag, value in flags if flag == "-c"}
+        self.assertNotIn("agents.max_depth", config_keys)
+        self.assertNotIn("agents.max_threads", config_keys)
 
     def test_team_turn_retries_name_after_rollout_creation(self):
         rpc = self.rpc

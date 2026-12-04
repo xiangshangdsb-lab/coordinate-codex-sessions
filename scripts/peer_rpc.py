@@ -51,10 +51,12 @@ _ISOLATED_PEER_INSTRUCTIONS = (
 )
 _TEAM_PEER_INSTRUCTIONS = (
     "You are an independent team member working on the coordinator's current assignment. "
-    "You may use one native read-only assistant to inspect part of this assignment. "
-    "Give it only the relevant task and evidence, and tell it explicitly to use read-only "
-    "tools and never delegate. Wait for the assistant and verify its result before "
-    "returning your own response. Do not contact other independent roots. "
+    "You may autonomously use multiple native read-only assistants in parallel when useful. "
+    "Native assistants may further delegate when useful. Codex host settings govern both. "
+    "Give each assistant only the relevant task and evidence. Require it to stay within the "
+    "assignment, work read-only, and follow these same delegation rules at every level. "
+    "Wait for any assistants you use and verify their results before returning your own response. "
+    "Do not contact other independent roots, and require the same of all assistants. "
 )
 _PEER_INSTRUCTIONS = (
     "Prefer workspace_read and workspace_list to inspect project files. Use only "
@@ -71,9 +73,6 @@ _ISOLATED_AGENT_OPTIONS = ("--disable", "multi_agent", "--disable", "multi_agent
 _TEAM_AGENT_OPTIONS = (
     "--enable", "multi_agent",
     "--enable", "multi_agent_v2",
-    "-c", "agents.max_depth=1",
-    # Reserve one native assistant slot for a managed root.
-    "-c", "agents.max_threads=1",
     "-c", 'sandbox_mode="read-only"',
     "-c", 'approval_policy="never"',
 )
