@@ -104,10 +104,12 @@ function apply(ctx, config) {
     output: { schema: { type: "object", additionalProperties: true },
       render: (_args, result) => [{ type: "text", text: JSON.stringify(result) }] },
     async execute(args, exec) {
+      exec.signal?.throwIfAborted();
       const session = exec.agent?.session;
       if (!session?.header?.cwd || !session.id) throw new Error("A DSH project chat is required.");
       const policy = ctx.sandboxPolicy.resolve({ session });
       const workspace = await fs.realpath(policy.workspaceRoot);
+      exec.signal?.throwIfAborted();
       if (workspace === path.parse(workspace).root) throw new Error("Open the specific project as the DSH workspace.");
       const scope = createHash("sha256").update(String(session.id)).digest("hex").slice(0, 24);
       const parent = path.resolve(runRoot, scope);
@@ -123,8 +125,16 @@ function apply(ctx, config) {
             throw new Error("Provide the pending request ID and an answer object within 256 KiB.");
           return { ...await launch(python, codex, workspace, directory, args.response, args.request_id), run_id: runId };
         }
-        const current = await launch(python, codex, workspace, directory, null);
         job = jobs.get(directory);
+        if (job) {
+          try {
+            await fs.access(path.join(directory, "receipt.json"));
+          } catch (error) {
+            if (error.code !== "ENOENT") throw error;
+            return { status: "running", run_id: runId };
+          }
+        }
+        const current = await launch(python, codex, workspace, directory, null);
         if (!job || current.status !== "running" || current.requests?.length)
           return { ...current, run_id: runId };
       } else {
@@ -141,13 +151,22 @@ function apply(ctx, config) {
         request.host_mode = policy.mode;
         if (Buffer.byteLength(JSON.stringify(request)) > 256 * 1024) throw new Error("Request exceeds 256 KiB.");
         await fs.mkdir(parent, { recursive: true, mode: 0o700 });
+        exec.signal?.throwIfAborted();
         runId = randomUUID();
         directory = path.join(parent, runId);
         job = launch(python, codex, workspace, directory, request);
         jobs.set(directory, job);
         job.then(() => jobs.delete(directory));
       }
-      const result = await waitBriefly(job, exec.signal);
+      // Once launched, cancellation stops this wait, not the owned wave.
+      // Return its ID even if the bridge has not yet written a receipt.
+      let result;
+      try {
+        result = await waitBriefly(job, exec.signal);
+      } catch (error) {
+        if (!exec.signal?.aborted) throw error;
+        return { status: "running", run_id: runId, wait_cancelled: true };
+      }
       if (result) return { ...result, run_id: runId };
       try {
         await fs.access(path.join(directory, "receipt.json"));

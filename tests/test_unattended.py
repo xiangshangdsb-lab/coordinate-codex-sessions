@@ -164,6 +164,23 @@ class UnattendedWave(unittest.TestCase):
         self.assertEqual(set(receipt["evidence"]), {"owner", "peer"})
         self.assertEqual({row["round"] for row in receipt["evidence"].values()}, {1})
 
+    def test_review_rejection_survives_disconnect_when_retrying_another_reviewer(self):
+        directory = self.base / "review-disconnect"
+        reason = "Approved API would break the invoice contract"
+        refusal = json.dumps({"approved": False, "reason": reason})
+        first = MissingPeerAnswers("one missing", {self.peer_root: refusal})
+        code, receipt, rpc = self.run_wave(directory, [first, PeerRPCError("protocol stream closed")])
+        self.assertEqual(code, 1)
+        self.assertEqual(receipt["error"], "protocol stream closed")
+        self.assert_review_retry(rpc, self.owner_root)
+        self.assert_workspace(self.before, self.unchanged)
+        self.assertFalse((directory / "transaction.json").exists())
+        self.assertEqual(set(receipt["evidence"]), {"owner"})
+        self.assertEqual(receipt["evidence"]["owner"]["review"], reason)
+        self.assertFalse(receipt["evidence"]["owner"]["approved"])
+        self.assertEqual(work.load(directory / "reviews-1.json"), receipt["evidence"])
+        self.assertEqual(work.load(directory / "partial-reviews-1.json"), {self.peer_root: refusal})
+
     def test_transport_failure_does_not_retry_or_apply(self):
         directory = self.base / "interrupted"
         error = PeerRPCError(

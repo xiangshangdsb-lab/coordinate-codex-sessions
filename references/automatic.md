@@ -33,6 +33,8 @@
 - 每次新的 `--goal` 或 `--plan` 都创建独立记录。即使目标文字相同，也会针对当前项目重新核查。`--resume` 针对一次指定运行。已完成任务返回带有 `historical: true` 的历史结果。
 - 默认运行记录在 `$CODEX_HOME/coordination-runs` 或用户目录下的 `.codex/coordination-runs`。`--runs-root` 可选择本轮的记录父目录。`report.md` 是便于阅读的结论，`result.json` 保留逐项证据、复核和会话标识，`board.sqlite3` 保存分工与投递记录。
 - 先用 `python -X utf8 $entry --status $run` 读取已有运行的本地状态。确认原启动器已退出且需要继续同一轮时，用 `python -X utf8 $entry --resume $run`。每次调用默认预算为 1800 秒，可用 `--timeout 秒数` 调整。同一轮由一个启动器持有运行锁。
+- 工作回执到达时若租约已过期，执行器会核对原负责人、尝试编号、前置状态和输入版本。仍有效的答复可以继续使用。前置项被退回时，下游等待新的批准。失败报告将历史退回原因与当前版本分开。
+- 所有路线通过后，程序先写入逐项报告，状态为 `synthesis_pending`。若汇总和一次纠正都未通过校验，状态为 `synthesis_failed`，普通续跑只读取现有结果。确认需要再生成结论时，运行 `python -X utf8 $entry --resume $run --retry-synthesis`。同一轮仅可追加一轮汇总，含一次纠正。保留原任务板和计划，已完成的路线无需重派。
 - 规划或综合续跑时复用已完成且有效的历史答复。历史回合仍记为进行中且宿主确认已停止时，使用该阶段剩余的纠正机会。回合仍在运行或存活状态未知时，在本次调用的剩余预算内继续查询。
 - 宿主明确报告 `failed` 或 `interrupted` 时，本轮以 `peer_failed` 结束。已收到且通过格式和证据检查的其他答复保存在结果和任务板中。`--resume` 读取该失败及已收录的内容，同一轮不会重新派发失败回合。
 - 直接运行 `scripts/auto.py` 新建 V1 调研时，成员可在宿主允许时使用原生助手。DSH 原生入口按其发起聊天的有效权限运行，沿用 V2 档位。直接调用 Python 的 `auto.main()` 时默认沿用隔离模式，`routine` 为 `gpt-6.2-sol / medium`。续跑沿用 `request.json` 保存的模式和工作者设置。缺少 `team_members` 的早期记录按隔离模式续跑。

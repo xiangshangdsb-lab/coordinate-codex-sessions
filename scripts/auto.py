@@ -186,6 +186,10 @@ def validate_shape(value, schema, path="response"):
         raise ValueError(f"{path} must be text")
 
 
+class InvalidStageOutput(ValueError):
+    """The stage used both answer attempts without meeting its output contract."""
+
+
 def structured_turn(rpc, root, marker, prompt, schema, validate, remaining, lookup_existing=True):
     correction = ""
     for attempt in range(2):
@@ -217,7 +221,7 @@ def structured_turn(rpc, root, marker, prompt, schema, validate, remaining, look
             return validate(data)
         except (TypeError, ValueError, KeyError) as error:
             correction = f"Correct the response against the supplied schema and requirements: {error}"
-    raise ValueError(correction)
+    raise InvalidStageOutput(correction)
 
 
 def create_plan(rpc, request, directory, remaining, *, name_root=False):
@@ -270,6 +274,8 @@ SUMMARY_SCHEMA = {
 
 def synthesize(rpc, plan, result, directory, remaining):
     marker = "coordination-summary-" + directory.name
+    if result.get("synthesis_retry"):
+        marker += "-retry"
     lead = next(p["thread_id"] for p in result["peers"] if p["alias"] == plan["peers"][0]["alias"])
     if lead not in rpc.roots:
         rpc.resume_root(lead, **({"profile": plan["peers"][0]["profile"]} if "profile" in plan["peers"][0] else {}))
@@ -320,6 +326,12 @@ def report(result):
                      f"路线结论　{disposition_labels[disposition]}（`{disposition}`）", ""])
         if item.get("result"):
             rows.extend([item["result"], ""])
+        if not submission:
+            rejection = next((entry for entry in reversed(result.get("discussion", []))
+                              if entry["route_id"] == item["id"] and entry["verdict"] == "revise"
+                              and entry["attempt"] < item.get("attempt", 0)), None)
+            if rejection:
+                rows.extend([f"**第 {rejection['attempt']} 版退回原因**　{rejection['note']}", ""])
         evidence = submission.get("evidence", [])
         if evidence:
             rows.extend(["**证据**", ""])
@@ -352,6 +364,8 @@ def arguments(argv, *, presets=PRESETS):
     group.add_argument("--plan", help="UTF-8 JSON plan file, or - to read UTF-8 JSON from stdin")
     group.add_argument("--resume", type=Path, help="Continue the exact recorded run")
     group.add_argument("--status", type=Path, help="Inspect a recorded run without starting Codex")
+    parser.add_argument("--retry-synthesis", action="store_true",
+                        help="With --resume, allow one extra summary round after invalid answers")
     parser.add_argument("--workspace", type=Path, help="Workspace used for --goal")
     parser.add_argument("--peers", type=int, default=None, choices=range(2, 9), help="Number of peers for --goal (default 2)")
     parser.add_argument("--routes", type=int, help="Exact route count for --goal")
@@ -370,6 +384,8 @@ def arguments(argv, *, presets=PRESETS):
         parser.error("--peer-profiles applies to --goal")
     if (args.resume or args.status) and any((args.model, args.effort, args.difficulty)):
         parser.error("Saved runs retain their original worker configuration")
+    if args.retry_synthesis and not args.resume:
+        parser.error("--retry-synthesis requires --resume")
     return args
 
 
@@ -390,7 +406,12 @@ def snapshot(directory):
     return result
 
 
-def execute(request, directory, paths, deadline, remaining, *, interaction_dir=None):
+def save_result(directory, result):
+    write_json(directory / "result.json", result)
+    write_text(directory / "report.md", report(result))
+
+
+def execute(request, directory, paths, deadline, remaining, *, interaction_dir=None, retry_synthesis=False):
     from peer_rpc import PeerRPC, PeerRPCError
     from auto_run import run
     # Runs recorded before the opt-in used the isolated transport.
@@ -399,6 +420,8 @@ def execute(request, directory, paths, deadline, remaining, *, interaction_dir=N
         result = None
         transport = PeerRPC(Path(request["cwd"]), worker_profile=request.get("worker_profile"),
                             team_members=team_members, team_presets=research_presets(request),
+                            register_v1_roots=(team_members and request.get("v1_profiles") is True
+                                               and request.get("host_mode") is None),
                             inherit_permissions=team_members, host_mode=request.get("host_mode"),
                             interaction_dir=interaction_dir or (directory / "interactions" if team_members else None))
         transport.deadline = deadline
@@ -421,8 +444,19 @@ def execute(request, directory, paths, deadline, remaining, *, interaction_dir=N
                     if peer["thread_id"] in getattr(rpc, "permissions", {}):
                         peer["host_permissions"] = rpc.permissions[peer["thread_id"]]
                 if result["status"] == "completed":
+                    # The routes are already accepted. A stopped or malformed
+                    # summary must not hide this evidence or claim completion.
+                    result["synthesis_retry"] = retry_synthesis
+                    save_result(directory, {**result, "status": "synthesis_pending",
+                                            "message": "各路线已通过复核，综合结论尚未完成。"})
                     write_json(directory / "progress.json", {"status": "integrating", **paths})
-                    result["synthesis"] = synthesize(rpc, plan, result, directory, remaining)
+                    try:
+                        result["synthesis"] = synthesize(rpc, plan, result, directory, remaining)
+                    except InvalidStageOutput as error:
+                        hint = ("已用完追加的汇总机会。" if retry_synthesis else
+                                "可用 --resume DIR --retry-synthesis 仅重试一次汇总阶段。")
+                        return {**result, "status": "synthesis_failed",
+                                "message": f"路线复核完成，汇总未通过校验。{hint} {error}"}
                 if result["status"] != "transport_error" or attempt == 2:
                     return result
                 reason = result["message"]
@@ -501,20 +535,38 @@ def main(argv=None, *, team_members=False, interaction_dir=None, host_mode=None)
         with run_lock(directory):
             result_path, report_path = directory / "result.json", directory / "report.md"
             paths = {"run_dir": str(directory), "result_file": str(result_path), "report_file": str(report_path)}
+            retry_synthesis = args.retry_synthesis
+            resume_synthesis = False
+            if retry_synthesis and not result_path.is_file():
+                raise ValueError("There is no failed synthesis to retry")
             if args.resume and result_path.exists():
                 result = load(result_path)
-                if result["status"] in ("completed", "peer_failed"):
+                if retry_synthesis and (result["status"] != "synthesis_failed" or result.get("synthesis_retry")):
+                    raise ValueError("Only a first failed synthesis can request an extra round")
+                if not retry_synthesis and result["status"] in ("completed", "peer_failed", "synthesis_failed"):
                     write_text(report_path, report(result))
                     summary = {**paths, "status": result["status"], "historical": True}
-                    if result["status"] == "peer_failed":
+                    if result["status"] != "completed":
                         summary["message"] = result["message"]
                     write_json(directory / "progress.json", summary)
                     return int(result["status"] != "completed"), summary
+                if result["status"] in ("synthesis_pending", "synthesis_failed"):
+                    # A cold resume during an explicit retry keeps the same markers.
+                    resume_synthesis = True
+                    retry_synthesis = retry_synthesis or result.get("synthesis_retry") is True
             try:
+                if resume_synthesis:
+                    # Never let normal run setup initialize an empty board and
+                    # launch work again when only a summary was requested.
+                    import board
+                    from auto_run import transaction
+                    with transaction(directory / "board.sqlite3", write=False) as conn:
+                        if board.project(conn)["state"] != "finished" or not (directory / "plan.json").is_file():
+                            raise ValueError("The original plan and finished task board are required for synthesis")
                 write_json(directory / "progress.json", {"status": "starting", **paths})
-                result = execute(request, directory, paths, deadline, remaining, interaction_dir=interaction_dir)
-                write_json(result_path, result)
-                write_text(report_path, report(result))
+                result = execute(request, directory, paths, deadline, remaining, interaction_dir=interaction_dir,
+                                 retry_synthesis=retry_synthesis)
+                save_result(directory, result)
                 summary = {**paths, "status": result["status"], "message": result.get("message", ""),
                            "peers": result.get("peers", []), "historical": False}
                 write_json(directory / "progress.json", summary)

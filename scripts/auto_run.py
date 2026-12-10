@@ -186,6 +186,7 @@ class Run:
                 self.peer_titles[alias] = research_title(plan["cwd"], f"{role} {alias}", detail or plan["goal"])
         self.fingerprint = hashlib.sha256(encode(plan).encode("utf-8")).hexdigest()
         self.running_since = {}
+        self._work_reports = {}
 
     def remaining(self):
         seconds = self.deadline - time.monotonic()
@@ -299,27 +300,40 @@ class Run:
     def submission(value):
         return {**value, "disposition": route_disposition(value)}
 
-    def work_context(self, conn, task):
-        previous = []
-        jobs = conn.execute(
-            "SELECT id, task_id, attempt, output FROM dispatches WHERE stage = 'work' AND state = 'applied' ORDER BY id DESC"
-        )
-        seen = set()
-        for job in jobs:
-            other = job["task_id"]
-            if other in seen or other == task["id"]:
-                continue
-            seen.add(other)
-            report = self.submission(json.loads(job["output"]))
-            handoffs = [item for item in report["handoffs"] if item["route_id"] == task["id"]]
-            if other in task["depends"] or handoffs:
-                item = {"from_route": other, "source_attempt": job["attempt"], "source_dispatch_id": job["id"],
-                        "disposition": report["disposition"],
-                        "review_state": board.task(conn, other)["state"], "handoffs": handoffs}
-                if other in task["depends"]:
-                    item.update({"findings": report["findings"], "evidence": report["evidence"]})
-                previous.append(item)
-        return previous
+    def work_context(self, conn, task, index=None):
+        # Share the target index only inside one transaction. Across transactions
+        # reuse only decoded reports, keyed to the exact dispatch and payload.
+        if index is None:
+            index = {}
+        if not index:
+            index.update((route, []) for route in self.routes)
+            dependents = {}
+            for source, target in conn.execute("SELECT prerequisite, task_id FROM dependencies"):
+                dependents.setdefault(source, set()).add(target)
+            for job in conn.execute(
+                "SELECT id, task_id, attempt, output FROM dispatches WHERE id IN ("
+                "SELECT max(id) FROM dispatches WHERE stage = 'work' AND state = 'applied' GROUP BY task_id"
+                ") ORDER BY id DESC"
+            ):
+                source = job["task_id"]
+                cached = self._work_reports.get(source)
+                if cached is None or cached[:2] != (job["id"], job["output"]):
+                    cached = job["id"], job["output"], self.submission(json.loads(job["output"]))
+                    self._work_reports[source] = cached
+                report = cached[2]
+                handoffs = {}
+                for note in report["handoffs"]:
+                    handoffs.setdefault(note["route_id"], []).append(note)
+                required_by = dependents.get(source, set())
+                for target in required_by | handoffs.keys():
+                    item = {"from_route": source, "source_attempt": job["attempt"], "source_dispatch_id": job["id"],
+                            "disposition": report["disposition"], "handoffs": handoffs.get(target, [])}
+                    if target in required_by:
+                        item.update(findings=report["findings"], evidence=report["evidence"])
+                    index.setdefault(target, []).append(item)
+        # Claims and reviews may still change state within the transaction.
+        return [{**item, "review_state": board.task(conn, item["from_route"])["state"]}
+                for item in index.get(task["id"], ())]
 
     @staticmethod
     def input_versions(context):
@@ -374,8 +388,10 @@ class Run:
         ))
         conn.execute("UPDATE dispatches SET prompt = ? WHERE id = ?", (prompt, dispatch_id))
 
-    def unresolved_handoffs(self, conn, tasks):
+    def unresolved_handoffs(self, conn, tasks, index=None):
         unresolved = []
+        if index is None:
+            index = {}
         for task in tasks:
             if task["state"] != "accepted":
                 continue
@@ -384,7 +400,7 @@ class Run:
                 "AND stage IN ('review','recheck') AND state = 'applied' ORDER BY id DESC LIMIT 1",
                 (task["id"], task["attempt"]),
             ).fetchone()
-            context = self.work_context(conn, task)
+            context = self.work_context(conn, task, index)
             current = self.input_versions(context)
             considered = json.loads(previous["inputs"]) if previous else {}
             if isinstance(considered, list):
@@ -444,6 +460,7 @@ class Run:
             rows = list(conn.execute("SELECT id FROM tasks ORDER BY rowid"))
             tasks = [board.task(conn, row[0], include_token=True) for row in rows]
             idle = set(self.aliases)
+            index = {}
             for task in tasks:
                 if task["state"] != "review":
                     continue
@@ -451,7 +468,7 @@ class Run:
                 history = self.dispatch_history(conn, task, "review")
                 if not candidate:
                     continue
-                context = self.work_context(conn, task)
+                context = self.work_context(conn, task, index)
                 failures = self.review_failures(history, candidate, context)
                 if len(failures) >= MAX_STAGE_TRIES:
                     continue
@@ -463,12 +480,12 @@ class Run:
                         "cross_route_context": context, "previous_error": failures[-1]["error"] if failures else None,
                     })
                     idle.remove(reviewer)
-            late_targets = {item["target_route"] for item in self.unresolved_handoffs(conn, tasks)}
+            late_targets = {item["target_route"] for item in self.unresolved_handoffs(conn, tasks, index)}
             for task in tasks:
                 if task["id"] not in late_targets:
                     continue
                 work = self.work_candidate(conn, task)
-                context = self.work_context(conn, task)
+                context = self.work_context(conn, task, index)
                 failures = self.review_failures(self.dispatch_history(conn, task, "recheck"), work, context)
                 reviewer = next((alias for alias in self.aliases if alias in idle and alias != task["owner"]), None)
                 if reviewer is not None and work and len(failures) < MAX_STAGE_TRIES:
@@ -489,9 +506,9 @@ class Run:
                 if len(previous) >= MAX_STAGE_TRIES:
                     board.block(conn, SimpleNamespace(actor=worker, task=task["id"], token=task["token"],
                                                       note="Repeated peer response validation or dispatch failures"))
-                elif previous[-1]["state"] == "rejected":
+                elif previous[-1]["state"] == "rejected" and not late_targets.intersection(task["depends"]):
                     self.new_dispatch(conn, task, "work", worker, {
-                        "cross_route_context": self.work_context(conn, task), "previous_error": previous[-1]["error"],
+                        "cross_route_context": self.work_context(conn, task, index), "previous_error": previous[-1]["error"],
                         "previous_version": self.revision_context(conn, task),
                     })
                     idle.remove(worker)
@@ -503,6 +520,8 @@ class Run:
                         task["state"] == "active" and task["lease_until"] <= time.time()
                     ):
                         continue
+                    if late_targets.intersection(task["depends"]):
+                        continue  # A recheck can reopen this prerequisite before the work stage.
                     if self.revision_count(conn, task["id"]) >= self.max_rounds:
                         continue
                     try:
@@ -513,7 +532,8 @@ class Run:
                             raise
                         continue
                     self.new_dispatch(conn, leased, "work", alias, {
-                        "cross_route_context": self.work_context(conn, leased), "previous_version": self.revision_context(conn, leased),
+                        "cross_route_context": self.work_context(conn, leased, index),
+                        "previous_version": self.revision_context(conn, leased),
                     })
                     break
             return self.pending(conn)
@@ -545,6 +565,42 @@ class Run:
             raise ValueError("a review needs checks, and acceptance requires every check to be reproduced or reasoned")
         return parsed
 
+    @staticmethod
+    def retire(conn, job, reason, output=None):
+        # A superseded reply remains available for diagnosis, never as a submission.
+        conn.execute("UPDATE dispatches SET state = 'obsolete', output = ?, error = ? WHERE id = ?",
+                     (output, reason, job["id"]))
+
+    def ensure_work_lease(self, conn, job, task, *, output=None):
+        """Recover only the dispatch still owned by this actor and attempt, under BEGIN IMMEDIATE."""
+        if (task["attempt"] != job["attempt"] or task["state"] != "active"
+                or task["owner"] != job["actor"] or not task["token"]):
+            self.retire(conn, job, "Task ownership or attempt changed", output)
+            return False
+        now = time.time()
+        expired = task["lease_until"] <= now
+        # Reviews and rechecks can reopen a prerequisite after scheduling.
+        # Handoffs from concurrent workers are handled by subsequent review.
+        if expired or task["depends"]:
+            context = self.work_context(conn, task)
+            versions = self.input_versions(context)
+            previous = json.loads(job["inputs"])
+            if isinstance(previous, list):
+                previous = dict.fromkeys(previous)  # Legacy names lack version information.
+            approved = {item["from_route"] for item in context if item["review_state"] == "accepted"}
+            if (any(key not in approved or versions[key] != previous.get(key) for key in task["depends"])
+                    or ((expired or output is None) and versions != previous)):
+                self.retire(conn, job, "The prerequisites or evidence changed before delivery", output)
+                conn.execute("UPDATE tasks SET state = 'ready', owner = NULL, token = NULL, lease_until = NULL "
+                             "WHERE id = ?", (task["id"],))
+                return False
+        if expired:
+            until = now + max(board.DEFAULT_LEASE, self.deadline - time.monotonic() + 30)
+            conn.execute("UPDATE tasks SET lease_until = ? WHERE id = ?", (until, task["id"]))
+            board.event(conn, "dispatch_lease_recovered", job["actor"], task["id"],
+                        attempt=task["attempt"], dispatch_id=job["id"], lease_until=until)
+        return True
+
     def apply(self, dispatch, output=None, error=None):
         with transaction(self.db) as conn:
             current = conn.execute("SELECT * FROM dispatches WHERE id = ?", (dispatch["id"],)).fetchone()
@@ -566,10 +622,12 @@ class Run:
                 return
             task = board.task(conn, current["task_id"], include_token=True)
             if task["attempt"] != current["attempt"]:
-                conn.execute("UPDATE dispatches SET state = 'obsolete', error = 'Task attempt changed' WHERE id = ?", (current["id"],))
+                self.retire(conn, current, "Task attempt changed", output)
                 return
             try:
                 if current["stage"] == "work":
+                    if not self.ensure_work_lease(conn, current, task, output=output):
+                        return
                     board.submit(conn, SimpleNamespace(actor=current["actor"], task=task["id"], token=task["token"],
                                                        result=result["findings"], evidence=encode(result["evidence"])))
                 else:
@@ -595,7 +653,7 @@ class Run:
             except board.BoardError as exc:
                 if exc.code not in ("stale_lease", "stale_review", "task_not_in_review"):
                     raise
-                conn.execute("UPDATE dispatches SET state = 'obsolete', error = ? WHERE id = ?", (str(exc), current["id"]))
+                self.retire(conn, current, str(exc), output)
                 return
             conn.execute("UPDATE dispatches SET state = 'applied', output = ?, error = NULL WHERE id = ?", (encode(result), current["id"]))
 
@@ -680,6 +738,13 @@ class Run:
                 with transaction(self.db) as conn:
                     if board.project(conn)["state"] != "active":
                         return
+                    if stage == "work":
+                        for thread, job in list(launches.items()):
+                            task = board.task(conn, job["task_id"], include_token=True)
+                            if not self.ensure_work_lease(conn, job, task):
+                                del launches[thread]
+                        if not launches:
+                            continue
                     conn.executemany("UPDATE dispatches SET state = 'sent', sends = sends + 1 WHERE id = ?",
                                      ((job["id"],) for job in launches.values()))
                 try:
@@ -775,6 +840,10 @@ class Run:
                 matching = [job for job in rows if job["task_id"] == route["id"] and job["attempt"] == route["attempt"]]
                 applied = {job["stage"]: json.loads(job["output"]) for job in matching if job["state"] == "applied"}
                 route["submission"] = applied.get("work")
+                if route["submission"] is None:
+                    # The manual board retains prior revision feedback across
+                    # claims. Do not present it as the new attempt's evidence.
+                    route.update(result=None, evidence=None, reviewer=None, review_note=None)
                 route["disposition"] = route_disposition(route["submission"])
                 route["review"] = applied.get("review")
                 route["late_review"] = applied.get("recheck")

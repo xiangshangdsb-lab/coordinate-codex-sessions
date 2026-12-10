@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from unittest.mock import patch
 from install_dsh import codex_executable, install as install_skill, merge_profile
 import install_files
+import install_dsh
 
 
 def install(directory, **kwargs):
@@ -19,6 +20,20 @@ def install(directory, **kwargs):
 
 
 class DshInstallTests(unittest.TestCase):
+    def test_missing_shared_runtime_is_detected_before_writing_profile(self):
+        for module in ("file_transaction.py", "review_context.py"):
+            with self.subTest(module=module), tempfile.TemporaryDirectory() as directory:
+                original = Path.glob
+
+                def filtered(path, pattern):
+                    return (f for f in original(path, pattern) if f != install_dsh.ROOT / "scripts" / module)
+
+                home = Path(directory) / "dsh"
+                with patch.object(Path, "glob", filtered), self.assertRaisesRegex(ValueError, module):
+                    install(home)
+                self.assertFalse((home / "profiles").exists())
+                self.assertFalse((home / "skills").exists())
+
     def test_codex_resolved_and_pinned_without_desktop_path(self):
         with tempfile.TemporaryDirectory() as directory:
             result = install(directory)

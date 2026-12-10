@@ -2,12 +2,12 @@
 
 给出一个项目目标，多个独立 Codex 会话分工推进、交叉复核，由发起方整合并在原项目测试。仓库提供两个独立安装包，分别由 Codex 主聊天和 DeepSeek Harness 发起协作。
 
-当前公开发行版为 Codex Team v1.5.2 和 DSH-Codex Task v2.2.2。断流或超时会保留已核验的组员答复，并单独记录未核验的证据。DSH 无界面入口使用同一总期限处理输入、等待和进程收尾。真实登录测试已派出 Codex 工作会话，但 DSH 主会话在总期限内未返回最终答复。
+当前版本为 **Codex Team v1.5.3** 和 **DSH-Codex Task v2.2.3**。V1 重装时会核对本地修改，V2 直接编辑后需要重新验收。调研汇总失败时可先读逐项报告，再单独重试汇总。[变更记录与安装包校验值](CHANGELOG.md)
 
 | 版本 | 在哪里给目标 | 谁负责交付 | 安装包 |
 | --- | --- | --- | --- |
-| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [下载 v1.5.2 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.5.2/codex-team.zip) · [发布说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.5.2) |
-| **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [下载 v2.2.2 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.2/dsh-codex-task.zip) · [发布说明](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.2.2) |
+| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [下载 v1.5.3 ZIP](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v1.5.3/codex-team.zip) · [更新说明](CHANGELOG.md) |
+| **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [下载 v2.2.3 ZIP](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v2.2.3/dsh-codex-task.zip) · [更新说明](CHANGELOG.md) |
 
 **Codex Team V1** 在派工前分别评估每项职责，包括复核和各层原生助手。常规任务默认用 `gpt-6.2-sol / ultra`，困难或重要任务默认用 `gpt-6.2-astra / ultra`，同一批可逐项选档。用户指定的模型和思考强度分别优先。**DSH-Codex Task V2** 默认用 `gpt-6.2-sol / ultra`，其 `routine` 档仍用 `gpt-6.2-sol / medium`。
 
@@ -27,7 +27,7 @@ Codex Team 的主聊天担任研发组长，按职责给组员命名，例如「
 
 两版都需要 Python 和已登录、支持 App Server 动态工具的 Codex CLI。
 
-- **第一版**　解压 V1 安装包，在解压出的技能目录运行 `python -X utf8 scripts/install_codex.py`。安装器将运行文件放入 `$CODEX_HOME/skills/coordinate-codex-sessions`（默认 `~/.codex/skills/coordinate-codex-sessions`），并在当前生效的用户级 Codex 指引中登记自动分工规则。新开的 Codex 主聊天会读取该规则。已有技能目录内也可直接运行此安装器。
+- **第一版**　解压 V1 安装包，在解压出的技能目录运行 `python -X utf8 scripts/install_codex.py`。安装器将运行文件放入 `$CODEX_HOME/skills/coordinate-codex-sessions`（默认 `~/.codex/skills/coordinate-codex-sessions`），并在当前生效的用户级 Codex 指引中登记自动分工规则。新开的 Codex 主聊天会读取该规则。在已有技能目录内运行安装器可恢复分工规则，要求安装清单完整且文件与基线一致。
 - **第二版**　安装并配置 DeepSeek Harness 后，解压 V2 安装包，在解压出的技能目录运行 `python -X utf8 scripts/install_dsh.py`。随后在 DSH 里选择项目，说出业务目标。
 
 从源码安装时，克隆仓库并进入源码目录，再执行所需版本的安装命令。
@@ -41,11 +41,11 @@ python -X utf8 scripts/install_codex.py
 python -X utf8 scripts/install_dsh.py
 ```
 
-已安装的用户可解压对应的新安装包，重新运行安装器。通过源码安装的用户可先执行 `git pull --ff-only`，再运行对应的安装命令。安装遇到并发修改时保留该修改。若中断后安装器报告遗留操作记录，按提示的路径核对目标、备份和阶段，再继续安装。第一版可用 `python -X utf8 scripts/install_codex.py --remove-routing` 关闭自动派工。已有技能仍可通过 `$codex-team` 显式调用。
+升级时请把新包解压到已安装目录以外，再运行新包中的安装器。若曾在旧版 V1 的已安装目录里改过文件并原地重装过，请先备份这些改动。旧清单可能已把改动记作原始内容。通过源码安装的用户可先执行 `git pull --ff-only`，再运行对应的安装命令。安装遇到并发修改时保留该修改。若中断后安装器报告遗留操作记录，按提示的路径核对目标、备份和阶段，再继续安装。第一版可用 `python -X utf8 scripts/install_codex.py --remove-routing` 关闭自动派工。已有技能仍可通过 `$codex-team` 显式调用。
 
 ### 不打开聊天窗口也能派工
 
-在目标项目目录里运行。只给一个自然语言目标，DSH 会自行调用工作会话。命令返回 DSH 答复和可追溯到每个会话的本地回执。
+在目标项目目录里运行。这个入口用于验证真实派工，需要 DSH 调用 `codex_delegate` 并返回可核对的工作会话回执。单文件直改或无需派工时，请使用普通 DSH 项目聊天。
 
 ```powershell
 $dshRoot = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HOME '.dsh' }
@@ -82,7 +82,9 @@ python -X utf8 $entry --workspace . --peers 3 --routes 10 --goal '比较十条�
 
 一次性宿主验收按本轮登记的会话及已核验的原生后代从叶节点开始清理。仅用 CLI 做验收时，`test_cleanup.py run --cli-only` 会为本轮创建独立的 Codex 目录。该目录从未观测到 Desktop catalog 时，回执可将这项检查记为不适用。会话归属、置顶、状态、父子关系、日志和写锁仍须核验。原先存在的 catalog 消失、无法读取、结构不受支持或缺少置顶状态证据时，清理保持待处理。用原回执执行 `finish` 可重试收尾，复用原测试退出码。[一次性宿主测试收尾说明](references/test-cleanup.md)
 
-## 已验证的场景
+## 版本验证
+
+本轮在 Linux 上做了离线回归及安装升级检查，范围见[变更记录](CHANGELOG.md)。下面保留各历史版本的 Windows 记录。
 
 | 场景 | Windows 本机实测 |
 | --- | --- |
@@ -100,4 +102,4 @@ python -X utf8 $entry --workspace . --peers 3 --routes 10 --goal '比较十条�
 | 一方的发现改变另一方的选择 | A 最初按中位数选中 `cache-first`。B 查到合约把 100 ms 限制用于每次请求，A 据此排除峰值 128 ms 的候选，改选峰值 97 ms 的 `streaming`。 |
 | 从调查到实际修复 | 两位工作会话交叉核对预约截止日的定义和实现，发起聊天修改边界判断。原有测试从 1 项失败变为 3/3 通过。 |
 
-仓库的 Python 测试覆盖分工、模型设置、文件写回、复核拒绝、中断恢复、安装及会话回执。可在仓库根目录运行 `python -m unittest discover -s tests -v`。第二版的原生工具测试可用 `node --test tests/test_dsh_native.cjs` 运行。
+仓库的 Python 测试覆盖分工、模型设置、文件写回、复核拒绝、中断恢复、安装及会话回执。可在仓库根目录运行 `python -m unittest discover -s tests -v`。第二版的原生工具测试可用 `node --test tests/test_dsh_native.cjs tests/test_abort.cjs` 运行。

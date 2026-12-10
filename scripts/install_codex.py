@@ -17,7 +17,8 @@ FILES = (
     "SKILL.md", "agents/openai.yaml", "references/automatic.md",
     "references/development.md", "references/test-cleanup.md", "references/workflow.md",
     "scripts/auto.py", "scripts/auto_run.py", "scripts/board.py", "scripts/develop.py",
-    "scripts/develop_files.py", "scripts/install_codex.py", "scripts/install_files.py", "scripts/notify.py",
+    "scripts/develop_files.py", "scripts/file_transaction.py", "scripts/install_codex.py",
+    "scripts/install_files.py", "scripts/notify.py", "scripts/review_context.py",
     "scripts/peer_files.py", "scripts/peer_interaction.py", "scripts/peer_permissions.py", "scripts/peer_rpc.py", "scripts/test_cleanup.py",
     "scripts/test_session_store.py", "scripts/worker_models.py",
 )
@@ -62,27 +63,33 @@ def managed(data, include, previous_hash):
     data = data or b""
     bom = codecs.BOM_UTF8 if data.startswith(codecs.BOM_UTF8) else b""
     text = data[len(bom):].decode("utf-8")
-    newline = "\r\n" if "\r\n" in text else "\n"
-    new = (BEGIN + "\n" + ROUTING + "\n" + END).replace("\n", newline)
+    content = BEGIN + "\n" + ROUTING + "\n" + END
     if BEGIN in text or END in text:
         match = re.search(r"(?ms)^" + re.escape(BEGIN) + r"\r?\n.*?^" + re.escape(END) + r"(?=\r?$)", text)
         if not match or text.count(BEGIN) != 1 or text.count(END) != 1:
             raise ValueError("Incomplete or duplicated coordinate-codex-sessions markers in the global guidance.")
         block = match.group().replace("\r\n", "\n")
-        if block != new.replace("\r\n", "\n") and digest(block.encode()) != previous_hash:
+        if block != content and digest(block.encode()) != previous_hash:
             raise ValueError("The installed routing block contains local edits; preserve those edits before updating.")
         start, end = match.span()
+        # Text added after installation may use a different newline convention.
+        newline = "\r\n" if match.group().startswith(BEGIN + "\r\n") else "\n"
         if include:
+            new = content.replace("\n", newline)
             return bom + (text[:start] + new + text[end:]).encode()
         # The installer adds both separators and the line ending when it appends a block.
         if start >= 2 * len(newline) and text[:start].endswith(newline * 2):
             start -= 2 * len(newline)
         if text[end:].startswith(newline):
             end += len(newline)
-        return bom + (text[:start] + text[end:]).encode()
+        left, right = text[:start], text[end:]
+        if left and right and not left.endswith(("\r", "\n")) and not right.startswith(("\r", "\n")):
+            left += newline
+        return bom + (left + right).encode()
     if not include:
         return data
-    return bom + (text + (newline * 2 if text else "") + new + newline).encode()
+    newline = "\r\n" if "\r\n" in text else "\n"
+    return bom + (text + (newline * 2 if text else "") + content.replace("\n", newline) + newline).encode()
 
 
 def install(home, source=SOURCE, remove_routing=False):
@@ -95,14 +102,29 @@ def install(home, source=SOURCE, remove_routing=False):
     manifest = target / ".codex-v1-install.json"
     original_manifest = preflight(workspace, manifest)
     record = json.loads(original_manifest.data) if original_manifest else {}
+    if not isinstance(record, dict) or not isinstance(record.get("files", {}), dict):
+        raise ValueError(f"Invalid install manifest: {manifest}")
     previous = record.get("files", {})
     changes = []
     hashes = {}
     if not remove_routing:
+        source = Path(source)
+        in_place = target.is_dir() and source.samefile(target)
+        if in_place:
+            # A self-install can restore routing, but the installed copy cannot
+            # certify local edits as a new release for the next upgrade.
+            hashes = dict(previous)
         for rel in FILES:
             dest = target / rel
-            new = (Path(source) / rel).read_bytes()
             old = preflight(workspace, dest)
+            if in_place:
+                if old is None or rel not in previous:
+                    raise ValueError(f"Missing file or release baseline for {dest}. "
+                                     "Run the installer from a separate release or source checkout.")
+                if digest(old.data) != previous[rel]:
+                    raise ValueError(f"Local edits in {dest}; preserve them before reinstalling.")
+                continue
+            new = (source / rel).read_bytes()
             hashes[rel] = digest(new)
             if old is None or old.data != new:
                 if old is not None and digest(old.data) not in (previous.get(rel), LEGACY.get(rel)):

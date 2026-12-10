@@ -1,0 +1,319 @@
+"""Offline research regressions. Run from the source repository root with unittest."""
+
+from collections import Counter
+from contextlib import closing, ExitStack, redirect_stderr
+import io
+from pathlib import Path
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tests")]
+
+import auto
+import board
+from auto_run import Run, run
+from test_research_reliability import Host, review, route, work
+
+
+class InterruptedBatch(Host):
+    """Persist an interrupted first turn and a valid sibling before a client exit."""
+
+    def run_turns(self, prompts, **options):
+        super().run_turns(prompts, **options)
+        failed_root = next(iter(prompts))
+        marker = prompts[failed_root].splitlines()[0]
+        self.turns[failed_root, marker] = {
+            "status": "interrupted",
+            "error": "Simulated interruption of first peer",
+        }
+        raise KeyboardInterrupt
+
+
+class ResearchFlow(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.directory = Path(scratch.name).resolve()
+
+    def plan(self, *routes, peers="ab"):
+        return auto.normalize({
+            "goal": "Review independent findings",
+            "acceptance": "Check the supporting evidence",
+            "cwd": str(self.directory),
+            "peers": [{"alias": name} for name in peers],
+            "routes": list(routes),
+        }, self.directory)
+
+    def check_sibling_recovery(self, seconds):
+        plan = self.plan(route("first", assignee="a"), route("second", assignee="b"))
+        host = InterruptedBatch(lambda task: work(
+            task["context"], findings=task["route"]["id"] + " finding",
+        ))
+        # A 30 s invocation receives the minimum 900 s lease. Advance wall
+        # time between invocations, leaving each monotonic budget intact.
+        start = time.time()
+        with patch("time.time", return_value=start), self.assertRaises(KeyboardInterrupt):
+            run(plan, self.directory, host, timeout_seconds=30)
+        self.assertEqual(len(host.turns), 2)
+        recovered = Host(lambda task: self.fail("Recovery must not relaunch a failed batch"))
+        recovered.turns.update(host.turns)
+        with patch("time.time", return_value=start + seconds):
+            result = run(plan, self.directory, recovered, timeout_seconds=30)
+
+        self.assertEqual(result["status"], "peer_failed")
+        rows = {row["id"]: row for row in result["routes"]}
+        self.assertIsNone(rows["first"]["submission"])
+        self.assertIsNotNone(
+            rows["second"]["submission"],
+            f"Lost the completed sibling after {seconds} seconds without a new owner or attempt",
+        )
+        self.assertEqual(rows["second"]["submission"]["findings"], "second finding")
+        self.assertEqual(rows["second"]["attempt"], 1)
+
+    def test_R01_control_before_expiry_preserves_sibling(self):
+        self.check_sibling_recovery(899)
+
+    def test_R01_exact_expiry_preserves_sibling(self):
+        self.check_sibling_recovery(900)
+
+    def test_R01_after_expiry_preserves_sibling_without_reassignment(self):
+        self.check_sibling_recovery(901)
+
+    def test_undelivered_expired_dispatch_is_sent_once(self):
+        class ClientExit(Host):
+            def run_turns(self, prompts, **options):
+                raise KeyboardInterrupt
+
+        plan = self.plan(route("one"))
+        start = time.time()
+        with patch("time.time", return_value=start), self.assertRaises(KeyboardInterrupt):
+            run(plan, self.directory, ClientExit(None), timeout_seconds=30)
+
+        host = Host(lambda item: review(item["context"]) if "submission" in item["context"]
+                    else work(item["context"]))
+        with patch("time.time", return_value=start + 901):
+            result = run(plan, self.directory, host, timeout_seconds=30)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(len(host.prompts), 2, "Expect one delivery and one independent review")
+
+    def test_reassigned_task_does_not_adopt_old_answer(self):
+        plan = self.plan(route("first", assignee="a"), route("second"))
+        host = InterruptedBatch(lambda item: work(item["context"]))
+        start = time.time()
+        with patch("time.time", return_value=start), self.assertRaises(KeyboardInterrupt):
+            run(plan, self.directory, host, timeout_seconds=30)
+        with patch("time.time", return_value=start + 901):
+            with closing(board.connect(self.directory / "board.sqlite3")) as conn, conn:
+                board.claim(conn, SimpleNamespace(actor="a", task="second", lease_seconds=900))
+            result = run(plan, self.directory, host, timeout_seconds=30)
+        row = result["routes"][1]
+        self.assertEqual((row["state"], row["attempt"], row["owner"]), ("active", 2, "a"))
+        self.assertIsNone(row["submission"])
+
+    def test_reopened_dependency_preserves_expired_answer_only_as_history(self):
+        self.check_reopened_dependency(901)
+
+    def test_reopened_dependency_preserves_live_answer_only_as_history(self):
+        self.check_reopened_dependency(899)
+
+    def check_reopened_dependency(self, seconds):
+        class ClientExit(Host):
+            def run_turns(self, prompts, **options):
+                outputs = super().run_turns(prompts, **options)
+                if self.prompts[-1]["route"]["id"] == "dependent":
+                    raise KeyboardInterrupt
+                return outputs
+
+        plan = self.plan(route("base", assignee="a"), route("dependent", ["base"]))
+        start = time.time()
+        host = ClientExit(lambda item: review(item["context"]) if "submission" in item["context"]
+                          else work(item["context"], findings="Prior answer"))
+        with patch("time.time", return_value=start), self.assertRaises(KeyboardInterrupt):
+            run(plan, self.directory, host, timeout_seconds=30)
+        db = self.directory / "board.sqlite3"
+        with closing(board.connect(db)) as conn, conn:
+            Run.reopen_for_revision(conn, "base", "b", "Late evidence")
+        resumed = Host(lambda item: review(item["context"]) if "submission" in item["context"]
+                       else work(item["context"], findings="New answer"))
+        resumed.turns.update(host.turns)
+        with patch("time.time", return_value=start + seconds):
+            result = run(plan, self.directory, resumed, timeout_seconds=30)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["routes"][1]["submission"]["findings"], "New answer")
+        with closing(board.connect(db, "ro")) as conn:
+            prior = conn.execute("SELECT state, output FROM dispatches WHERE task_id = 'dependent' "
+                                 "AND stage = 'work' AND attempt = 1").fetchone()
+        self.assertEqual(prior["state"], "obsolete")
+        self.assertIn("Prior answer", prior["output"])
+
+    def test_R02_dependent_waits_for_reopened_prerequisite(self):
+        # The shared resource schedules source before dependent. Its handoff
+        # causes a late review of target in the batch that selected dependent.
+        plan = self.plan(
+            route("target", assignee="a"),
+            route("source", ["target"], assignee="b", resource=["shared"]),
+            route("dependent", ["target"], assignee="c", resource=["shared"]),
+            peers="abc",
+        )
+        observed = []
+
+        def answer(task):
+            name, context = task["route"]["id"], task["context"]
+            if name == "target" and "late_review" in context and context["attempt"] == 1:
+                return review(context, verdict="revise", note="Revise the baseline")
+            if "submission" in context:
+                return review(context)
+            if name == "source":
+                return work(context, handoffs=["target"])
+            if name == "dependent":
+                source = next(row for row in context["cross_route_context"]
+                              if row["from_route"] == "target")
+                with closing(board.connect(self.directory / "board.sqlite3", "ro")) as db:
+                    target = board.task(db, "target")
+                    state, attempt = target["state"], target["attempt"]
+                observed.append((state, attempt, source["review_state"], source["source_attempt"]))
+            return work(context, findings="Corrected" if context["previous_version"] else "Initial")
+
+        result = run(plan, self.directory, Host(answer), timeout_seconds=30)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(
+            observed, [("accepted", 2, "accepted", 2)],
+            "Expected only the approved revision at dispatch (database state/version, prompt state/version)",
+        )
+
+    def test_R03_failed_revision_does_not_publish_rejected_body_as_current(self):
+        rejected = "Superseded finding from the rejected first attempt"
+
+        def answer(task):
+            context = task["context"]
+            if "submission" in context:
+                return review(context, verdict="revise", note="Incorrect initial finding")
+            if context["previous_version"]:
+                return {}  # Both correction attempts fail schema validation.
+            return work(context, findings=rejected)
+
+        result = run(self.plan(route("one")), self.directory, Host(answer), timeout_seconds=30)
+        self.assertEqual(result["status"], "blocked")
+        row = result["routes"][0]
+        self.assertEqual(row["attempt"], 2)
+        self.assertIsNone(row["submission"])
+        self.assertEqual(result["discussion"][0]["verdict"], "revise")
+        report = auto.report(result)
+        self.assertIn("Incorrect initial finding", report)
+        self.assertIsNone(row["reviewer"])
+        self.assertFalse(
+            row.get("result") or row.get("evidence") or rejected in report,
+            f"Attempt 2 has no submission, yet result={row.get('result')!r}, "
+            f"evidence={row.get('evidence')!r}, rejected text in report={rejected in report}",
+        )
+
+
+class FixtureHost(Host):
+    def __enter__(self):
+        self.profiles = {}
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class SynthesisRecovery(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.counts = Counter()
+        self.host = FixtureHost(self.answer)
+        self.transport = stack.enter_context(patch("peer_rpc.PeerRPC", return_value=self.host))
+        stack.enter_context(redirect_stderr(io.StringIO()))
+        plan = self.root / "input.json"
+        auto.write_json(plan, {"goal": "Report findings", "cwd": str(self.root), "acceptance": "Check",
+                               "routes": [route("first", assignee="a")]})
+        code, summary = auto.main(["--plan", str(plan), "--runs-root", str(self.root / "runs")])
+        self.assertEqual((code, summary["status"]), (1, "synthesis_failed"), summary)
+        self.directory = Path(summary["run_dir"])
+        self.resume = ["--resume", str(self.directory)]
+        self.retry = [*self.resume, "--retry-synthesis"]
+        self.assertEqual(self.counts, {"work": 1, "review": 1, "summary": 2})
+
+    def answer(self, item):
+        if "reviewed" in item:
+            directory, = (self.root / "runs").iterdir()
+            pending = auto.load(directory / "result.json")
+            self.assertEqual(pending["status"], "synthesis_pending")
+            self.assertEqual(pending["routes"][0]["state"], "accepted")
+            self.assertIn("Unique reviewed route content", (directory / "report.md").read_text(encoding="utf-8"))
+            self.counts["summary"] += 1
+            return {"conclusion": "Missing the route ID", "limits": [], "basis": []}
+        context = item["context"]
+        if "submission" in context:
+            self.counts["review"] += 1
+            return review(context)
+        self.counts["work"] += 1
+        return work(context, findings="Unique reviewed route content")
+
+    def valid_summary(self, item):
+        self.assertIn("reviewed", item)
+        self.counts["summary"] += 1
+        return {"conclusion": "Supported", "limits": [],
+                "basis": [{"route": "first", "finding": "Checked"}]}
+
+    def test_R04_keep_approved_routes_when_synthesis_is_unusable(self):
+        for _ in range(2):
+            code, summary = auto.main(self.resume)
+            self.assertEqual((code, summary["status"], summary["historical"]), (1, "synthesis_failed", True))
+        self.assertEqual(self.transport.call_count, 1)
+        self.assertEqual(self.counts, {"work": 1, "review": 1, "summary": 2})
+        self.assertIn("Unique reviewed route content", (self.directory / "report.md").read_text(encoding="utf-8"))
+        result = auto.load(self.directory / "result.json")
+        self.assertEqual(result["status"], "synthesis_failed")
+        self.assertEqual(result["routes"][0]["state"], "accepted")
+
+    def test_explicit_summary_retry_has_one_extra_round(self):
+        code, summary = auto.main(self.retry)
+        self.assertEqual((code, summary["status"]), (1, "synthesis_failed"))
+        self.assertEqual(auto.main(self.retry)[0], 1)
+        self.assertTrue(auto.main(self.resume)[1]["historical"])
+        self.assertEqual(self.transport.call_count, 2)
+        self.assertEqual(self.counts, {"work": 1, "review": 1, "summary": 4})
+
+    def test_explicit_summary_retry_can_recover_without_new_work(self):
+        self.host.answer = self.valid_summary
+        code, summary = auto.main(self.retry)
+        self.assertEqual((code, summary["status"]), (0, "completed"), summary)
+        self.assertEqual(auto.main(self.retry)[0], 1)
+        self.assertTrue(auto.main(self.resume)[1]["historical"])
+        self.assertEqual(self.transport.call_count, 2)
+        self.assertEqual(self.counts, {"work": 1, "review": 1, "summary": 3})
+
+    def test_resume_reuses_completed_summary_after_interrupted_explicit_retry(self):
+        self.host.answer = self.valid_summary
+        send = self.host.run_turns
+
+        def interrupt_after_commit(*args, **kwargs):
+            send(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with patch.object(self.host, "run_turns", interrupt_after_commit):
+            self.assertEqual(auto.main(self.retry)[1]["status"], "interrupted")
+        pending = auto.load(self.directory / "result.json")
+        self.assertEqual(pending["status"], "synthesis_pending")
+        self.assertTrue(pending["synthesis_retry"])
+        self.assertEqual(auto.main(self.resume)[1]["status"], "completed")
+        self.assertEqual(self.counts, {"work": 1, "review": 1, "summary": 3})
+
+    def test_summary_retry_cannot_restart_work_on_an_empty_board(self):
+        result = auto.load(self.directory / "result.json")
+        (self.directory / "board.sqlite3").write_bytes(b"")
+        self.assertEqual(auto.main(self.retry)[0], 1)
+        self.assertEqual(self.transport.call_count, 1)
+        self.assertEqual(auto.load(self.directory / "result.json"), result)
+
+
+if __name__ == "__main__":
+    unittest.main()

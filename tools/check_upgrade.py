@@ -1,0 +1,189 @@
+"""Offline smoke test of release ZIPs. Does not start Codex, DSH or cleanup."""
+from hashlib import sha256
+import json
+import os
+from pathlib import Path, PurePosixPath
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+HERE = Path(__file__).resolve().parent
+MAIN = HERE.parent
+EDITIONS = (
+    ("codex-team", "v1.5.2", "v1.5.3"),
+    ("dsh-codex-task", "v2.2.2", "v2.2.3"),
+)
+SKILL = "skills/coordinate-codex-sessions"
+NOTES = "\ufeff# 自定义说明  \r\n".encode()
+COMMON = {"auto", "board", "notify", "peer_interaction", "test_cleanup"}
+
+
+def check(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+def files(root):
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def release(path, directory, current):
+    name = path.stem
+    with ZipFile(path) as package:
+        entries = package.namelist()
+        check(len(entries) == len(set(entries)), f"duplicate ZIP names in {path}")
+        for item in entries:
+            check(item.startswith(name + "/") and ".." not in PurePosixPath(item).parts and "\\" not in item,
+                  f"unexpected ZIP member {item}")
+        package.extractall(directory)
+    source = directory / name
+    content = files(source)
+    dsh = name == "dsh-codex-task"
+    skill_source = "references/dsh-skill.md" if dsh else "SKILL.md"
+    check(content["SKILL.md"] == content[skill_source], "wrong DSH SKILL.md in ZIP")
+    check(f"name: {name}" in content["SKILL.md"].decode("utf-8").splitlines()[:4], "wrong edition")
+    payload = {rel: data for rel, data in content.items()
+               if rel == "SKILL.md" or rel.startswith(("scripts/", "references/", "agents/", "integrations/"))}
+    if current:
+        for rel, data in payload.items():
+            original = MAIN / (skill_source if rel == "SKILL.md" else rel)
+            check(original.read_bytes() == data, f"ZIP differs from checkout: {original}")
+        for module in ("review_context", "file_transaction"):
+            check(f"scripts/{module}.py" in payload, f"missing {module} in {name}")
+    print(f"{path.parent.name}/{path.name}: SHA256 {digest(path.read_bytes())} ({len(payload)} payload files)")
+    return source, payload
+
+
+def invoke(home, script, *args, code=0):
+    environment = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "LANG") if key in os.environ}
+    environment.update(HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(home / "Codex 临时"),
+                       DSH_HOME=str(home / "DSH 临时"), TMPDIR=str(home), TEMP=str(home), TMP=str(home),
+                       PYTHONNOUSERSITE="1", PYTHONUTF8="1")
+    process = subprocess.run([sys.executable, "-B", script, *args], env=environment, cwd=home,
+                             stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=30)
+    check(process.returncode == code,
+          f"{script} {args}: expected {code}, got {process.returncode}\n{process.stdout}\n{process.stderr}")
+    return process
+
+
+def install(home, source, dsh, *args, error=None):
+    command = ("install_dsh.py", "--dsh-home", home, "--codex", sys.executable) if dsh else (
+        "install_codex.py", "--codex-home", home)
+    result = invoke(home, source / "scripts" / command[0], *command[1:], *args, code=1 if error else 0)
+    if error:
+        check(error in result.stderr, result.stderr)
+        return
+    response = json.loads(result.stdout)
+    check(Path(response["skill"]) == home / SKILL, response)
+    if dsh:
+        check(Path(response["codex"]) == Path(sys.executable).resolve(), response)
+    else:
+        check(response["routing"] == ("removed" if "--remove-routing" in args else "installed"), response)
+
+
+def verify(home, payload, dsh):
+    skill = home / SKILL
+    installed = files(skill)
+    expected = payload.copy()
+    if dsh:
+        record = json.loads(installed.pop(".dsh-install.json"))
+        overlay = installed["integrations/dsh/native.yml"]
+        expected["integrations/dsh/native.yml"] = overlay
+        profile = (home / "profiles/desktop/cordis.patch.yml").read_bytes()
+        check(profile.startswith(NOTES) and profile.endswith(b"...\r\n"), "lost DSH profile notes")
+        check(profile.count(overlay.replace(b"\n", b"\r\n")) == 1, "wrong profile overlay")
+        check(("codex: " + json.dumps(str(Path(sys.executable).resolve()), ensure_ascii=False)).encode() in overlay,
+              "wrong executable in overlay")
+        for stem in ("index", "project-routing", "edit-routing"):
+            data = payload[f"integrations/dsh/{stem}.cjs"]
+            alias = f"integrations/dsh/{stem}.{digest(data)[:16]}.cjs"
+            expected[alias] = data
+            check(json.dumps(str(skill / alias), ensure_ascii=False).encode() in overlay, f"missing alias {alias}")
+    else:
+        manifest = json.loads(installed.pop(".codex-v1-install.json"))
+        record = manifest["files"]
+        guidance = (home / "AGENTS.md").read_bytes()
+        check(guidance.startswith(NOTES + b"\r\n\r\n"), "lost V1 guidance")
+        block = guidance[len(NOTES) + 4:].removesuffix(b"\r\n").replace(b"\r\n", b"\n")
+        check(block.count(b"<!-- BEGIN") == block.count(b"<!-- END") == 1, "duplicate routing")
+        check(digest(block) == manifest["routing"], "wrong routing hash")
+    check(installed.keys() == expected.keys(), f"extra / missing files {installed.keys() ^ expected.keys()}")
+    check(record.keys() == expected.keys(), f"manifest entries {record.keys() ^ expected.keys()}")
+    for rel, data in expected.items():
+        check(installed[rel] == data and record[rel] == digest(data), f"mismatch: {rel}")
+    return len(record)
+
+
+def help_checks(home, dsh):
+    scripts = home / SKILL / "scripts"
+    commands = COMMON | ({"install_dsh", "dsh_work", "dsh_headless", "dsh_bridge", "dsh_check"}
+                         if dsh else {"install_codex", "develop"})
+    for cmd in sorted(commands):
+        script = scripts / f"{cmd}.py"
+        if cmd == "dsh_check":
+            # This wrapper accepts only '-- EXECUTABLE ...'. Its help path is usage on stderr.
+            proc = invoke(home, script, "--help", code=2)
+            check("dsh_check.py -- EXECUTABLE" in proc.stderr, proc.stderr)
+        else:
+            check("usage:" in invoke(home, script, "--help").stdout.lower(), f"missing help for {script}")
+    print(f"  {len(commands)} CLI usage checks passed" + (" (dsh_check expected exit 2)" if dsh else ""))
+
+
+def preserve_edit(home, source, dsh, rel, *, upgrading=False):
+    path = home / SKILL / rel
+    original = path.read_bytes()
+    path.write_bytes(original + b"\n# local edit\n")
+    before = files(home)
+    install(home, source, dsh, error="Locally edited" if dsh else "Local edits")
+    check(before == files(home), f"overwrote edits in {rel} or partially updated {home}")
+    if not dsh and not upgrading:
+        install(home, home / SKILL, dsh, error="Local edits")
+        check(before == files(home), "self-install certified a local edit")
+    path.write_bytes(original)
+
+
+def test_edition(root, name, previous, current, dist):
+    dsh = name == "dsh-codex-task"
+    old, old_payload = release(dist / previous / (name + ".zip"), root / "旧版本 解压", False)
+    new, payload = release(dist / current / (name + ".zip"), root / "新版本 解压", True)
+    for upgrade in (False, True):
+        home = root / name / ("升级 安装" if upgrade else "首次 安装")
+        profile = home / ("profiles/desktop/cordis.patch.yml" if dsh else "AGENTS.md")
+        profile.parent.mkdir(parents=True)
+        profile.write_bytes(NOTES + (b"---\r\n- id: existing\r\n  disabled: true\r\n...\r\n" if dsh else b""))
+        if upgrade:
+            install(home, old, dsh)
+            verify(home, old_payload, dsh)
+            preserve_edit(home, new, dsh, "scripts/peer_rpc.py" if dsh else "scripts/auto.py", upgrading=True)
+        install(home, new, dsh)
+        count = verify(home, payload, dsh)
+        before = files(home)
+        install(home, new, dsh)
+        check(before == files(home), "release reinstall changed bytes")
+        if dsh:
+            install(home, home / SKILL, dsh, error="Run the installer from")
+        else:
+            install(home, home / SKILL, dsh)
+            install(home, home / SKILL, dsh, "--remove-routing")
+            check(profile.read_bytes() == NOTES, "routing removal changed notes")
+            install(home, home / SKILL, dsh)
+        check(before == files(home), "self-install changed bytes")
+        help_checks(home, dsh)
+        preserve_edit(home, new, dsh, "integrations/dsh/index.cjs" if dsh else "scripts/peer_rpc.py")
+        check(before == files(home), "home changed at end of checks")
+        print(f"  {home.name}: {count} installed hashes, routing, reinstall and edit protection passed")
+
+
+def run(dist):
+    with TemporaryDirectory(prefix="升级 验证 ") as temp:
+        for info in EDITIONS:
+            test_edition(Path(temp), *info, dist)
+
+
+if __name__ == "__main__":
+    run(MAIN / "dist")

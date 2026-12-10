@@ -20,6 +20,8 @@ DSH 根据项目资料和交付标准确定任务边界及本批人数。需要�
 
 ## 无界面入口
 
+无界面入口专门核验真实派工，要求有 `codex_delegate` 调用和对应回执。只需直接改一个文件或不希望派工时，使用上面的 DSH 项目聊天。单文件直改成功也不会被此脚本记作已核验的派工。
+
 在同一份源码中调用下面的命令。脚本将目标送入真实 DSH headless 会话，等待 DSH 调用 Codex、读回结果，并收集运行记录。工作区路径可以是相对路径或绝对路径。
 
 ```sh
@@ -28,7 +30,7 @@ python -X utf8 scripts/dsh_headless.py --workspace ./my-project --goal "请修�
 
 `--account` 使用 DSH 内置的 DeepSeek 账号服务和现有登录。默认先尝试当前 headless 模型配置；如果 DSH 在调用任何工具前明确返回缺少凭据，启动器可自动用现有账号再试一次。账户覆盖配置仅作用于这次进程。私有运行记录可以通过 `--runs-root` 放到项目外的指定目录。只需 headless 的环境可在初次安装时添加 `--headless-only`。
 
-`--timeout` 为本次运行的总预算，覆盖凭据回退、标准输入的写入和关闭、输出读取、等待及收尾。超时时启动器结束本轮 DSH 进程及其所属进程树，`session.json` 保留已观察到的会话、答复及工具和验收记录，并标记 `timed_out`。退出状态未能在预算内确认时，回执记录 `process_exit_unconfirmed`。
+`--timeout` 为本次运行的总预算，覆盖用 `--goal -` 读取调用方目标、凭据回退、向子进程写入并关闭标准输入、输出读取、等待及收尾。超时时启动器结束本轮 DSH 进程及其所属进程树，`session.json` 保留已观察到的会话、答复及工具和验收记录，并标记 `timed_out`。退出状态未能在预算内确认时，回执记录 `process_exit_unconfirmed`。
 
 需要直接接入 DSH 命令行或排查启动问题时，安装结果的 `native_overlay` 给出了完整配置路径。在项目目录运行下列命令，从标准输入传入 UTF-8 任务并结束输入。现有账号模式可再加 `--patch` 并传入已安装技能的 `references/dsh-account.yml`。
 
@@ -54,6 +56,13 @@ dsh --profile headless --patch "/path/to/installed-skill/integrations/dsh/native
 - **查询。** DSH 在同一聊天中传入 `run_id` 追踪已发出的工作。运行记录按 DSH 聊天隔离，包含 Codex 会话标识和最终结果。工具的项目范围取自 DSH 自身的会话策略。在只读聊天中可使用调研模式。
 - **权限和交互。** 原生派工把 DSH 聊天的当前沙箱模式交给 Codex 工作会话，沿用该 Codex 配置及批准策略。宿主的实际权限会在创建、续接和工作回合核对。查询返回 `requests` 时，由发起 DSH 聊天转达需要用户处理的 MCP 表单、问题和批准。在同一聊天用 `codex_delegate` 的 `mode: "respond"` 传原 `run_id`、`request_id` 和用户实际决定对应的 `response`。已有授权继续按宿主策略生效。真实失败或中断保留其他组员已完成的答复。
 - **环境。** 关闭界面或结束一次轮询可能会留下已启动的有时限工作。在同一 DSH 聊天中查询原 `run_id` 可以核对最终回执。模型服务失联、未登录、项目访问被拒或测试环境缺失时，结果会标注失败或尚未验收的部分。
+
+### 中断和恢复
+
+- 调用前已取消的请求不会启动工作。启动后取消等待会返回 `wait_cancelled: true` 和 `run_id`。请在同一个 DSH 聊天中查询该编号，避免重复派工。若中途启动失败，可从回执中核对已经创建的会话。
+- 若写回事务中断，确认原进程已退出且运行目录内已有 `work/transaction.json`，可执行 `python -X utf8 scripts/dsh_work.py --workspace <项目> --run-dir <运行目录>/work --resume`。父子运行都空闲时，程序核对计划、批准、文件和依赖，再补齐父回执。查询原任务也能补记已完成的子事务。查询本身不会替你写回项目文件。
+- 互审时若相关提案仅显示摘要，使用 `review_read` 按 SHA-256 和偏移量读取完整提案，再决定是否批准。用法见[开发分工说明](development.md)。
+- 最后一次派工写回或 DSH 原生 `edit`、`write` 结束后，重新运行项目测试。写入前和写入期间的测试均不能证明最终状态。程序依据已观察到的工具事件生成回执，无法据此判定其他进程或任意 Shell 命令对项目做过哪些修改。
 
 无界面入口将 `session.json` 写入本轮记录目录。`delegation_verified` 表示已经核对 DSH 工具调用和独立会话回执。对代码修改，`verification: recorded_project_checks_passed` 表示最后一批写回后匹配到了项目测试程序实际成功退出的回执，且没有待核验的验收调用。每项验收使用单独的 `python -X utf8 '<已安装技能目录>/scripts/dsh_check.py' -- EXECUTABLE ARG` 调用。`verification: process_exit` 的回执记录所启动进程的 `exit`。Shell、常见启动器和可识别的 shell 脚本仍可执行，其回执标为 `unverified` 并保留 `wrapper_exit` 供诊断。外层管道、重定向或缺少匹配回执时，验收保留 `no_project_test_exit_recorded`。需要核验内部测试时，另行直接调用实际测试程序。
 

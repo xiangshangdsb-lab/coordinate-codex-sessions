@@ -95,6 +95,12 @@ def _run_record(directory):
     if (run["version"] != 1 or run["directory"] != str(directory)
             or run["identity"] != [info.st_dev, info.st_ino]):
         raise ValueError("The test run directory does not match its creation record")
+    return run
+
+
+def _verify_target_paths(directory, run):
+    # A missing or replaced CLI home blocks cleanup, but cannot invalidate an
+    # already sealed test outcome in the original receipt directory.
     home, workspace = Path(run["home"]), Path(run["workspace"])
     if (not home.is_absolute() or not workspace.is_absolute()
             or home.resolve() != home or workspace.resolve() != workspace
@@ -103,7 +109,6 @@ def _run_record(directory):
     if "cli_home_identity" in run and (
             home != directory / "cli-home" or _cli_home_identity(home) != run["cli_home_identity"]):
         raise ValueError("The private CLI home no longer matches its creation record")
-    return run
 
 
 def _run_id(token):
@@ -139,6 +144,7 @@ def record_created(workspace, thread_id):
         raise ValueError("The test run path must be absolute and canonical")
     thread_id = _uuid(thread_id)
     run = _run_record(directory)
+    _verify_target_paths(directory, run)
     if (run["run_id"] != _run_id(os.environ.get(TOKEN_ENV, ""))
             or Path(workspace).resolve(strict=True) != Path(run["workspace"])
             or _home() != Path(run["home"])):
@@ -232,6 +238,7 @@ def _finish(directory, run):
         raise
     result = {"directory": str(directory), **seal}
     try:
+        _verify_target_paths(directory, run)
         roots = seal["roots"]
         if roots is None:
             raise ValueError(seal["receipt_error"])

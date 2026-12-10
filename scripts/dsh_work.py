@@ -8,10 +8,12 @@ import time
 from uuid import uuid4
 
 from auto import identifier, load, nonempty, run_lock, save_peer_evidence, write_json
-from dsh_work_files import (as_text, baseline_read, cleanup_one, decode, edited, encode, install_one, local_name,
-                            rollback_one, sha, snapshot, transaction_scope, verify_after)
+import dsh_work_files as files
+from dsh_work_files import as_text, decode, edited, encode, install_one, local_name, sha, snapshot
+from file_transaction import settle_reviewed
 from peer_files import bind_workspace
 from peer_rpc import MissingPeerAnswers, PeerRPC, PeerRPCError
+from review_context import REVIEW_INSTRUCTIONS, ReviewBatch
 from worker_models import PRESETS, options
 
 
@@ -162,7 +164,7 @@ def review_prompt(plan, task, candidate):
         "tests. Keep experiments in scratch space and check semantics, scope and interactions with other assignments. "
         "Compare every replacement to the original. Use other_proposals to check interactions across the wave "
         "before it is applied. Check baseline hashes for drift when comparing evidence. "
-        "Approve only if this resolves the assigned goal. "
+        + REVIEW_INSTRUCTIONS + "Approve only if this resolves the assigned goal. "
         "If a critical project file outside the current candidates and read_files is required, return "
         'approved=false and use reason exactly in the form read_files: ["relative/path"]. '
         "The coordinator freezes those files and requests a fresh review before applying any edits. "
@@ -229,19 +231,23 @@ def combination_hash(proposals, baseline, after, read_files):
 
 
 def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=None, bindings=None):
+    rpc.review_enabled = True
     tasks = plan["tasks"]
     ids = [task["id"] for task in tasks]
-    roots = {task["id"]: rpc.start_root(profile=task["profile"]) if "profile" in task else rpc.start_root()
-             for task in tasks}
-    if len(set(roots.values())) != len(ids):
-        raise ValueError("Codex returned duplicate worker roots")
-    result["workers"] = [{
-        "task": label, "thread_id": roots[label], "reviewer_thread_id": roots[ids[(i + 1) % len(ids)]]}
-        for i, label in enumerate(ids)]
-    for worker, task in zip(result["workers"], tasks):
-        worker["role"] = task.get("role", "edit")
-        if worker["thread_id"] in getattr(rpc, "profiles", {}):
-            worker["profile"] = rpc.profiles[worker["thread_id"]]
+    roots = {}
+    result["workers"] = []
+    for task in tasks:
+        thread = rpc.start_root(profile=task["profile"]) if "profile" in task else rpc.start_root()
+        if thread in roots.values():
+            raise ValueError("Codex returned duplicate worker roots")
+        roots[task["id"]] = thread
+        worker = {"task": task["id"], "thread_id": thread, "role": task.get("role", "edit")}
+        if thread in getattr(rpc, "profiles", {}):
+            worker["profile"] = rpc.profiles[thread]
+        result["workers"].append(worker)
+        write_json(directory / "progress.json", result)
+    for i, worker in enumerate(result["workers"]):
+        worker["reviewer_thread_id"] = roots[ids[(i + 1) % len(ids)]]
     write_json(directory / "progress.json", result)
     reviewers = {row["task"]: row["reviewer_thread_id"] for row in result["workers"]}
     author_round, review_round = 0, 0
@@ -289,13 +295,13 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=Non
         attempted_combinations.add(combination)
         result["review_read_files"] = read_files
         result["evidence"] = {}
+        batch = ReviewBatch(proposals)
         candidates = {}
         for label, answer in proposals.items():
             own = {"proposal": answer, "baseline_sha256": baseline, "after_sha256": after_by_task[label]}
             candidates[label] = {**own, "candidate_sha256": fingerprint(own),
                                  "combination_sha256": combination,
-                                 "other_proposals": {name: proposal for name, proposal in proposals.items()
-                                                     if name != label}}
+                                 "other_proposals": batch.neighbors(label, read_files[label])}
 
         remaining = ids
         evidence, requests, rejected = {}, {}, []
@@ -303,7 +309,8 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=Non
             review_round += 1
             write_json(directory / f"proposals-{review_round}.json", proposals)
             prompts = {reviewers[label]: review_prompt(plan, tasks[label], candidates[label]) for label in remaining}
-            verdicts = collect_answers(rpc, prompts, deadline, REVIEW, directory, "reviews", review_round)
+            with batch.expose(rpc):
+                verdicts = collect_answers(rpc, prompts, deadline, REVIEW, directory, "reviews", review_round)
             missing = []
             for label in remaining:
                 try:
@@ -343,12 +350,6 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=Non
             raise ValueError("Missing independent approval: " + json.dumps(
                 {label: feedback[label] for label in remaining}, ensure_ascii=False))
         return {rel: data for edits in changes.values() for rel, data in edits.items()}
-
-
-def check_baseline(root, baseline, message):
-    for rel, digest in baseline.items():
-        if sha(baseline_read(root, rel)) != digest:
-            raise ValueError(f"{message}: {rel}")
 
 
 def check_approvals(directory, journal):
@@ -401,57 +402,8 @@ def check_approvals(directory, journal):
 
 
 def settle(root, directory, journal):
-    with transaction_scope(root, journal, lambda: write_json(directory / "transaction.json", journal)):
-        settle_transaction(root, directory, journal)
-
-
-def settle_transaction(root, directory, journal):
-    state_file = directory / "transaction.json"
-    changes = journal["changes"]
-    changed = {change["path"] for change in changes}
-    baseline_only = {rel: digest for rel, digest in journal["baseline"].items() if rel not in changed}
-    if journal["phase"] == "reviewed":
-        check_approvals(directory, journal)
-        check_baseline(root, journal["baseline"], "Changed since dispatch")
-        journal["phase"] = "applying"
-        write_json(state_file, journal)
-    if journal["phase"] == "applying":
-        try:
-            check_approvals(directory, journal)
-            check_baseline(root, baseline_only, "Changed since dispatch")
-            for i, change in enumerate(changes):
-                if i >= journal["attempted"]:
-                    journal["attempted"] = i + 1
-                    write_json(state_file, journal)
-                install_one(root, change["path"], decode(change["before"]), decode(change["after"]), change["nonce"])
-            for change in changes:
-                verify_after(root, change)
-            check_baseline(root, baseline_only, "Subsequent concurrent change in assigned file")
-            journal["phase"] = "committed"
-            write_json(state_file, journal)
-        except (OSError, ValueError) as exc:
-            journal.update(phase="rolling_back", error=str(exc))
-            write_json(state_file, journal)
-    if journal["phase"] == "rolling_back":
-        errors = []
-        for change in reversed(changes[:journal["attempted"]]):
-            try:
-                rollback_one(root, change)
-            except (OSError, ValueError) as exc:
-                errors.append(str(exc))
-        if errors:
-            raise ValueError("Concurrent changes or filesystem errors prevented rollback: " + " | ".join(errors))
-        journal["phase"] = "rolled_back"
-        write_json(state_file, journal)
-    if journal["phase"] != "committed":
-        raise ValueError(f"Edits were rolled back: {journal.get('error', 'incomplete transaction')}")
-    check_approvals(directory, journal)
-    check_baseline(root, baseline_only, "Committed file has since changed")
-    for change in changes:
-        cleanup_one(root, change)
-    for change in changes:
-        verify_after(root, change)
-    check_baseline(root, baseline_only, "Committed file has since changed")
+    settle_reviewed(root, directory, journal, files=files, install=install_one,
+                    check_approvals=check_approvals, write_json=write_json)
 
 
 def run(args, root, directory, result, *, interaction_dir=None, host_mode=None):
@@ -473,7 +425,7 @@ def run(args, root, directory, result, *, interaction_dir=None, host_mode=None):
         profile.update({k: getattr(args, k) for k in ("model", "effort", "difficulty") if getattr(args, k, None)})
         with PeerRPC(root, codex=args.codex, worker_profile=profile, deadline=deadline, workspace=workspace,
                      team_members=True, team_presets=PRESETS, inherit_permissions=True, host_mode=host_mode,
-                     interaction_dir=interaction_dir or directory / "interactions") as rpc:
+                     interaction_dir=interaction_dir or directory / "interactions", register_v1_roots=False) as rpc:
             updated = collaborate(rpc, plan, before, directory, deadline, result, workspace=workspace, bindings=bindings)
             permissions = getattr(rpc, "permissions", {})
             for worker in result["workers"]:
@@ -530,7 +482,15 @@ def main(argv=None, *, interaction_dir=None, host_mode=None):
             except (ValueError, OSError, KeyError, TypeError, PeerRPCError) as exc:
                 result.update(status="failed", error=str(exc))
             write_json(directory / "result.json", result)
-    except (ValueError, OSError) as exc:
+        if (args.resume and result["status"] == "applied" and directory.name == "work"
+                and (directory.parent / "receipt.json").is_file()):
+            # Release the child lock before acquiring parent then child in bridge order.
+            from dsh_bridge import status
+            parent = status(root, directory.parent)
+            if parent["status"] != "applied":
+                result["bridge_status"] = parent["status"]
+                result["bridge_error"] = parent.get("error", "Recheck the parent receipt when its owner exits")
+    except (ValueError, OSError, KeyError, TypeError) as exc:
         result.update(status="failed", error=str(exc))
     print(json.dumps(result, ensure_ascii=False), flush=True)
     return 0 if result["status"] == "applied" else 1

@@ -1,4 +1,4 @@
-"""Give a goal to DeepSeek Harness and verify that real Codex workers answered."""
+"""Verify delegated Codex work in DeepSeek Harness. Requires codex_delegate, even for a single file."""
 
 import argparse
 import ctypes
@@ -18,6 +18,7 @@ import time
 from uuid import UUID
 
 from auto import load, write_json
+from dsh_bridge import status as bridge_status
 from dsh_check import RECEIPT_PREFIX
 
 
@@ -79,6 +80,17 @@ def check_receipt(output, arguments, project):
 def collect(stream, observation, *, verifier=None, project=None):
     pending = {}
     applied = set()
+    writes = set()
+    revision = 0
+
+    def invalidate_checks():
+        # The run IDs alone cannot distinguish two versions separated by a
+        # native edit. Drop earlier checks, including any still in flight.
+        nonlocal revision
+        revision += 1
+        observation["project_checks"] = []
+        observation["unverified_checks"] = []
+
     try:
         for line in stream:
             try:
@@ -94,17 +106,25 @@ def collect(stream, observation, *, verifier=None, project=None):
                 tool = str(event.get("tool") or "")
                 counts = observation["tool_calls"]
                 counts[tool] = counts.get(tool, 0) + 1
-                if tool in {"codex_delegate", "pwsh", "bash"}:
+                if tool in {"edit", "write"}:
+                    writes.add(event.get("callId"))
+                    invalidate_checks()
+                elif tool in {"codex_delegate", "pwsh", "bash"}:
                     details = event.get("input") or {}
                     command_text = str(details.get("command", ""))
                     arguments = check_argv(command_text, tool, verifier) if tool != "codex_delegate" else None
                     attempted = tool != "codex_delegate" and any(tag in command_text for tag in
                                                                 ("dsh_check.py", "DSH_CHECK_EXIT="))
                     pending[event.get("callId")] = (tool, arguments, str(details.get("description", ""))[:160],
-                                                    sorted(applied), attempted)
+                                                    sorted(applied), attempted, revision)
             elif kind == "tool_result":
-                tool, arguments, summary, coverage, attempted = pending.pop(
-                    event.get("callId"), (None, None, "", [], False))
+                call_id = event.get("callId")
+                if call_id in writes:
+                    writes.remove(call_id)
+                    invalidate_checks()
+                    continue
+                tool, arguments, summary, coverage, attempted, started = pending.pop(
+                    call_id, (None, None, "", [], False, None))
                 output = event.get("result")
                 if tool == "codex_delegate" and isinstance(output, str):
                     try:
@@ -114,8 +134,10 @@ def collect(stream, observation, *, verifier=None, project=None):
                     if (isinstance(receipt, dict) and receipt.get("status") == "applied"
                             and receipt.get("run_id") and receipt["run_id"] not in applied):
                         applied.add(receipt["run_id"])
-                        observation["project_checks"] = []
-                        observation["unverified_checks"] = []
+                        invalidate_checks()
+                    continue
+                if started != revision or writes:
+                    continue
                 receipt = None
                 if coverage and arguments and isinstance(output, str) and project is not None:
                     receipt = check_receipt(output, arguments, project)
@@ -136,8 +158,8 @@ def collect(stream, observation, *, verifier=None, project=None):
             elif kind == "final":
                 observation["answer"] = event.get("text")
     finally:
-        for _tool, _arguments, summary, coverage, attempted in pending.values():
-            if coverage and attempted:
+        for _tool, _arguments, summary, coverage, attempted, started in pending.values():
+            if coverage and attempted and started == revision:
                 observation.setdefault("unverified_checks", []).append({"description": summary, "after_runs": coverage})
 
 
@@ -150,6 +172,35 @@ def remaining(deadline, activity):
     if seconds <= 0:
         raise DSHTimeout(f"DSH timed out while {activity}")
     return seconds
+
+
+def read_goal(deadline):
+    """Bound the caller's input pipe as well as the DSH child process."""
+    stream = sys.stdin.buffer
+    replies = Queue(maxsize=1)
+
+    def read():
+        try:
+            try:
+                descriptor = stream.fileno()
+            except (AttributeError, OSError):
+                data = stream.read()  # In-memory input supplied by an embedding caller.
+            else:
+                # A blocked read must not hold sys.stdin's buffered lock at CLI shutdown.
+                with os.fdopen(os.dup(descriptor), "rb", buffering=0) as pipe:
+                    data = pipe.read()
+            replies.put(data.decode("utf-8-sig"))
+        except Exception as error:
+            replies.put(error)
+
+    threading.Thread(target=read, daemon=True).start()
+    try:
+        response = replies.get(timeout=remaining(deadline, "reading the goal from stdin"))
+    except Empty as error:
+        raise DSHTimeout("DSH timed out while reading the goal from stdin") from error
+    if isinstance(response, Exception):
+        raise response
+    return response
 
 
 class WindowsJob:
@@ -311,7 +362,7 @@ def inspect_runs(runs, project, session):
     for directory in sorted(scope.iterdir()):
         if not directory.is_dir():
             continue
-        item = load(directory / "receipt.json")
+        item = bridge_status(project, directory)
         if Path(item["workspace"]) != project or item["run_id"] != directory.name:
             raise ValueError("Worker receipt belongs to another run or workspace")
         if item["status"] not in {"completed", "applied"}:
@@ -341,16 +392,13 @@ def main():
     parser.add_argument("--timeout", type=int, default=2400, help="Total time for the DSH session in seconds")
     parser.add_argument("--runs-root", type=Path, help="Parent directory for private per-invocation evidence")
     args = parser.parse_args()
+    deadline = time.monotonic() + args.timeout
     record = None
     result = {"status": "failed"}
     try:
         project = args.workspace.resolve(strict=True)
-        goal = sys.stdin.buffer.read().decode("utf-8-sig") if args.goal == "-" else args.goal
-        if not project.is_dir() or not goal.strip() or args.timeout < 1:
-            raise ValueError("Supply a project directory, nonempty goal and positive timeout")
-        executable = shutil.which("dsh")
-        if not executable:
-            raise ValueError("DSH executable was not found")
+        if not project.is_dir() or args.timeout < 1:
+            raise ValueError("Supply a project directory and positive timeout")
         install = Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh") / "skills/coordinate-codex-sessions"
         home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         base = (args.runs_root or home / "coordination-runs").resolve()
@@ -361,8 +409,14 @@ def main():
         result.update(workspace=str(project), record_dir=str(record), status="running")
         write_json(record / "session.json", result)
         print(str(record), file=sys.stderr, flush=True)
+        goal = read_goal(deadline) if args.goal == "-" else args.goal
+        if not goal.strip():
+            raise ValueError("Supply a nonempty goal")
+        remaining(deadline, "preparing the DSH invocation")
+        executable = shutil.which("dsh")
+        if not executable:
+            raise ValueError("DSH executable was not found")
         prompt = "/dsh-codex-task " + goal.strip()
-        deadline = time.monotonic() + args.timeout
         observation = invoke(executable, install, project, runs, prompt, args.account, args.timeout, deadline=deadline)
         if (not args.account and not observation.get("error") and not observation.get("cleanup_error")
                 and time.monotonic() < deadline and observation.get("error_code") == "MISSING_CREDENTIAL"
@@ -388,6 +442,8 @@ def main():
                 raise ValueError("A recorded project check failed after the edits were applied")
             if checks and not unknown:
                 result["verification"] = "recorded_project_checks_passed"
+    except DSHTimeout as error:
+        result.update(status="failed", timed_out=True, error=str(error))
     except (Exception, KeyboardInterrupt) as error:
         result.update(status="failed", error=str(error) or type(error).__name__)
     if record:

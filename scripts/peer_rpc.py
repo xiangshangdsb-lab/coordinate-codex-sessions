@@ -16,6 +16,7 @@ import urllib.request
 from uuid import UUID
 
 from peer_files import SPEC, bind_workspace, handle
+from review_context import REVIEW_TOOL
 from peer_permissions import effective_grant
 import peer_interaction
 from worker_models import PRESETS, V1_PRESETS, resolve
@@ -141,7 +142,7 @@ class PeerRPC:
     def __init__(
         self, cwd, codex="codex", model=None, proxy=None, deadline=None, worker_profile=None,
         *, team_members=False, team_presets=V1_PRESETS, workspace=None, interaction_dir=None,
-        inherit_permissions=False, host_mode=None,
+        inherit_permissions=False, host_mode=None, register_v1_roots=None,
     ):
         try:
             self.cwd = Path(cwd).resolve(strict=True)
@@ -160,6 +161,11 @@ class PeerRPC:
         self.model = model
         self.worker_profile = worker_profile
         self.team_members = team_members
+        # Entry points explicitly select test registration independently of worker tools.
+        # Preserve direct callers of the original V1 PeerRPC constructor.
+        if register_v1_roots is None:
+            register_v1_roots = team_presets is V1_PRESETS
+        self.register_v1_roots = team_members and host_mode is None and register_v1_roots is True
         self.inherit_permissions = inherit_permissions or host_mode is not None
         self.host_mode = host_mode
         self.host_permissions = None
@@ -518,7 +524,13 @@ class PeerRPC:
             text = "Workspace access is available only during a managed peer turn"
         else:
             try:
-                text = handle(params["tool"], params["arguments"], self.workspace)
+                if params["tool"] == "review_read":
+                    batch = getattr(self, "review_batch", None)
+                    if batch is None:
+                        raise ValueError("No proposal batch is under review")
+                    text = batch.read(params["arguments"])
+                else:
+                    text = handle(params["tool"], params["arguments"], self.workspace)
                 success = True
             except ValueError as exc:
                 text = str(exc)
@@ -645,7 +657,7 @@ class PeerRPC:
             or (expected is not None and expected != thread_id)
         ):
             raise PeerRPCError("Codex did not return the expected independent persistent root thread")
-        if created and self.team_members and os.environ.get("CODEX_TEAM_TEST_RUN"):
+        if created and self.register_v1_roots and os.environ.get("CODEX_TEAM_TEST_RUN"):
             from test_cleanup import record_created
 
             record_created(self.cwd, thread_id)
@@ -738,7 +750,7 @@ class PeerRPC:
             {
                 **self._permissions(selected, worker_override=profile),
                 "ephemeral": False,
-                "dynamicTools": SPEC,
+                "dynamicTools": [*SPEC, REVIEW_TOOL] if getattr(self, "review_enabled", False) else SPEC,
                 "multiAgentMode": self._agent_mode,
             },
             timeout=_THREAD_SETUP_TIMEOUT,

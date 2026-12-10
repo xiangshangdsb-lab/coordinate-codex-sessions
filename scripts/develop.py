@@ -9,11 +9,13 @@ import time
 from uuid import uuid4
 
 from auto import identifier, load, nonempty, run_lock, save_peer_evidence, write_json
-from develop_files import (as_text, baseline_read, cleanup_one, decode, edited, encode, install_one,
-                           local_name, rollback_one, sha, snapshot, transaction_scope, verify_after)
+import develop_files as files
+from develop_files import as_text, decode, edited, encode, install_one, local_name, sha, snapshot
+from file_transaction import settle_reviewed
 from peer_files import bind_workspace
 from peer_interaction import pending_requests
 from peer_rpc import MissingPeerAnswers, PeerRPC, PeerRPCError
+from review_context import REVIEW_INSTRUCTIONS, ReviewBatch
 from worker_models import V1_PRESETS, options
 
 
@@ -156,22 +158,6 @@ def author_prompt(plan, task, before, feedback, scratch):
                       "review_feedback": feedback, "scratch_directory": str(scratch)}, ensure_ascii=False))
 
 
-def adjacent_proposals(label, proposals):
-    """Include the other authors' candidate patches, with a bounded budget per author."""
-    others = {key: value for key, value in proposals.items() if key != label}
-    budget = 48000 // max(1, len(others))
-    context = {}
-    for key, candidate in others.items():
-        body = json.dumps(candidate, ensure_ascii=False)
-        if len(body) <= budget:
-            context[key] = candidate
-        else:
-            context[key] = {"summary": candidate["summary"][:1000],
-                            "paths": sorted({h["path"] for h in candidate["edits"]}),
-                            "partial_preview": body[:budget], "truncated": True}
-    return context
-
-
 def review_prompt(plan, task, proposal, adjacent, snapshot, scratch):
     return (
         "As a different independent root, verify the worker's proposal and own the verdict. "
@@ -179,8 +165,8 @@ def review_prompt(plan, task, proposal, adjacent, snapshot, scratch):
         "Use your private scratch directory for any written files or tests that modify files. "
         "Compare each replacement to the original. Check behavior, scope and shared contracts "
         "against the candidate snapshot and the neighbor proposals. "
-        "Withhold approval and name the missing evidence if a truncated proposal or another gap prevents verification. "
-        "Approve only when the static candidate resolves the goal. A satisfied result needs concrete project evidence. "
+        + REVIEW_INSTRUCTIONS
+        + "Approve only when the static candidate resolves the goal. A satisfied result needs concrete project evidence. "
         "For role=check, assess the independent contract or test oracle. The coordinator runs runtime tests. "
         "Return only approved and reason. In reason, give the basis for the verdict, actual assistant roles and "
         "observed handles if used, what you verified and any unresolved items. Include only confirmed links.\n"
@@ -201,6 +187,7 @@ def worker_title(project, task):
 
 
 def collaborate(rpc, plan, before, directory, deadline, result, *, project):
+    rpc.review_enabled = True
     tasks = plan["tasks"]
     ids = [task["id"] for task in tasks]
     roots = {}
@@ -229,6 +216,8 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
     by_id = {task["id"]: task for task in tasks}
     feedback, proposals, changes = {}, {}, {}
     for round_number in (1, 2):
+        # Reviews from an earlier round belong only to its archived candidate.
+        result.pop("evidence", None)
         pending = [label for label in ids if label not in proposals]
         prompts = {roots[label]: worker_title(project, by_id[label]) + "\n" + author_prompt(
                        plan, by_id[label], before, feedback.get(label, ""), scratch[label])
@@ -258,20 +247,25 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
         # Review the entire new candidate set, including unchanged proposals.
         updated = {rel: data for label in ids for rel, data in changes[label].items()}
         snapshot = review_snapshot(before, updated)
+        batch = ReviewBatch(proposals)
         prompts = {label: review_prompt(plan, by_id[label], proposals[label],
-                                        adjacent_proposals(label, proposals), snapshot,
+                                        batch.neighbors(label, by_id[label].get("read_files", ())), snapshot,
                                         scratch[ids[(i + 1) % len(ids)]])
                    for i, label in enumerate(ids)}
-        evidence = {}
+        evidence, verified = {}, {}
         pending_reviews = ids
         for _ in range(2):
             try:
-                verdicts = rpc.run_turns(
-                    {reviewers[label]: prompts[label] for label in pending_reviews},
-                    max(0, deadline - time.monotonic()), REVIEW)
+                with batch.expose(rpc):
+                    verdicts = rpc.run_turns(
+                        {reviewers[label]: prompts[label] for label in pending_reviews},
+                        max(0, deadline - time.monotonic()), REVIEW)
             except MissingPeerAnswers as exc:
                 verdicts = exc.replies
             except PeerRPCError as exc:
+                # This exception only contains the retry batch. Retain the
+                # already validated verdicts for this exact candidate as well.
+                exc.completed_replies.update(verified)
                 save_peer_evidence(directory, "reviews", round_number, exc)
                 raise
             malformed = {}
@@ -291,16 +285,18 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
                 except (ValueError, TypeError, RecursionError) as exc:
                     malformed[label] = str(exc)
                     continue
+                verified[reviewer] = verdicts[reviewer]
                 answer = proposals[label]
                 evidence[label] = {"summary": answer["summary"], "outcome": answer["outcome"],
                                    "review": reason, "round": round_number, "approved": verdict["approved"],
                                    "candidate_sha256": snapshot["candidate_sha256"]}
+            # Persist before asking any other reviewer to correct a missing answer.
+            evidence = {label: evidence[label] for label in ids if label in evidence}
+            result["evidence"] = evidence
+            write_json(directory / f"reviews-{round_number}.json", evidence)
             if not malformed:
                 break
             pending_reviews = list(malformed)
-        evidence = {label: evidence[label] for label in ids if label in evidence}
-        result["evidence"] = evidence
-        write_json(directory / f"reviews-{round_number}.json", evidence)
         if malformed:
             raise ValueError("Malformed review responses after retry: " + json.dumps(malformed, ensure_ascii=False))
         for label, row in evidence.items():
@@ -323,18 +319,6 @@ def snapshot_fingerprints(baseline, changed):
     snapshot = {"baseline_sha256": baseline, "changed_sha256": changed}
     content = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return {**snapshot, "candidate_sha256": sha(content)}
-
-
-def check_baseline(root, baseline, message):
-    for rel, fingerprint in baseline.items():
-        if sha(baseline_read(root, rel)) != fingerprint:
-            raise ValueError(f"{message}: {rel}")
-
-
-def settle(root, directory, journal):
-    state_file = directory / "transaction.json"
-    with transaction_scope(root, journal, lambda: write_json(state_file, journal)):
-        settle_files(root, directory, state_file, journal)
 
 
 def check_approvals(directory, journal):
@@ -360,55 +344,9 @@ def check_approvals(directory, journal):
             raise ValueError(f"The independent approval does not match the current candidate: {worker['task']}")
 
 
-def settle_files(root, directory, state_file, journal):
-    changes = journal["changes"]
-    changed_paths = {change["path"] for change in changes}
-    baseline_only = {rel: fingerprint for rel, fingerprint in journal["baseline"].items()
-                     if rel not in changed_paths}
-    if journal["phase"] == "reviewed":
-        check_approvals(directory, journal)
-        check_baseline(root, journal["baseline"], "Changed since dispatch")
-        journal["phase"] = "applying"
-        write_json(state_file, journal)
-    if journal["phase"] == "applying":
-        try:
-            check_approvals(directory, journal)
-            check_baseline(root, baseline_only, "Changed since dispatch")
-            for i, change in enumerate(changes):
-                if i >= journal["attempted"]:
-                    journal["attempted"] = i + 1
-                    write_json(state_file, journal)
-                install_one(root, change["path"], decode(change["before"]), decode(change["after"]), change["nonce"])
-            for change in changes:
-                verify_after(root, change)
-            check_baseline(root, baseline_only, "Subsequent concurrent change in assigned file")
-            journal["phase"] = "committed"
-            write_json(state_file, journal)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            journal.update(phase="rolling_back", error=str(exc))
-            write_json(state_file, journal)
-    if journal["phase"] == "rolling_back":
-        errors = []
-        for change in reversed(changes[:journal["attempted"]]):
-            try:
-                rollback_one(root, change)
-            except (OSError, ValueError) as exc:
-                errors.append(str(exc))
-        if errors:
-            raise ValueError("Concurrent changes or filesystem errors prevented rollback: " + " | ".join(errors))
-        journal["phase"] = "rolled_back"
-        write_json(state_file, journal)
-    if journal["phase"] != "committed":
-        raise ValueError(f"Edits were rolled back: {journal.get('error', 'incomplete transaction')}")
-    check_approvals(directory, journal)
-    for change in changes:
-        verify_after(root, change)
-    check_baseline(root, baseline_only, "Committed file has since changed")
-    for change in changes:
-        cleanup_one(root, change)
-    for change in changes:
-        verify_after(root, change)
-    check_baseline(root, baseline_only, "Committed file has since changed")
+def settle(root, directory, journal):
+    settle_reviewed(root, directory, journal, files=files, install=install_one,
+                    check_approvals=check_approvals, write_json=write_json)
 
 
 def run(args, root, directory, result):
@@ -435,7 +373,7 @@ def run(args, root, directory, result):
         profile = dict(plan["profile"])
         profile.update({k: getattr(args, k) for k in ("model", "effort", "difficulty") if getattr(args, k, None)})
         with PeerRPC(root, codex=args.codex, worker_profile=profile, deadline=deadline,
-                     team_members=True, workspace=workspace, inherit_permissions=True,
+                     team_members=True, workspace=workspace, inherit_permissions=True, register_v1_roots=True,
                      interaction_dir=directory / "interactions") as rpc:
             try:
                 updated = collaborate(rpc, plan, before, directory, deadline, result, project=root.name or root.anchor)
