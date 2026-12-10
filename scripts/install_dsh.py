@@ -18,6 +18,10 @@ NAME = "coordinate-codex-sessions"
 BEGIN = "# BEGIN coordinate-codex-sessions native tool"
 END = "# END coordinate-codex-sessions native tool"
 MANIFEST = ".dsh-install.json"
+V1_ONLY = {"scripts/develop.py", "scripts/install_codex.py"}
+NATIVE = "integrations/dsh/native.yml"
+# During a headless-only upgrade the desktop may still use an earlier overlay.
+DESKTOP_BASELINE = "@desktop-overlay"
 
 
 def codex_executable(explicit=None):
@@ -51,7 +55,7 @@ def overlay(skill, modules, codex):
             f"      name: {edit_routing}\n")
 
 
-def merge_profile(data, addition):
+def merge_profile(data, addition, previous_hash=None):
     """Replace only our delimited top-level additive Cordis patch, retaining user bytes elsewhere."""
     bom = b"\xef\xbb\xbf" if data.startswith(b"\xef\xbb\xbf") else b""
     original = data[len(bom):].decode("utf-8")
@@ -60,7 +64,7 @@ def merge_profile(data, addition):
         return (BEGIN + "\n" + addition + END + "\n").replace("\n", newline)
     if original.count(BEGIN) != original.count(END) or original.count(BEGIN) > 1:
         raise ValueError("Unbalanced DSH profile markers. Restore the existing profile before installing.")
-    pattern = rf"(?ms)^{re.escape(BEGIN)}\r?\n.*?^{re.escape(END)}(?:\r?\n|$)"
+    pattern = rf"(?ms)^{re.escape(BEGIN)}\r?\n(.*?)^{re.escape(END)}(?:\r?\n|$)"
     outside = re.sub(pattern, "", original)
     owned_ids = ("tool-coordinate-codex-sessions", "coordinate-codex-project-routing",
                  "coordinate-codex-edit-routing")
@@ -68,18 +72,29 @@ def merge_profile(data, addition):
         if re.search(rf"""(?m)^[ \t]*-[ \t]+id:[ \t]*(['"]?){re.escape(name)}\1[ \t]*(?:\#.*)?\r?$""", outside):
             raise ValueError(f"The DSH profile already defines {name} outside the managed block.")
     if BEGIN in original:
+        match = re.search(pattern, original)
+        if match and previous_hash:
+            body = match.group(1).replace("\r\n", "\n")
+            if body != addition and hashlib.sha256(body.encode()).hexdigest() != previous_hash:
+                raise ValueError("Locally edited DSH desktop block. Preserve your changes before updating.")
         patched, count = re.subn(pattern, lambda _: block(), original)
         if count != 1:
             raise ValueError("Could not identify the existing managed DSH profile block.")
     else:
         lines = original.splitlines(keepends=True)
-        content = [i for i, line in enumerate(lines) if line.strip() and not line.lstrip().startswith("#")
-                   and line.strip() not in ("---", "...")]
-        if len(content) == 1 and lines[content[0]].strip() == "[]":
-            lines.pop(content[0])
+        markers = {}
+        for i, line in enumerate(lines):
+            marker = re.fullmatch(r"(---|\.\.\.)(?:[ \t]+(?:#.*)?)?", line.rstrip("\r\n"))
+            if marker:
+                markers[i] = marker.group(1)
+        content = [i for i, line in enumerate(lines) if i not in markers and line.strip()
+                   and not line.lstrip().startswith("#")]
+        end = next((i for i, mark in markers.items() if mark == "..."), len(lines))
+        if len(content) == 1 and re.fullmatch(r"\[\](?:[ \t]+#.*)?", lines[content[0]].strip()):
+            line = lines[content[0]]
+            lines[content[0]] = line.replace("[]", "", 1) if "#" in line else ""
         elif content and not lines[content[0]].startswith("- "):
             raise ValueError("Expected a block-style Cordis patch list. Use --headless-only for this custom profile.")
-        end = next((i for i, line in enumerate(lines) if line.strip() == "..."), len(lines))
         prefix = "".join(lines[:end])
         if prefix and not prefix.endswith(("\n", "\r")):
             prefix += newline
@@ -100,17 +115,24 @@ def install(home, headless_only=False, codex=None):
     manifest = skill / MANIFEST
     original_manifest = preflight(workspace, manifest)
     prior = json.loads(original_manifest.data) if original_manifest else {}
+    if not isinstance(prior, dict):
+        raise ValueError(f"Invalid DSH install manifest: {manifest}")
     if original_manifest is None and any(entry.is_symlink() or not entry.is_dir() for entry in skill.rglob("*")):
         raise ValueError(f"Existing unmanaged DSH skill at {skill}. Move it to a backup before installing.")
     files = {"SKILL.md": (ROOT / "references/dsh-skill.md").read_bytes()}
     for subdir, glob in (("scripts", "*.py"), ("references", "*.md"),
                          ("references", "*.yml"), ("integrations/dsh", "*.cjs")):
         for source in sorted((ROOT / subdir).glob(glob)):
-            files[source.relative_to(ROOT).as_posix()] = source.read_bytes()
-    for required in ("scripts/dsh_bridge.py", "scripts/dsh_work.py", "scripts/dsh_check.py", "scripts/peer_interaction.py",
-                     "scripts/peer_permissions.py", "scripts/file_transaction.py", "scripts/review_context.py",
-                     "integrations/dsh/index.cjs",
-                     "integrations/dsh/project-routing.cjs", "integrations/dsh/edit-routing.cjs"):
+            rel = source.relative_to(ROOT).as_posix()
+            if rel not in V1_ONLY:
+                files[rel] = source.read_bytes()
+    runtime = ("auto", "auto_run", "board", "develop_files", "dsh_bridge", "dsh_work", "dsh_work_files",
+               "dsh_check", "dsh_headless", "file_transaction", "install_dsh", "install_files", "notify",
+               "peer_files", "peer_interaction", "peer_permissions", "peer_rpc", "review_context",
+               "test_cleanup", "test_session_store", "worker_models")
+    for required in (*(f"scripts/{name}.py" for name in runtime), "references/dsh-account.yml",
+                     "integrations/dsh/index.cjs", "integrations/dsh/project-routing.cjs",
+                     "integrations/dsh/edit-routing.cjs"):
         if required not in files:
             raise ValueError(f"Skill source is incomplete: {required} is missing.")
     # An already running Desktop can keep the CommonJS module for a fixed path.
@@ -123,7 +145,7 @@ def install(home, headless_only=False, codex=None):
         files[rel] = data
         modules.append(rel)
     generated = overlay(skill, modules, codex)
-    files["integrations/dsh/native.yml"] = generated.encode("utf-8")
+    files[NATIVE] = generated.encode("utf-8")
     hashes = {rel: hashlib.sha256(data).hexdigest() for rel, data in files.items()}
     changes = []
     for rel, data in files.items():
@@ -137,22 +159,30 @@ def install(home, headless_only=False, codex=None):
     profile = home / "profiles" / "desktop" / "cordis.patch.yml"
     original_profile = preflight(workspace, profile)
     original = original_profile.data if original_profile else b""
-    updated = original if headless_only else merge_profile(original, generated)
+    old_overlay = prior.get(DESKTOP_BASELINE, prior.get(NATIVE))
+    updated = original if headless_only else merge_profile(original, generated, old_overlay)
+    if headless_only and old_overlay and old_overlay != hashes[NATIVE] and BEGIN.encode() in original:
+        hashes[DESKTOP_BASELINE] = old_overlay
     if updated != original:
         changes.append((profile, original_profile, updated))
     for rel, old_hash in prior.items():
-        if (rel not in files and re.fullmatch(r"integrations/dsh/(?:index|project-routing|edit-routing)\.[0-9a-f]{16}\.cjs", rel)
-                and Path(rel).name.encode() not in updated):
-            stale = skill / rel
-            if stale.is_file() and not stale.is_symlink():
-                old = preflight(workspace, stale)
-                if old is not None and hashlib.sha256(old.data).hexdigest() == old_hash:
-                    changes.append((stale, old, None))
+        alias = re.fullmatch(r"integrations/dsh/(?:index|project-routing|edit-routing)\.[0-9a-f]{16}\.cjs", rel)
+        if rel in files or not (alias or rel in V1_ONLY):
+            continue
+        if Path(rel).name.encode() in updated:
+            # Keep tracking the alias until Desktop has switched away from it.
+            hashes[rel] = old_hash
+            continue
+        stale = skill / rel
+        if stale.is_file() and not stale.is_symlink():
+            old = preflight(workspace, stale)
+            if old is not None and hashlib.sha256(old.data).hexdigest() == old_hash:
+                changes.append((stale, old, None))
     updated_manifest = json.dumps(hashes, indent=2).encode("utf-8")
     if original_manifest is None or updated_manifest != original_manifest.data:
         changes.append((manifest, original_manifest, updated_manifest))
     commit(workspace, pending, changes)
-    return {"skill": str(skill), "codex": codex, "native_overlay": str(skill / "integrations/dsh/native.yml"),
+    return {"skill": str(skill), "codex": codex, "native_overlay": str(skill / NATIVE),
             "desktop_profile": str(profile) if not headless_only else None}
 
 

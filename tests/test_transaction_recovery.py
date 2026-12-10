@@ -13,6 +13,12 @@ import dsh_work
 
 class ColdResume(unittest.TestCase):
     def test_later_conflict_preserves_first_backup_in_both_editions(self):
+        self.check_conflict("project")
+
+    def test_later_edit_to_detached_original_preserves_all_backups(self):
+        self.check_conflict("backup")
+
+    def check_conflict(self, conflict):
         for driver in (develop, dsh_work):
             with self.subTest(driver=driver.__name__), tempfile.TemporaryDirectory() as tmp:
                 project = Path(tmp) / "project"
@@ -38,8 +44,13 @@ class ColdResume(unittest.TestCase):
                     driver.settle(project, record, journal)
                 backups = set(project.glob("*.original"))
                 self.assertEqual(len(backups), 2)
-                (project / "last.txt").write_bytes(b"new local work")
-                with self.assertRaisesRegex(ValueError, "last.txt"):
+                target = project / "last.txt"
+                if conflict == "backup":
+                    # A file open in an editor can still refer to the detached original.
+                    token = journal["changes"][-1]["nonce"]
+                    target, = project.glob(f"*{token}.original")
+                target.write_bytes(b"new local work")
+                with self.assertRaisesRegex(ValueError, "last.txt|backup"):
                     driver.settle(project, record, driver.load(record / "transaction.json"))
-                self.assertEqual((project / "last.txt").read_bytes(), b"new local work")
+                self.assertEqual(target.read_bytes(), b"new local work")
                 self.assertEqual(set(project.glob("*.original")), backups)

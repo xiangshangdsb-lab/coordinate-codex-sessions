@@ -1,5 +1,38 @@
 # 更新记录
 
+## 2026-12-10 · Codex Team v1.5.4 与 DSH-Codex Task v2.2.4
+
+| 版本 | 安装包 | SHA-256 |
+| --- | --- | --- |
+| Codex Team v1.5.4 | [codex-team.zip](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v1.5.4/codex-team.zip) | `2bcd3b490662b1d110244b31deeff192ddce3a16a6a36edff44fd4ab7f10d517` |
+| DSH-Codex Task v2.2.4 | [dsh-codex-task.zip](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v2.2.4/dsh-codex-task.zip) | `9ee8893c06f92604b5f37b7844ca4f04fc997c644ecab920aafc994185d38411` |
+
+升级时先备份自己改过的安装文件。将新包解压至已安装目录之外，运行对应的 `python -X utf8 scripts/install_codex.py` 或 `python -X utf8 scripts/install_dsh.py`。更新后请开启新聊天。旧版安装包和旧运行记录继续保留。
+
+### 调研与交叉复核
+
+- **报告与任务板一致**。连续被退回的最后一稿不会再显示为“采纳”。退回理由可以追溯，纠正成功的格式错误只保留在历史中。
+- **中断与续跑**。同批有失败回合时，冷恢复可收回已完成的其他答复。终止批次不会通过重派补齐。汇总中断时保留已落盘的逐项报告路径。仅重试汇总时，按组员和根会话保留原模型及权限记录。
+- **Codex Team**。每位作者至多提交两次。一人漏答不会消耗别人的修订机会。候选变化后重新核对整组，复核记录必须属于同一轮。
+- **DSH-Codex Task**。调研汇总重试期间按原编号可查看运行状态。父子任务退出后，按原计划、任务板、组员、结论和报告核对完成状态。形似命令行选项的调研目标按原文处理。写回或恢复时核对独立复核意见，同一轮整批候选哈希只需计算一次。
+
+### 文件写回及安装
+
+- 两版在清理第一个备份前会检查全部可见结果和已分离的原文件，遇到编辑器继续写入旧文件时保留未清理的备份和用户修改。
+- V1 用户清空优先配置中的自定义内容后，生成的分工块本身不会再遮住主配置。
+- V2 统一源码与 ZIP 的运行模块，补齐缺包检查。仅清理旧清单中可核对且内容未变的 V1 专用脚本。无界面升级保留桌面仍在使用的插件，切回桌面后再清理。
+- V2 保留 YAML 文档标记旁的注释。若已登记的桌面托管块被手动修改，安装器停止并提示先保留修改。
+
+### 如何核验
+
+相对 [080de1a](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/commit/080de1a2314341f0c7ff1b4ee7e8e626f46ae907) 新增 17 项 Python 回归。Linux 离线复测的源码结果为 250 项 Python 和 9 项 Node.js 通过，第二版独立解压后 87 项 Python 和 9 项 Node.js 通过。两组各跳过同一项 Windows 专用测试。原审查包 20 项全部通过。两版均验证全新安装、从上一版升级、重复安装、入口用法和本地修改保护。
+
+[Windows 与 Linux 检查记录](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/actions/workflows/verify.yml) 分别列出每次提交的结果。测试使用临时目录、模拟工作会话和本地子进程。没有调用已登录的模型服务或清理真实桌面会话。
+
+### 维护者发布流程
+
+运行 `python -B tools/publish_releases.py` 可离线核对计划发布的 ZIP、校验值及安装入口。普通推送只做检查。维护者确认发布清单后，在推往 `main` 的最后一条提交信息中显式加入 `[publish-packages]`，两个系统的检查通过后才会创建缺少的版本标签和 GitHub Release。发布脚本核对目标提交并重新下载附件验证 SHA-256，遇到冲突时保留已有标签和附件。后续版本应先更新脚本中的发布清单及构建工具中的版本号。
+
 ## 2026-12-10 · Codex Team v1.5.3 与 DSH-Codex Task v2.2.3
 
 ### 下载与升级

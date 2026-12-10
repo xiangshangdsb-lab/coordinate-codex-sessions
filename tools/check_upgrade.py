@@ -8,11 +8,13 @@ import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
+from build_release import V1, V2
+
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.5.2", "v1.5.3"),
-    ("dsh-codex-task", "v2.2.2", "v2.2.3"),
+    ("codex-team", "v1.5.3", V1),
+    ("dsh-codex-task", "v2.2.3", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
 NOTES = "\ufeff# 自定义说明  \r\n".encode()

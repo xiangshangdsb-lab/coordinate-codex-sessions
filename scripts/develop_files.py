@@ -312,12 +312,16 @@ def _approved_result(directory, entries, name, stage, change, binding, journal):
 
 
 def verify_after(root, change):
-    with _bound_parent(root, change["path"]) as (directory, name, binding, journal, _save):
-        names = _parts(name, change["nonce"])
-        _approved_result(directory, _entries(directory, names), name, names[2], change, binding, journal)
+    _verify_and_cleanup(root, change, remove=False)
 
 
 def cleanup_one(root, change):
+    _verify_and_cleanup(root, change, remove=True)
+
+
+def _verify_and_cleanup(root, change, *, remove):
+    # The last detached original may still be open in an editor. Check all
+    # backups as well as the visible candidates during the batch preflight.
     with _bound_parent(root, change["path"]) as (directory, name, binding, journal, _save):
         nonce = change["nonce"]
         names = _parts(name, nonce)
@@ -331,8 +335,9 @@ def cleanup_one(root, change):
         _owned_backup(directory, backup, entries[backup], original, before, legacy=binding is None)
         if entries[backup] is not None and _data(directory, backup) != before:
             raise ValueError(f"Concurrent edits retained in backup {directory.path / backup}")
-        _remove(directory, backup, entries[backup])
-        _remove(directory, stage, entries[stage])
+        if remove:
+            _remove(directory, backup, entries[backup])
+            _remove(directory, stage, entries[stage])
 
 
 def rollback_one(root, change):

@@ -709,6 +709,32 @@ class Run:
         self.running_since.pop(job["id"], None)
         return "handled"
 
+    def recover_terminal_siblings(self):
+        """A second interruption may have separated a failed turn from a saved sibling."""
+        with transaction(self.db, write=False) as conn:
+            if board.project(conn)["state"] != "active":
+                return []
+            pending = self.pending(conn)
+            peers = {row["alias"]: row["thread_id"] for row in conn.execute("SELECT alias, thread_id FROM participants")}
+        errors = []
+        for job in pending:
+            # A terminal batch may only collect existing evidence. Never revive
+            # a missing worker, resend a prompt, or start a later stage.
+            if job["state"] == "buffered":
+                self.apply(job, job["output"], job["error"])
+            elif job["state"] == "sent":
+                actor = job["actor"]
+                thread = peers[actor]
+                try:
+                    if self.rpc_call("resume_root", thread, **self.peer_options[actor]) != thread:
+                        raise TransportFault("Resume returned a different root chat ID")
+                    status = self.reconcile_turn(job, thread)
+                    if status in ("running", "missing"):
+                        errors.append(f"{actor}: {status}")
+                except (TimeoutError, TransportFault) as error:
+                    errors.append(f"{actor}: {error}")
+        return errors
+
     def dispatch(self, pending, peers):
         if len({job["actor"] for job in pending}) != len(pending):
             raise AutoRunError("A peer already has a pending dispatch")
@@ -839,17 +865,21 @@ class Run:
             for route in snapshot["tasks"]:
                 matching = [job for job in rows if job["task_id"] == route["id"] and job["attempt"] == route["attempt"]]
                 applied = {job["stage"]: json.loads(job["output"]) for job in matching if job["state"] == "applied"}
-                route["submission"] = applied.get("work")
+                # A formal revision can exhaust the round budget before the
+                # next claim. Keep the rejected draft in the board history only.
+                route["submission"] = applied.get("work") if route["state"] in ("review", "accepted") else None
                 if route["submission"] is None:
                     # The manual board retains prior revision feedback across
                     # claims. Do not present it as the new attempt's evidence.
                     route.update(result=None, evidence=None, reviewer=None, review_note=None)
                 route["disposition"] = route_disposition(route["submission"])
-                route["review"] = applied.get("review")
-                route["late_review"] = applied.get("recheck")
+                route["review"] = applied.get("review") if route["submission"] else None
+                route["late_review"] = applied.get("recheck") if route["submission"] else None
                 current_review = route["late_review"] or route["review"]
                 route["checks"] = current_review["checks"] if current_review else []
-                route["last_dispatch_error"] = next((job["error"] for job in reversed(matching) if job["error"]), None)
+                # Earlier invalid outputs remain in the dispatch log after a
+                # successful correction. They are no longer outstanding errors.
+                route["last_dispatch_error"] = matching[-1]["error"] if matching else None
                 route["review_rounds_exhausted"] = revisions[route["id"]] >= self.max_rounds
                 route["unresolved_handoffs"] = [item for item in unresolved if item["target_route"] == route["id"]]
             discussion = [{
@@ -871,6 +901,10 @@ class Run:
         self.setup()
         failure = self.terminal_turn_error()
         if failure:
+            pending = self.recover_terminal_siblings()
+            failure = self.terminal_turn_error()
+            if pending:
+                failure += ". Unconfirmed sibling replies: " + " | ".join(pending)
             return self.report("peer_failed", failure)
         state = self.finish_if_ready()
         if state != "active":

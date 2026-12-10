@@ -5,9 +5,11 @@ from contextlib import ExitStack, redirect_stdout
 import io
 import json
 from pathlib import Path
+import sqlite3
 import sys
 
-from auto import load, nonempty, run_lock, write_json
+from auto import SUMMARY_SCHEMA, load, nonempty, report, run_lock, validate_shape, write_json
+from auto_run import Run, transaction
 from peer_interaction import pending_requests, respond
 from worker_models import options
 
@@ -21,6 +23,16 @@ def edit_receipt(record, child, result, code):
     else:
         record.pop("error", None)
         record["verification"] = "Run the requested project tests from DSH before final delivery."
+
+
+def research_receipt(record, result, result_path, report_path, failure=None):
+    record.update(status=result["status"], workers=result.get("peers", []),
+                  result_file=str(result_path), report_file=str(report_path))
+    if failure:
+        record.update(status="failed", error=failure[:4000])
+    else:
+        record.pop("error", None)
+        record.update(conclusion=result["synthesis"]["conclusion"], limits=result["synthesis"]["limits"])
 
 
 def start(root, directory, spec):
@@ -58,7 +70,7 @@ def start(root, directory, spec):
     else:
         from auto import main as research
         arguments = ["--workspace", str(root), "--runs-root", str(directory / "analysis"),
-                     "--peers", str(peers), "--goal", goal]
+                     "--peers", str(peers), "--goal=" + goal]
         if routes is not None:
             arguments += ["--routes", str(routes)]
         for key, value in profile.items():
@@ -69,12 +81,8 @@ def start(root, directory, spec):
         if code and not summary.get("result_file"):
             raise ValueError(summary.get("message") or summary["status"])
         result = load(Path(summary["result_file"]))
-        record.update(status=result["status"], workers=result.get("peers", []),
-                      result_file=summary["result_file"], report_file=summary["report_file"])
-        if code:
-            record.update(status="failed", error=(summary.get("message") or summary["status"])[:4000])
-        else:
-            record.update(conclusion=result["synthesis"]["conclusion"], limits=result["synthesis"]["limits"])
+        failure = (summary.get("message") or summary["status"]) if code else None
+        research_receipt(record, result, summary["result_file"], summary["report_file"], failure)
     write_json(directory / "receipt.json", record)
     return record
 
@@ -120,6 +128,53 @@ def reconcile_edit(root, directory, receipt):
     receipt.pop("error", None)
 
 
+def reconcile_research(root, directory, child, receipt):
+    """Recover a completed synthesis without starting workers or modifying the board."""
+    result_path, report_path = child / "result.json", child / "report.md"
+    if not result_path.is_file():
+        return
+    result = load(result_path)
+    if result["status"] != "completed":
+        return
+    request, plan = load(child / "request.json"), load(child / "plan.json")
+    run = Run(plan, child, None, timeout_seconds=0, max_rounds=2, poll_interval=1)
+    with transaction(run.db, write=False) as conn:
+        saved = conn.execute("SELECT fingerprint FROM automation WHERE id = 1").fetchone()
+        if (not saved or saved[0] != run.fingerprint
+                or not conn.execute("SELECT 1 FROM project WHERE state = 'finished'").fetchone()):
+            raise ValueError("The research board is unfinished or belongs to another plan")
+    recorded = run.report("finished", "")
+    summary = result["synthesis"]
+    validate_shape(summary, SUMMARY_SCHEMA)
+    nonempty(summary["conclusion"], "conclusion")
+    rendered = report(result).encode("utf-8")
+    if report_path.read_bytes() not in (rendered, rendered.replace(b"\n", b"\r\n")):
+        raise ValueError("Research report is out of date. Resume the child to refresh it")
+    if (request["cwd"] != str(root) or plan["cwd"] != str(root)
+            or request["goal"] != plan["goal"] or result["goal"] != plan["goal"]
+            or receipt.get("result_file", str(result_path)) != str(result_path)
+            or result["board"] != str(run.db)
+            or recorded["status"] != "completed" or recorded["routes"] != result["routes"]
+            or [(p["alias"], p["thread_id"]) for p in recorded["peers"]] !=
+               [(p["alias"], p["thread_id"]) for p in result["peers"]]
+            or {r["id"] for r in recorded["routes"] if r["state"] == "accepted"} != set(run.routes)
+            or {row["route"] for row in summary["basis"] if nonempty(row["finding"], "finding")} != set(run.routes)):
+        raise ValueError("The recovered research does not match the original request and approved routes")
+    updated = dict(receipt)
+    research_receipt(updated, result, result_path, report_path)
+    write_json(directory / "receipt.json", updated)
+    receipt.update(updated)
+    receipt.pop("error", None)
+
+
+def try_lock(stack, directory):
+    try:
+        stack.enter_context(run_lock(directory))
+    except ValueError:
+        return False
+    return True
+
+
 def status(root, directory):
     path = directory / "receipt.json"
     receipt = load(path)
@@ -127,21 +182,33 @@ def status(root, directory):
         raise ValueError("This receipt belongs to another workspace or run")
     child = directory / "work"
     # A completed child may be newer than the parent after a stop or a manual resume.
-    can_recover = receipt.get("mode") == "edit" and child.is_dir()
-    if receipt["status"] == "running" or (can_recover and receipt["status"] in {"failed", "interrupted"}):
+    recoverable = {"running", "failed", "interrupted"}
+    if receipt["status"] in recoverable:
         with ExitStack() as locks:
-            try:
-                locks.enter_context(run_lock(directory))
-                if can_recover:
-                    locks.enter_context(run_lock(child))
-            except ValueError:
-                pass  # A launcher is active. Do not publish an intermediate result.
-            else:
+            active = not try_lock(locks, directory)
+            has_child = False
+            if not active:
                 receipt = load(path)
-                if receipt["status"] in {"running", "failed", "interrupted"} and can_recover:
+                if receipt["status"] not in recoverable:
+                    return receipt
+                if receipt.get("mode") == "research":
+                    # The bridge creates exactly one run. Never guess between several results.
+                    children = [p.parent for p in (directory / "analysis").glob("*/request.json")]
+                    child = children[0] if len(children) == 1 else None
+                has_child = child is not None and child.is_dir()
+                active = has_child and not try_lock(locks, child)
+            if active:
+                # A manual resume can be newer than the stored failure.
+                receipt.update(status="running")
+                receipt.pop("error", None)
+            else:
+                if has_child:
                     try:
-                        reconcile_edit(root, directory, receipt)
-                    except (OSError, ValueError, KeyError, TypeError) as error:
+                        if receipt.get("mode") == "research":
+                            reconcile_research(root, directory, child, receipt)
+                        elif receipt.get("mode") == "edit":
+                            reconcile_edit(root, directory, receipt)
+                    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
                         receipt.update(status="interrupted", error=f"Could not verify recovered work: {error}")
                 if receipt["status"] == "running":
                     receipt.update(status="interrupted", error="The DSH bridge stopped before issuing a final receipt.")

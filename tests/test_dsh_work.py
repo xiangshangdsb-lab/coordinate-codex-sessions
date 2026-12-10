@@ -434,6 +434,17 @@ class Wave(unittest.TestCase):
         journal = work.load(directory / "transaction.json")
         self.assertIn("rules.cfg", journal["bindings"])
         self.assertEqual(journal["baseline"]["rules.cfg"], fs.sha(rules.read_bytes()))
+        # Every review in the same round covers one immutable combination.
+        with patch.object(work, "combination_hash", wraps=work.combination_hash) as hashed:
+            work.check_approvals(directory, journal)
+            self.assertEqual(hashed.call_count, 1)
+        # A different stored verdict invalidates the evidence for this round.
+        review_file = directory / "reviews-2.json"
+        original = work.load(review_file)
+        work.write_json(review_file, {**original, "b": {**original["b"], "approved": False}})
+        with self.assertRaisesRegex(ValueError, "review receipt"):
+            work.check_approvals(directory, journal)
+        work.write_json(review_file, original)
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(work.main([*args, "--resume"]), 0, output.getvalue())
         revised_batch = work.load(directory / "proposals-2.json")

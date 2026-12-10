@@ -27,6 +27,19 @@ class Installation(unittest.TestCase):
         self.skill = Path(install_codex.install(self.home, self.source)["skill"])
         self.manifest = self.skill / ".codex-v1-install.json"
 
+    def test_removing_last_user_preference_reactivates_primary_guidance(self):
+        override = self.home / "AGENTS.override.md"
+        override.write_bytes(b"# Local\r\n")
+        install_codex.install(self.home, self.source)
+        self.assertEqual(self.guide.read_bytes(), b"# First")
+        override.write_bytes(override.read_bytes().replace(b"# Local\r\n", b""))
+        result = install_codex.install(self.home, self.skill)
+        self.assertEqual(result["guidance"], str(self.guide))
+        self.assertFalse(override.read_bytes().strip())
+        self.assertIn(install_codex.BEGIN.encode(), self.guide.read_bytes())
+        install_codex.install(self.home, self.source, remove_routing=True)
+        self.assertEqual(self.guide.read_bytes(), b"# First")
+
     def test_I01_self_install_must_not_reclassify_local_edits(self):
         prior = self.manifest.read_bytes()
         notes = self.skill / "references" / "workflow.md"

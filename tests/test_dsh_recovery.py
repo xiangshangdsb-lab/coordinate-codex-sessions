@@ -15,6 +15,7 @@ from uuid import uuid4
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import auto
 import dsh_bridge as bridge
 import dsh_headless as headless
 import dsh_work as work
@@ -82,6 +83,91 @@ class WaveTests(unittest.TestCase):
 
     def inspect(self):
         return headless.inspect_runs(self.runs, self.workspace, self.session)[0]["status"]
+
+    def research_wave(self, goal="Compare invoice rules", *, retry=False):
+        self.run_dir.mkdir(parents=True)
+        stages = []
+
+        def turns(prompts, *, timeout, output_schema):
+            if output_schema == auto.PLAN_SCHEMA:
+                stage = "plan"
+                reply = {"acceptance": "Check", "routes": [{"id": "first", "question": "Which rule?",
+                         "acceptance": "Check", "depends": [], "deliverable": "Evidence"}]}
+            elif output_schema == auto.SUMMARY_SCHEMA:
+                stage = "summary"
+                reply = {"conclusion": "Use the new rule", "limits": [],
+                         "basis": [{"route": "first", "finding": "Confirmed"}]}
+                if retry and stages.count("summary") < 2:
+                    reply["basis"] = []
+            elif "verdict" in output_schema["properties"]:
+                stage = "review"
+                reply = {"verdict": "accept", "note": "Checked", "inputs_used": [],
+                         "checks": [{"check": "Rule", "status": "reasoned", "evidence": "Matched"}]}
+            else:
+                stage = "work"
+                reply = {"findings": "New rule", "disposition": "adopt", "handoffs": [], "inputs_used": [],
+                         "evidence": [{"reference": "Fixture", "observation": "New rule"}]}
+            stages.append(stage)
+            return dict.fromkeys(prompts, json.dumps(reply))
+
+        with patch("peer_rpc.PeerRPC") as host, redirect_stderr(io.StringIO()):
+            rpc = host.return_value.__enter__.return_value
+            rpc.start_root.side_effect = [str(uuid4()), *self.worker_ids]
+            rpc.find_turn.return_value = None
+            rpc.run_turns.side_effect = turns
+            rpc.profiles = rpc.permissions = {}
+            with run_lock(self.run_dir):
+                initial = bridge.start(self.workspace, self.run_dir, {"mode": "research", "goal": goal})
+            child = Path(initial["result_file"]).parent
+            self.assertEqual(load(child / "request.json")["goal"], goal)
+            if retry:
+                self.assertEqual(initial["status"], "failed")
+                self.assertEqual(load(child / "result.json")["status"], "synthesis_failed")
+                code, result = auto.main(["--resume", str(child), "--retry-synthesis"])
+                self.assertEqual((code, result["status"]), (0, "completed"))
+            self.assertEqual(stages, ["plan", "work", "review"] + ["summary"] * (3 if retry else 1))
+        return child
+
+    def test_research_accepts_option_like_literal_goals(self):
+        self.research_wave("--help")
+        self.assertEqual(self.inspect(), "completed")
+
+    def test_research_summary_retry_reaches_parent_and_headless_after_unlock(self):
+        child = self.research_wave(retry=True)
+        path = self.run_dir / "receipt.json"
+        for owner in (self.run_dir, child):
+            with run_lock(owner):
+                active = bridge.status(self.workspace, self.run_dir)
+                self.assertEqual(active["status"], "running")
+                self.assertNotIn("error", active)
+                self.assertEqual(load(path)["status"], "failed")
+        self.assertEqual(self.inspect(), "completed")
+        restored = load(path)
+        self.assertEqual(restored["conclusion"], "Use the new rule")
+        self.assertNotIn("error", restored)
+        self.assertEqual(bridge.status(self.workspace, self.run_dir), restored)
+
+    def test_research_recovery_requires_the_matching_board(self):
+        child = self.research_wave()
+        path = self.run_dir / "receipt.json"
+        auto.write_json(path, {"status": "running", "workspace": str(self.workspace), "mode": "research",
+                               "workers": [], "run_id": self.run_id})
+        result_path = child / "result.json"
+        result = load(result_path)
+        auto.write_json(result_path, {**result, "peers": list(reversed(result["peers"]))})
+        self.assertNotEqual(bridge.status(self.workspace, self.run_dir)["status"], "completed")
+        auto.write_json(result_path, result)
+        self.assertEqual(bridge.status(self.workspace, self.run_dir)["status"], "completed")
+
+    def test_research_never_claims_completion_with_an_older_pending_report(self):
+        child = self.research_wave(retry=True)
+        report = child / "report.md"
+        original = report.read_bytes()
+        report.write_text(auto.report({**load(child / "result.json"), "status": "synthesis_pending"}),
+                          encoding="utf-8")
+        self.assertNotEqual(bridge.status(self.workspace, self.run_dir)["status"], "completed")
+        report.write_bytes(original)
+        self.assertEqual(self.inspect(), "completed")
 
     def test_normal_wave_reaches_all_receipts(self):
         self.assertEqual(self.start_wave()["status"], "applied")

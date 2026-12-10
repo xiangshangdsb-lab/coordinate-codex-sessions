@@ -215,10 +215,20 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
     reviewers = {row["task"]: row["reviewer_thread_id"] for row in result["workers"]}
     by_id = {task["id"]: task for task in tasks}
     feedback, proposals, changes = {}, {}, {}
-    for round_number in (1, 2):
+    # An incomplete batch should not consume a sibling's chance to revise.
+    # After the initial batch each new round spends at least one retry.
+    attempts = dict.fromkeys(ids, 0)
+    round_number = 0
+    while True:
+        pending = [label for label in ids if label not in proposals]
+        exhausted = {label: feedback[label] for label in pending if attempts[label] >= 2}
+        if exhausted:
+            raise ValueError("Unresolved assignments: " + json.dumps(exhausted, ensure_ascii=False))
+        round_number += 1
         # Reviews from an earlier round belong only to its archived candidate.
         result.pop("evidence", None)
-        pending = [label for label in ids if label not in proposals]
+        for label in pending:
+            attempts[label] += 1
         prompts = {roots[label]: worker_title(project, by_id[label]) + "\n" + author_prompt(
                        plan, by_id[label], before, feedback.get(label, ""), scratch[label])
                    for label in pending}
@@ -305,9 +315,6 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
                 del proposals[label]
         if len(proposals) == len(tasks):
             return updated
-    raise ValueError("Unresolved assignments: " + json.dumps(
-        {label: feedback.get(label, "Missing independent approval") for label in ids if label not in proposals},
-        ensure_ascii=False))
 
 
 def review_snapshot(before, changes):
@@ -335,12 +342,16 @@ def check_approvals(directory, journal):
     roots = {worker["thread_id"] for worker in workers}
     if len(roots) != len(workers) or len(roots) < 2 or set(approvals) != {worker["task"] for worker in workers}:
         raise ValueError("The journal has no complete independent review receipt")
+    review_round = approvals[workers[0]["task"]]["round"]
+    if type(review_round) is not int or not 1 <= review_round <= len(workers) + 1:
+        raise ValueError("Invalid independent review round")
+    reviews = load(directory / f"reviews-{review_round}.json")
     for worker in workers:
         reviewer = worker["reviewer_thread_id"]
         row = approvals[worker["task"]]
         if (reviewer not in roots or reviewer == worker["thread_id"] or row["approved"] is not True
-                or row["candidate_sha256"] != candidate or row["round"] not in (1, 2)
-                or load(directory / f"reviews-{row['round']}.json")[worker["task"]] != row):
+                or row["candidate_sha256"] != candidate or row["round"] != review_round
+                or reviews[worker["task"]] != row):
             raise ValueError(f"The independent approval does not match the current candidate: {worker['task']}")
 
 

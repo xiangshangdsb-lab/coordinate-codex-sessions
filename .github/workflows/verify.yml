@@ -37,3 +37,25 @@ jobs:
       - name: Test installation and upgrades from published ZIPs
         if: runner.os == 'Linux'
         run: python -B tools/check_upgrade.py
+
+  publish:
+    name: Publish declared packages
+    needs: test
+    if: >-
+      github.event_name == 'push' &&
+      github.repository == 'xiangshangdsb-lab/coordinate-codex-sessions' &&
+      github.ref == 'refs/heads/main' &&
+      contains(github.event.head_commit.message, '[publish-packages]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate ZIPs, create missing releases and verify downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/publish_releases.py --publish

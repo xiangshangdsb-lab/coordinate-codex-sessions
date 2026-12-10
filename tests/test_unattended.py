@@ -128,6 +128,45 @@ class UnattendedWave(unittest.TestCase):
             self.assertEqual(verdict["review"], f"Approved by {row['reviewer_thread_id']}")
         self.assert_workspace(self.after, self.unchanged)
 
+    def test_author_retry_does_not_consume_another_authors_revision(self):
+        directory = self.base / "revision"
+        initially_missing = {self.owner_root: self.proposals[self.owner_root]}
+        correction = {self.peer_root: self.proposals[self.peer_root]}
+        rejected = {**self.approvals, self.peer_root: '{"approved":false,"reason":"Use a more specific edit"}'}
+        revised = json.loads(self.proposals[self.owner_root])
+        revised["edits"][0].update(before="original", after="reviewed")
+        revised["summary"] = "Only replace the first word"
+        with patch.object(work, "PeerRPC") as transport, redirect_stdout(io.StringIO()) as out, \
+                redirect_stderr(io.StringIO()):
+            rpc = transport.return_value.__enter__.return_value
+            rpc.start_root.side_effect = [self.owner_root, self.peer_root]
+            rpc.profiles = {}
+            rpc.run_turns.side_effect = [initially_missing, correction, rejected,
+                                        {self.owner_root: json.dumps(revised)}, self.approvals]
+            code = work.main(self.cli_args(directory, "--plan", str(self.plan)))
+        self.assert_applied(code, json.loads(out.getvalue()))
+        self.assertEqual([set(call.args[0]) for call in rpc.run_turns.call_args_list],
+                         [set(self.proposals), {self.peer_root}, set(self.approvals),
+                          {self.owner_root}, set(self.approvals)])
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(work.main(self.cli_args(directory, "--resume")), 0)
+
+    def test_exhausted_author_does_not_get_a_third_attempt(self):
+        directory = self.base / "exhausted"
+        refusal = {**self.approvals, self.peer_root: '{"approved":false,"reason":"Changes still missing"}'}
+        with patch.object(work, "PeerRPC") as transport, redirect_stdout(io.StringIO()) as out, \
+                redirect_stderr(io.StringIO()):
+            rpc = transport.return_value.__enter__.return_value
+            rpc.start_root.side_effect = [self.owner_root, self.peer_root]
+            rpc.profiles = {}
+            rpc.run_turns.side_effect = [{self.peer_root: self.proposals[self.peer_root]},
+                                        {self.owner_root: self.proposals[self.owner_root]}, refusal]
+            code = work.main(self.cli_args(directory, "--plan", str(self.plan)))
+        self.assertEqual(code, 1)
+        self.assertIn("Changes still missing", json.loads(out.getvalue())["error"])
+        self.assertEqual(rpc.run_turns.call_count, 3)
+        self.assert_workspace(self.before, self.unchanged)
+
     def test_malformed_review_retries_only_its_independent_root(self):
         for case, reviewer, raw in [
             ("array", self.peer_root, "[]"),

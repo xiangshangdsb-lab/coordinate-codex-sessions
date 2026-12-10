@@ -329,7 +329,7 @@ def report(result):
         if not submission:
             rejection = next((entry for entry in reversed(result.get("discussion", []))
                               if entry["route_id"] == item["id"] and entry["verdict"] == "revise"
-                              and entry["attempt"] < item.get("attempt", 0)), None)
+                              and entry["attempt"] <= item.get("attempt", 0)), None)
             if rejection:
                 rows.extend([f"**第 {rejection['attempt']} 版退回原因**　{rejection['note']}", ""])
         evidence = submission.get("evidence", [])
@@ -411,11 +411,15 @@ def save_result(directory, result):
     write_text(directory / "report.md", report(result))
 
 
-def execute(request, directory, paths, deadline, remaining, *, interaction_dir=None, retry_synthesis=False):
+def execute(request, directory, paths, deadline, remaining, *, interaction_dir=None, retry_synthesis=False,
+            prior_peers=()):
     from peer_rpc import PeerRPC, PeerRPCError
     from auto_run import run
     # Runs recorded before the opt-in used the isolated transport.
     team_members = request.get("team_members") is True
+    # A finished board does not reconnect every worker before synthesis.
+    # Retain observed metadata only when both participant and root still match.
+    observations = {(peer["alias"], peer["thread_id"]): peer for peer in prior_peers}
     for attempt in (1, 2):
         result = None
         transport = PeerRPC(Path(request["cwd"]), worker_profile=request.get("worker_profile"),
@@ -439,6 +443,12 @@ def execute(request, directory, paths, deadline, remaining, *, interaction_dir=N
                 write_json(directory / "progress.json", {"status": "running", **paths})
                 result = run(plan, directory, rpc, timeout_seconds=remaining(), name_roots=team_members)
                 for peer in result.get("peers", []):
+                    key = peer["alias"], peer["thread_id"]
+                    previous = observations.get(key, {})
+                    for field in ("profile", "host_permissions"):
+                        if field in previous:
+                            peer[field] = previous[field]
+                    observations[key] = peer
                     if peer["thread_id"] in rpc.profiles:
                         peer["profile"] = rpc.profiles[peer["thread_id"]]
                     if peer["thread_id"] in getattr(rpc, "permissions", {}):
@@ -537,6 +547,7 @@ def main(argv=None, *, team_members=False, interaction_dir=None, host_mode=None)
             paths = {"run_dir": str(directory), "result_file": str(result_path), "report_file": str(report_path)}
             retry_synthesis = args.retry_synthesis
             resume_synthesis = False
+            prior_peers = ()
             if retry_synthesis and not result_path.is_file():
                 raise ValueError("There is no failed synthesis to retry")
             if args.resume and result_path.exists():
@@ -553,6 +564,7 @@ def main(argv=None, *, team_members=False, interaction_dir=None, host_mode=None)
                 if result["status"] in ("synthesis_pending", "synthesis_failed"):
                     # A cold resume during an explicit retry keeps the same markers.
                     resume_synthesis = True
+                    prior_peers = result.get("peers", ())
                     retry_synthesis = retry_synthesis or result.get("synthesis_retry") is True
             try:
                 if resume_synthesis:
@@ -565,7 +577,7 @@ def main(argv=None, *, team_members=False, interaction_dir=None, host_mode=None)
                             raise ValueError("The original plan and finished task board are required for synthesis")
                 write_json(directory / "progress.json", {"status": "starting", **paths})
                 result = execute(request, directory, paths, deadline, remaining, interaction_dir=interaction_dir,
-                                 retry_synthesis=retry_synthesis)
+                                 retry_synthesis=retry_synthesis, prior_peers=prior_peers)
                 save_result(directory, result)
                 summary = {**paths, "status": result["status"], "message": result.get("message", ""),
                            "peers": result.get("peers", []), "historical": False}
@@ -574,6 +586,16 @@ def main(argv=None, *, team_members=False, interaction_dir=None, host_mode=None)
             except (Exception, KeyboardInterrupt) as error:
                 status = "interrupted" if isinstance(error, KeyboardInterrupt) else "error"
                 detail = {"status": status, "run_dir": str(directory), "message": str(error) or type(error).__name__}
+                # Keep the bridge and --status pointed at the reviewed routes
+                # if synthesis stops after the per-route report was published.
+                if result_path.is_file() and report_path.is_file():
+                    try:
+                        saved = load(result_path)
+                    except (OSError, ValueError):
+                        pass
+                    else:
+                        if isinstance(saved, dict) and saved.get("status") == "synthesis_pending":
+                            detail.update(paths)
                 write_json(directory / "progress.json", detail)
                 return 1, detail
     except (ValueError, OSError, KeyError, TypeError) as error:

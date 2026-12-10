@@ -134,7 +134,10 @@ def install(home, source=SOURCE, remove_routing=False):
     primary = home / "AGENTS.md"
     documents = {p: preflight(workspace, p) for p in (override, primary)}
     override_doc = documents[override]
-    active = override if override_doc and override_doc.data.decode("utf-8-sig").strip() else primary
+    # A user can clear the override while leaving our generated block in
+    # place. That block alone must not keep masking the primary guidance.
+    preferences = managed(override_doc.data, False, record.get("routing")) if override_doc else None
+    active = override if preferences and preferences.decode("utf-8-sig").strip() else primary
     # Respect a newly added override on reinstall; leave only one active routing block.
     for entry, old in documents.items():
         old_data = old.data if old else None

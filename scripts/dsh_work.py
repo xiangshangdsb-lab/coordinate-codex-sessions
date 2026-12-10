@@ -354,7 +354,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=Non
 
 def check_approvals(directory, journal):
     if "approvals" not in journal:
-        if "review_read_files" in journal or "review_workers" in journal:
+        if "review_read_files" in journal or "review_workers" in journal or "review_receipts" in journal:
             raise ValueError("The reviewed transaction is missing its independent approvals")
         return  # Older V2 journals retain the original recorded baseline checks.
     baseline = journal["baseline"]
@@ -373,6 +373,8 @@ def check_approvals(directory, journal):
     elif composition_recorded or journal["phase"] != "committed":
         raise ValueError("The transaction needs independent approval of the complete candidate combination")
     proposal_batches = {}
+    combinations = {}
+    receipts = {}
     verified = {}
     for label, record in journal["approvals"].items():
         author = people[label]["thread_id"]
@@ -388,10 +390,19 @@ def check_approvals(directory, journal):
         if round_number not in proposal_batches:
             proposal_batches[round_number] = load(directory / f"proposals-{round_number}.json")
         proposals = proposal_batches[round_number]
-        if read_files is not None and (set(proposals) != set(people)
-                                      or record.get("combination_sha256") != combination_hash(
-                                          proposals, baseline, expected, read_files)):
-            raise ValueError(f"Independent review does not match the complete candidate combination: {label}")
+        if read_files is not None:
+            if round_number not in combinations:
+                combinations[round_number] = combination_hash(proposals, baseline, expected, read_files)
+                # New journals always require the original independent verdict.
+                # Older releases may have kept only the approvals in the journal.
+                path = directory / f"reviews-{round_number}.json"
+                if journal.get("review_receipts") or path.exists():
+                    receipts[round_number] = load(path)
+            if round_number in receipts and (not isinstance(receipts[round_number], dict)
+                                              or receipts[round_number].get(label) != record):
+                raise ValueError(f"Independent review receipt does not match the transaction: {label}")
+            if set(proposals) != set(people) or record.get("combination_sha256") != combinations[round_number]:
+                raise ValueError(f"Independent review does not match the complete candidate combination: {label}")
         candidate = {"proposal": proposals[label], "baseline_sha256": baseline, "after_sha256": record["after_sha256"]}
         if (record["candidate_sha256"] != fingerprint(candidate)
                 or set(verified).intersection(record["after_sha256"])):
@@ -438,7 +449,7 @@ def run(args, root, directory, result, *, interaction_dir=None, host_mode=None):
         journal = {"phase": "reviewed", "attempted": 0, "workspace": str(root),
                    "baseline": {rel: sha(data) for rel, data in before.items()}, "bindings": bindings,
                    "workspace_identity": workspace.root,
-                   "approvals": result["evidence"],
+                   "approvals": result["evidence"], "review_receipts": True,
                    "review_read_files": result["review_read_files"],
                    "review_workers": {worker["task"]: worker for worker in result["workers"]},
                    "changes": [{"path": rel, "before": encode(before[rel]), "after": encode(data),

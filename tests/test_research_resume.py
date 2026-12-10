@@ -186,6 +186,59 @@ class ResearchFlow(unittest.TestCase):
             "Expected only the approved revision at dispatch (database state/version, prompt state/version)",
         )
 
+    def test_recovery_after_recording_failed_peer_still_reads_completed_sibling(self):
+        plan = self.plan(route("first", assignee="a"), route("second", assignee="b"))
+        host = InterruptedBatch(lambda item: work(item["context"], findings="Completed sibling"))
+        with self.assertRaises(KeyboardInterrupt):
+            run(plan, self.directory, host, timeout_seconds=30)
+        original = Run.mark_failed_turn
+
+        def interrupted_after_failure(runner, job, diagnosis):
+            original(runner, job, diagnosis)
+            raise KeyboardInterrupt
+
+        with patch.object(Run, "mark_failed_turn", interrupted_after_failure), self.assertRaises(KeyboardInterrupt):
+            run(plan, self.directory, host, timeout_seconds=30)
+        recovered = Host(lambda item: self.fail("No work should be relaunched after a terminal failure"))
+        recovered.turns.update(host.turns)
+        result = run(plan, self.directory, recovered, timeout_seconds=30)
+        self.assertEqual(result["status"], "peer_failed")
+        self.assertEqual(result["routes"][1]["result"], "Completed sibling")
+        self.assertEqual(len(host.prompts), 2)
+
+    def test_exhausted_revisions_leave_only_the_rejection_in_the_report(self):
+        def answer(data):
+            ctx = data["context"]
+            if "submission" in ctx:
+                return review(ctx, verdict="revise", note="Evidence does not support adoption")
+            return work(ctx, findings="Adopt the failed proposal")
+
+        result = run(self.plan(route("target")), self.directory, Host(answer), timeout_seconds=30)
+        self.assertEqual(result["status"], "blocked")
+        row = result["routes"][0]
+        self.assertTrue(row["review_rounds_exhausted"])
+        self.assertEqual(len(result["discussion"]), 2)
+        self.assertIn("Evidence does not support adoption", auto.report(result))
+        self.assertNotIn("Adopt the failed proposal", auto.report(result))
+        self.assertEqual(row["disposition"], "unknown")
+        self.assertIsNone(row["submission"])
+        self.assertIsNone(row["result"])
+
+    def test_successful_correction_retires_initial_dispatch_error(self):
+        def answer(data):
+            ctx = data["context"]
+            if not ctx.get("previous_error"):
+                return {}
+            return review(ctx) if "submission" in ctx else work(ctx)
+
+        result = run(self.plan(route("target")), self.directory, Host(answer), timeout_seconds=30)
+        self.assertEqual(result["status"], "completed")
+        self.assertIsNone(result["routes"][0]["last_dispatch_error"])
+        self.assertNotIn("missing or unexpected fields", auto.report(result))
+        with closing(board.connect(self.directory / "board.sqlite3", "ro")) as conn:
+            failures = conn.execute("SELECT COUNT(*) FROM dispatches WHERE state='rejected'").fetchone()[0]
+        self.assertEqual(failures, 2)
+
     def test_R03_failed_revision_does_not_publish_rejected_body_as_current(self):
         rejected = "Superseded finding from the rejected first attempt"
 
@@ -274,6 +327,17 @@ class SynthesisRecovery(unittest.TestCase):
         self.assertEqual(result["status"], "synthesis_failed")
         self.assertEqual(result["routes"][0]["state"], "accepted")
 
+    def test_summary_retry_retains_cold_peer_metadata(self):
+        original = auto.load(self.directory / "result.json")
+        for peer in original["peers"]:
+            peer["profile"] = {"model": "fixture", "effort": "medium"}
+            peer["host_permissions"] = {"observed": peer["alias"]}
+        auto.write_json(self.directory / "result.json", original)
+        self.host.answer = self.valid_summary
+        self.assertEqual(auto.main(self.retry)[0], 0)
+        new = auto.load(self.directory / "result.json")
+        self.assertEqual(new["peers"], original["peers"])
+
     def test_explicit_summary_retry_has_one_extra_round(self):
         code, summary = auto.main(self.retry)
         self.assertEqual((code, summary["status"]), (1, "synthesis_failed"))
@@ -300,7 +364,13 @@ class SynthesisRecovery(unittest.TestCase):
             raise KeyboardInterrupt
 
         with patch.object(self.host, "run_turns", interrupt_after_commit):
-            self.assertEqual(auto.main(self.retry)[1]["status"], "interrupted")
+            code, summary = auto.main(self.retry)
+            self.assertEqual((code, summary["status"]), (1, "interrupted"))
+            self.assertEqual(summary.get("result_file"), str(self.directory / "result.json"))
+            self.assertEqual(summary.get("report_file"), str(self.directory / "report.md"))
+            self.assertEqual(auto.main(["--status", str(self.directory)])[1], {
+                **summary, "route_counts": {"accepted": 1},
+            })
         pending = auto.load(self.directory / "result.json")
         self.assertEqual(pending["status"], "synthesis_pending")
         self.assertTrue(pending["synthesis_retry"])

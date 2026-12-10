@@ -1,5 +1,6 @@
 """Regression checks for non-destructive installation into an existing DSH profile."""
 
+import shutil
 import tempfile
 import hashlib
 import json
@@ -20,8 +21,73 @@ def install(directory, **kwargs):
 
 
 class DshInstallTests(unittest.TestCase):
+    def test_managed_desktop_config_edit_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = install(directory)
+            profile = Path(result["desktop_profile"])
+            edited = profile.read_bytes().replace(b"      config:", b"      config:\n        # local note")
+            profile.write_bytes(edited)
+            with self.assertRaisesRegex(ValueError, "Locally edited"):
+                install(directory)
+            self.assertEqual(profile.read_bytes(), edited)
+
+    def test_headless_upgrade_preserves_desktop_until_full_upgrade(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "home"
+            source = Path(directory) / "source"
+            for item in ("references", "scripts", "integrations"):
+                shutil.copytree(install_dsh.ROOT / item, source / item)
+            with patch.object(install_dsh, "ROOT", source):
+                initial = install(home)
+                profile = Path(initial["desktop_profile"])
+                previous = profile.read_bytes()
+                engine = Path(initial["skill"]) / "integrations/dsh"
+                old, = engine.glob("index.*.cjs")
+                module = source / "integrations/dsh/index.cjs"
+                module.write_bytes(module.read_bytes() + b"\n// simulate next release\n")
+                install(home, headless_only=True)
+                self.assertEqual(profile.read_bytes(), previous)
+                self.assertTrue(old.exists())
+                install(home, headless_only=True)
+                install(home)
+                self.assertNotIn(old.name.encode(), profile.read_bytes())
+                self.assertFalse(old.exists())
+
+    def test_source_install_and_zip_use_the_same_runtime_modules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            skill = Path(install(home)["skill"])
+            scripts = ("scripts/develop.py", "scripts/install_codex.py")
+            for name in scripts:
+                self.assertFalse((skill / name).exists(), name)
+            # A previous source install also tracked V1-only files. Updated
+            # copies may be retired only if their installed bytes match.
+            manifest = skill / install_dsh.MANIFEST
+            previous = json.loads(manifest.read_bytes())
+            for name in scripts:
+                (skill / name).write_bytes(b"old")
+                previous[name] = hashlib.sha256(b"old").hexdigest()
+            (skill / scripts[1]).write_bytes(b"my notes")
+            manifest.write_bytes(json.dumps(previous).encode())
+            install(home)
+            self.assertFalse((skill / scripts[0]).exists())
+            self.assertEqual((skill / scripts[1]).read_bytes(), b"my notes")
+
+    def test_empty_yaml_with_trailing_comment_preserves_local_notes(self):
+        result = merge_profile(b"---\n[]  # intentionally empty\n... # end\n", "- insert: []\n")
+        self.assertIn(b"# intentionally empty\n", result)
+        self.assertTrue(result.endswith(b"... # end\n"))
+        self.assertEqual(merge_profile(result, "- insert: []\n"), result)
+
+    def test_yaml_document_end_comment_stays_last(self):
+        before = b"--- # local\r\n- id: prefs\r\n... # end of profile\r\n"
+        result = merge_profile(before, "- insert: []\n")
+        self.assertTrue(result.startswith(b"--- # local\r\n- id: prefs\r\n"))
+        self.assertTrue(result.endswith(b"... # end of profile\r\n"))
+        self.assertEqual(merge_profile(result, "- insert: []\n"), result)
+
     def test_missing_shared_runtime_is_detected_before_writing_profile(self):
-        for module in ("file_transaction.py", "review_context.py"):
+        for module in ("file_transaction.py", "review_context.py", "auto_run.py", "dsh_headless.py", "peer_rpc.py"):
             with self.subTest(module=module), tempfile.TemporaryDirectory() as directory:
                 original = Path.glob
 
