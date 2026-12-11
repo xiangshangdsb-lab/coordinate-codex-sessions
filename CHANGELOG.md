@@ -1,5 +1,17 @@
 # 更新记录
 
+## 2026-12-11 · Codex Team v1.5.5 与 DSH-Codex Task v2.2.5
+
+| 版本 | 安装包 | SHA-256 |
+| --- | --- | --- |
+| Codex Team v1.5.5 | [codex-team.zip](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v1.5.5/codex-team.zip) | `1949571d440da26f9c032ebbbbd2af94acdff77faea50d35ce0828130711a3a0` |
+| DSH-Codex Task v2.2.5 | [dsh-codex-task.zip](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v2.2.5/dsh-codex-task.zip) | `286b4887dde72be00931e630607edc73e208826cf9e551fd2c287b221a074eb9` |
+
+- 一次性测试会话已结束且只有未报告持锁进程的写锁标记时，在有限预算内重新核验原封存树。持续占用、新活动或树归属变化仍保留待处理。
+- 桌面目录和源记录均已清除、侧栏仍显示旧标题时，通过桌面原生「归档聊天」刷新经登记的测试条目，再复查项目列表和 Recents。
+- Codex Desktop 实测由两个独立组员分工与互审，包含原生助手调用，项目测试 4 项通过。首次收尾发现测试主聊天的写锁由桌面宿主持有，释放后用原回执执行 `finish`，确认本轮 4 个会话记录均已清除，Recents 中无测试标题。重复 `finish` 复用了原测试证据。
+- DSH 安装包同步共享清理工具。本次桌面实测覆盖 Codex Team。
+
 ## 2026-12-10 · Codex Team v1.5.4 与 DSH-Codex Task v2.2.4
 
 | 版本 | 安装包 | SHA-256 |

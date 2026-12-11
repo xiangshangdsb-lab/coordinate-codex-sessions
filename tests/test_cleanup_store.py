@@ -346,6 +346,75 @@ class CleanupStoreTests(unittest.TestCase):
         self.assertEqual(self.invoke("finish")["status"], "complete")
         self.command.assert_called_once()
 
+    def test_run_completes_after_an_unowned_writer_marker_is_released(self):
+        released = False
+
+        def release_observed_marker(paths):
+            nonlocal released
+            if not released and self.lock in map(Path, paths):
+                # Preflight has observed the marker. Simulate the writer releasing it.
+                self.cli.assert_not_called()
+                self.lock.unlink()
+                released = True
+            return self.owners.return_value
+
+        self.owners.side_effect = release_observed_marker
+        outcome = self.start(lambda: self.lock.touch())
+
+        self.assertTrue(released, "preflight did not observe the writer marker")
+        self.command.assert_called_once()
+        self.assertEqual(outcome["status"], "complete", outcome)
+        self.cli.assert_called_once()
+        self.assertFalse(self.paths[self.root].exists())
+        self.assertEqual(self.rows(), {("local", self.sibling, str(self.workspace), "same title")})
+
+    def test_persistent_unowned_writer_marker_reaches_pending_without_deleting(self):
+        # Limit successful owner probes so a runaway polling loop fails the test.
+        self.owners.side_effect = [self.owners.return_value] * 64
+        started = time.monotonic()
+        outcome = self.start(lambda: self.lock.write_bytes(b"fixture writer"))
+        self.assertLess(time.monotonic() - started, 10)
+        probes = sum(self.lock in call.args[0] for call in self.owners.call_args_list)
+        self.assertGreater(probes, 1)
+        self.assertLessEqual(probes, 64)
+        self.assertEqual(outcome["status"], "pending")
+        self.assertEqual(outcome["results"][self.root]["existing_lock_markers"], [str(self.lock)])
+        self.cli.assert_not_called()
+        self.command.assert_called_once()
+        self.assertEqual(self.lock.read_bytes(), b"fixture writer")
+        self.assertTrue(self.paths[self.root].is_file())
+        with database(self.state) as db:
+            self.assertCountEqual(db.execute("SELECT id FROM threads"), [(thread,) for thread in self.paths])
+        self.assertIn(("local", self.root, str(self.workspace), "same title"), self.rows())
+
+    def test_new_child_at_writer_release_stays_outside_the_frozen_tree(self):
+        def prepare():
+            # The child already has a terminal transcript inside the sealed interval.
+            self.child = self.add_thread(parent=self.root)
+            self.lock.touch()
+            self.original_rows = self.rows()
+
+        def link_child_and_release(paths):
+            if self.lock in paths:
+                self.link(self.child)
+                self.lock.unlink()
+            return self.owners.return_value
+
+        self.owners.side_effect = link_child_and_release
+        outcome = self.start(prepare)
+        self.assertEqual(outcome["status"], "pending")
+        self.assertIn("child outside the frozen ownership tree", outcome["results"][self.root]["reason"])
+        self.cli.assert_not_called()
+        self.command.assert_called_once()
+        self.assertFalse(self.lock.exists())
+        self.assertEqual(self.rows(), self.original_rows)
+        with database(self.state) as db:
+            self.assertCountEqual(db.execute("SELECT id FROM threads"), [(thread,) for thread in self.paths])
+            edges = db.execute("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges").fetchall()
+            self.assertEqual(edges, [(self.root, self.child)])
+        for thread in (self.root, self.child):
+            self.assertTrue(self.paths[thread].is_file())
+
     def test_remaining_writer_lock_alone_prevents_complete(self):
         def delete_except_lock(args, **kwargs):
             result = self.delete_source(args, **kwargs)

@@ -13,8 +13,8 @@ from build_release import V1, V2
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.5.3", V1),
-    ("dsh-codex-task", "v2.2.3", V2),
+    ("codex-team", "v1.5.4", V1),
+    ("dsh-codex-task", "v2.2.4", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
 NOTES = "\ufeff# 自定义说明  \r\n".encode()
@@ -184,7 +184,7 @@ def test_edition(root, name, previous, current, dist):
 def run(dist):
     with TemporaryDirectory(prefix="升级 验证 ") as temp:
         for info in EDITIONS:
-            test_edition(Path(temp), *info, dist)
+            test_edition(Path(temp).resolve(strict=True), *info, dist)
 
 
 if __name__ == "__main__":

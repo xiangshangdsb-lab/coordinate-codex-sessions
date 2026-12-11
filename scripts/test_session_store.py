@@ -25,6 +25,10 @@ class Hold(ValueError):
     """A required deletion or verification check could not be established."""
 
 
+class LingeringWriterMarker(Hold):
+    """A verified terminal source still has a writer marker before dispatch."""
+
+
 CHECK_ERRORS = (OSError, ValueError, KeyError, TypeError, OverflowError, RuntimeError, sqlite3.Error)
 PIN_KEYS = ('pinned', 'is_pinned', 'pinned_at')
 
@@ -464,7 +468,9 @@ def _repair_catalog(path, state, home, workspace, thread_id, tree, resources, re
 
 
 def _verify(state, home, workspace, thread_id, tree, started, ended, result, intent, *,
-            desktop_catalog, repair=False):
+            desktop_catalog, repair=False, allow_marker_wait=False):
+    if result.pop('existing_lock_markers', None):
+        result.pop('lock_owners', None)
     proof = tree[thread_id]
     paths = [Path(path) for path in proof['paths']]
     if not paths or paths != _paths(home, paths[0], _uuid(thread_id)):
@@ -532,10 +538,15 @@ def _verify(state, home, workspace, thread_id, tree, started, ended, result, int
     if markers:
         result['existing_lock_markers'] = list(map(str, markers))
     result['lock_owners'] = owners
-    if markers or owners['status'] == 'owner_reported':
-        raise Hold('writer lock remains or the rollout has a verified owner')
-    if owners['status'] not in ('no_owner_reported', 'unsupported_platform'):
+    if owners['status'] == 'owner_reported' or owners.get('pids'):
+        raise Hold('rollout or writer lock has a verified owner')
+    if owners['status'] != 'no_owner_reported' and not (
+            os.name != 'nt' and owners['status'] == 'unsupported_platform'):
         raise Hold('could not verify Windows lock owners for this target')
+    if markers:
+        if allow_marker_wait:
+            raise LingeringWriterMarker(f'writer lock marker remains for {thread_id}')
+        raise Hold('writer lock remains after the deletion attempt')
     return row
 
 
@@ -567,7 +578,7 @@ def _delete_leaf(state, home, workspace, thread_id, tree, started, ended, result
         env['CODEX_SQLITE_HOME'] = str(home)
     executable = _delete_cli(workspace, env) if present else None
     row = _verify(state, home, workspace, thread_id, tree, started, ended, result, intent,
-                  desktop_catalog=desktop_catalog, repair=True)
+                  desktop_catalog=desktop_catalog, repair=True, allow_marker_wait=True)
     if row is None:
         return
     if executable is None:
@@ -580,7 +591,7 @@ def _delete_leaf(state, home, workspace, thread_id, tree, started, ended, result
     while parent is not None:
         parent_intent = intent.parent / f'delete-{parent}.json'
         ancestors[parent] = _verify(state, home, workspace, parent, tree, started, ended, {}, parent_intent,
-                                    desktop_catalog=desktop_catalog)
+                                    desktop_catalog=desktop_catalog, allow_marker_wait=True)
         if ancestors[parent] is None:
             raise Hold('ancestor is missing immediately before deletion')
         parent = tree[parent]['parent']
@@ -703,6 +714,40 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                 _save(store, saved)
         if catalog_error:
             raise catalog_error
+        marker_deadline = None
+        marker_retries = 0
+
+        def wait_for_marker():
+            nonlocal marker_deadline, marker_retries
+            now = time.monotonic()
+            if marker_deadline is None:
+                marker_deadline = now + 1.0
+            remaining = marker_deadline - now
+            if remaining <= 0 or marker_retries >= 8:
+                return False
+            marker_retries += 1
+            time.sleep(min(0.125, remaining))
+            return True
+
+        def preflight(root, tree):
+            thread_id = root
+            while True:
+                try:
+                    if root not in tree:
+                        raise Hold('snapshot is missing its registered root')
+                    for thread_id in tree:
+                        intent = directory / f'delete-{_uuid(thread_id)}.json'
+                        _verify(state, home, workspace, thread_id, tree, started, ended, results[thread_id], intent,
+                                desktop_catalog=desktop_catalog, allow_marker_wait=True)
+                    return True
+                except CHECK_ERRORS as error:
+                    if isinstance(error, LingeringWriterMarker) and wait_for_marker():
+                        continue
+                    results[thread_id].update(status='pending', reason=str(error))
+                    if thread_id != root:
+                        results[root]['reason'] = f'whole-tree preflight failed at {thread_id}'
+                    return False
+
         ready = {}
         previous = saved.get('last_result', {}).get('results', {})
         for root in roots:
@@ -730,24 +775,16 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                 results[root]['reason'] = f'ownership snapshot incomplete at {thread_id}'
                 results.setdefault(thread_id, {'status': 'pending'})['reason'] = reason
                 continue
-            try:
-                if root not in tree:
-                    raise Hold('snapshot is missing its registered root')
-                for thread_id in tree:
-                    intent = directory / f'delete-{_uuid(thread_id)}.json'
-                    _verify(state, home, workspace, thread_id, tree, started, ended, results[thread_id], intent,
-                            desktop_catalog=desktop_catalog)
+            if preflight(root, tree):
                 ready[root] = tree
-            except CHECK_ERRORS as error:
-                results.setdefault(thread_id, {'status': 'pending'})['reason'] = str(error)
-                if thread_id != root:
-                    results[root]['reason'] = f'whole-tree preflight failed at {thread_id}'
 
         # Commit the scoped Desktop checks before the first external deletion.
         saved['preflight'] = results
         _save(store, saved)
         for root, tree in ready.items():
-            for thread_id in reversed(tree):
+            remaining = list(tree)
+            while remaining:
+                thread_id = remaining[-1]
                 result = results[thread_id]
                 try:
                     if any(results[child]['status'] != 'complete' for child in tree
@@ -757,8 +794,17 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                     _delete_leaf(state, home, workspace, thread_id, tree, started, ended, result, intent,
                                  desktop_catalog=desktop_catalog, cli_only=cli_only)
                     result['status'] = 'complete'
+                except LingeringWriterMarker as error:
+                    # Only the leaf and ancestor checks before dispatch can request another pass.
+                    if not wait_for_marker():
+                        result['reason'] = str(error)
+                        break
+                    if not preflight(root, tree):
+                        break
+                    continue
                 except CHECK_ERRORS as error:
                     result['reason'] = str(error)
+                remaining.pop()
         response['status'] = 'complete' if all(r['status'] == 'complete' for r in results.values()) else 'pending'
         saved['last_result'] = response
         _save(store, saved)

@@ -11,16 +11,21 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 PREVIOUS = "080de1a2314341f0c7ff1b4ee7e8e626f46ae907"
+DECEMBER_10_RELEASE = "598faa6339f2444e7b01a10efd2f04204b423d9b"
 # Tag, source commit (None = current release commit), title, release summary.
 RELEASES = [
     ("v1.5.3", PREVIOUS, "重装保护与互审恢复",
      "保护本地修改，保留断流前的复核意见和封存的测试退出码。大提案可分页复查，调研支持单独重试汇总。"),
     ("v2.2.3", PREVIOUS, "验收时序与事务恢复",
      "项目再次写入后需要重新验收。支持按原编号追踪已启动的任务，恢复后重新核对父子回执。"),
-    ("v1.5.4", None, "独立修订与调研报告纠正",
+    ("v1.5.4", DECEMBER_10_RELEASE, "独立修订与调研报告纠正",
      "作者分别计算修订次数。被退回的旧结论不再标为采纳，汇总续跑保留组员记录。加强备份核对与配置切换。"),
-    ("v2.2.4", None, "调研回执同步与安装升级",
+    ("v2.2.4", DECEMBER_10_RELEASE, "调研回执同步与安装升级",
      "按原任务编号同步重试后的汇总结论，恢复时核对原始复核意见。统一源码和 ZIP 安装，保留本地桌面配置。"),
+    ("v1.5.5", None, "一次性测试写锁与桌面收尾",
+     "已核实结束的测试会话遇到短暂残留的写锁标记时，在有限预算内复查；真实占用继续保留待处理。补充桌面 Recents 残留标题的原生归档步骤。真实 Codex Desktop 复测完成分工、独立互审、项目测试及指定会话清理。"),
+    ("v2.2.5", None, "同步一次性测试收尾工具",
+     "安装包同步共享的一次性测试清理工具与收尾说明。已运行离线回归及 ZIP 安装升级验证；本次桌面实测覆盖 Codex Team。"),
 ]
 
 
