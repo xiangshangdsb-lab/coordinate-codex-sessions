@@ -9,30 +9,40 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 from install_codex import FILES
-from install_dsh import V1_ONLY
+from install_dsh import runtime_files
 
-V1, V2 = "v1.5.5", "v2.2.5"
+V1, V2 = "v1.5.6", "v2.2.6"
 DSH_README = f"""# DSH-Codex Task {V2}
 
 在解压目录运行 `python -X utf8 scripts/install_dsh.py` 安装或升级。重新打开 DSH，在项目聊天中给出目标。
 可用 `/dsh-codex-task` 明确启动协作。无界面入口用于核验实际派工，需要出现 `codex_delegate`。
 
 重试调研汇总后，可按原任务编号核对新结论。写回或直接编辑后请重新运行项目测试。取消等待后可用返回的 `run_id` 查询原任务。
+安装器只复制运行清单中的文件。升级前请保留本地修改，并从已安装目录以外运行新安装器。
 具体操作与回执见 [DSH 使用说明](references/dsh.md)。
 """
 
 
+DSH_TESTS = (
+    "tests/test_abort.cjs", "tests/test_dsh_install.py", "tests/test_dsh_native.cjs",
+    "tests/test_dsh_receipts.py", "tests/test_dsh_recovery.py", "tests/test_dsh_work.py",
+    "tests/test_peer_answers.py", "tests/test_peer_permissions.py",
+)
+
+
 def dsh_files():
-    paths = set()
-    for pattern in ("scripts/*.py", "references/*.md", "references/*.yml", "integrations/dsh/*.cjs",
-                    "tests/test_dsh_*.py", "tests/test_dsh_native.cjs", "tests/test_abort.cjs",
-                    "tests/test_peer_answers.py", "tests/test_peer_permissions.py"):
-        paths.update(p.relative_to(ROOT).as_posix() for p in ROOT.glob(pattern))
-    paths.difference_update(V1_ONLY)
-    payload = {rel: (ROOT / rel).read_bytes() for rel in paths}
-    payload["SKILL.md"] = payload["references/dsh-skill.md"]
+    payload = runtime_files(ROOT)
+    payload.update({rel: (ROOT / rel).read_bytes() for rel in DSH_TESTS})
     payload["README.md"] = DSH_README.encode("utf-8")
     return payload
+
+
+def package_files(name):
+    if name == "codex-team":
+        return {rel: (ROOT / rel).read_bytes() for rel in FILES}
+    if name == "dsh-codex-task":
+        return dsh_files()
+    raise ValueError(f"Unknown edition: {name}")
 
 
 def archive(name, files):
@@ -50,8 +60,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Compare archives without writing any files")
     args = parser.parse_args()
-    editions = [(V1, "codex-team", {p: (ROOT / p).read_bytes() for p in FILES}),
-                (V2, "dsh-codex-task", dsh_files())]
+    editions = [(version, name, package_files(name))
+                for version, name in ((V1, "codex-team"), (V2, "dsh-codex-task"))]
     for version, name, files in editions:
         path = ROOT / "dist" / version / (name + ".zip")
         blob = archive(name, files)

@@ -86,19 +86,38 @@ class DshInstallTests(unittest.TestCase):
         self.assertTrue(result.endswith(b"... # end of profile\r\n"))
         self.assertEqual(merge_profile(result, "- insert: []\n"), result)
 
+    def test_local_source_files_stay_out_of_the_installed_skill(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            for item in ("references", "scripts", "integrations"):
+                shutil.copytree(install_dsh.ROOT / item, source / item)
+            extras = ("scripts/notebook.py", "references/notes.md", "integrations/dsh/scratch.cjs")
+            for rel in extras:
+                (source / rel).write_bytes(b"local content")
+            with patch.object(install_dsh, "ROOT", source):
+                skill = Path(install(root / "home")["skill"])
+                for rel in extras:
+                    self.assertFalse((skill / rel).exists(), rel)
+
     def test_missing_shared_runtime_is_detected_before_writing_profile(self):
-        for module in ("file_transaction.py", "review_context.py", "auto_run.py", "dsh_headless.py", "peer_rpc.py"):
-            with self.subTest(module=module), tempfile.TemporaryDirectory() as directory:
-                original = Path.glob
-
-                def filtered(path, pattern):
-                    return (f for f in original(path, pattern) if f != install_dsh.ROOT / "scripts" / module)
-
-                home = Path(directory) / "dsh"
-                with patch.object(Path, "glob", filtered), self.assertRaisesRegex(ValueError, module):
-                    install(home)
-                self.assertFalse((home / "profiles").exists())
-                self.assertFalse((home / "skills").exists())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            for item in ("references", "scripts", "integrations"):
+                shutil.copytree(install_dsh.ROOT / item, source / item)
+            install_dsh_source = install_dsh.ROOT
+            required = ["scripts/" + module + ".py" for module in
+                        ("file_transaction", "review_context", "auto_run", "dsh_headless", "peer_rpc")]
+            for rel in [*required, "references/dsh.md"]:
+                with self.subTest(file=rel), patch.object(install_dsh, "ROOT", source):
+                    home = root / Path(rel).stem
+                    (source / rel).unlink()
+                    with self.assertRaisesRegex(ValueError, rel):
+                        install(home)
+                    self.assertFalse((home / "profiles").exists())
+                    self.assertFalse((home / "skills").exists())
+                    shutil.copyfile(install_dsh_source / rel, source / rel)
 
     def test_codex_resolved_and_pinned_without_desktop_path(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -23,6 +23,31 @@ NATIVE = "integrations/dsh/native.yml"
 # During a headless-only upgrade the desktop may still use an earlier overlay.
 DESKTOP_BASELINE = "@desktop-overlay"
 
+# Both source installs and the public ZIP use this list. Files local to a
+# maintainer's checkout must never become part of the distribution.
+RUNTIME_FILES = (
+    "references/automatic.md", "references/development.md", "references/dsh-account.yml",
+    "references/dsh-skill.md", "references/dsh.md", "references/test-cleanup.md", "references/workflow.md",
+    "integrations/dsh/index.cjs", "integrations/dsh/project-routing.cjs", "integrations/dsh/edit-routing.cjs",
+    "scripts/auto.py", "scripts/auto_run.py", "scripts/board.py", "scripts/develop_files.py",
+    "scripts/dsh_bridge.py", "scripts/dsh_check.py", "scripts/dsh_headless.py", "scripts/dsh_work.py",
+    "scripts/dsh_work_files.py", "scripts/file_transaction.py", "scripts/install_dsh.py", "scripts/install_files.py",
+    "scripts/notify.py", "scripts/peer_files.py", "scripts/peer_interaction.py", "scripts/peer_permissions.py",
+    "scripts/peer_rpc.py", "scripts/review_context.py", "scripts/test_cleanup.py", "scripts/test_session_store.py",
+    "scripts/worker_models.py",
+)
+
+
+def runtime_files(source):
+    files = {}
+    for rel in RUNTIME_FILES:
+        path = source / rel
+        if not path.is_file():
+            raise ValueError(f"Skill source is incomplete: {rel} is missing.")
+        files[rel] = path.read_bytes()
+    files["SKILL.md"] = files["references/dsh-skill.md"]
+    return files
+
 
 def codex_executable(explicit=None):
     """Pin the installer's Codex binary so Desktop need not inherit its PATH."""
@@ -119,22 +144,7 @@ def install(home, headless_only=False, codex=None):
         raise ValueError(f"Invalid DSH install manifest: {manifest}")
     if original_manifest is None and any(entry.is_symlink() or not entry.is_dir() for entry in skill.rglob("*")):
         raise ValueError(f"Existing unmanaged DSH skill at {skill}. Move it to a backup before installing.")
-    files = {"SKILL.md": (ROOT / "references/dsh-skill.md").read_bytes()}
-    for subdir, glob in (("scripts", "*.py"), ("references", "*.md"),
-                         ("references", "*.yml"), ("integrations/dsh", "*.cjs")):
-        for source in sorted((ROOT / subdir).glob(glob)):
-            rel = source.relative_to(ROOT).as_posix()
-            if rel not in V1_ONLY:
-                files[rel] = source.read_bytes()
-    runtime = ("auto", "auto_run", "board", "develop_files", "dsh_bridge", "dsh_work", "dsh_work_files",
-               "dsh_check", "dsh_headless", "file_transaction", "install_dsh", "install_files", "notify",
-               "peer_files", "peer_interaction", "peer_permissions", "peer_rpc", "review_context",
-               "test_cleanup", "test_session_store", "worker_models")
-    for required in (*(f"scripts/{name}.py" for name in runtime), "references/dsh-account.yml",
-                     "integrations/dsh/index.cjs", "integrations/dsh/project-routing.cjs",
-                     "integrations/dsh/edit-routing.cjs"):
-        if required not in files:
-            raise ValueError(f"Skill source is incomplete: {required} is missing.")
+    files = runtime_files(ROOT)
     # An already running Desktop can keep the CommonJS module for a fixed path.
     # A changed implementation needs a new module identity when the profile reloads.
     modules = []

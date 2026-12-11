@@ -214,6 +214,34 @@ def _run_command(command, workspace, env):
     return result
 
 
+def _valid_test(test):
+    if not isinstance(test, dict) or "exit_code" not in test:
+        return False
+    code = test["exit_code"]
+    if code is not None and type(code) is not int:
+        return False
+    if test.get("status") == "passed":
+        return code == 0
+    # Launch failures (None) and interrupted waits (possibly zero) include a reason.
+    return test.get("status") == "failed" and (
+        code not in (None, 0) or isinstance(test.get("reason"), str))
+
+
+def _save_result(directory, result):
+    receipt_path = directory / "result.json"
+    try:
+        write_json(receipt_path, result)
+    except (OSError, KeyboardInterrupt) as exc:
+        result["cleanup"] = {
+            **result["cleanup"],
+            "status": "pending",
+            "result_write_error": f"Could not save {receipt_path}: {str(exc) or type(exc).__name__}",
+        }
+    except Exception as exc:
+        result["cleanup"] = {"status": "pending", "reason": f"Could not save {receipt_path}: {exc}"}
+    return result
+
+
 def _finish(directory, run):
     seal_path = directory / "seal.json"
     receipt_path = directory / "result.json"
@@ -221,20 +249,16 @@ def _finish(directory, run):
         seal = load(seal_path)
         if seal["run_id"] != run["run_id"]:
             raise ValueError("The seal does not belong to this test run")
+        if not _valid_test(seal.get("test")):
+            raise ValueError("The seal has no valid test outcome")
     except (OSError, KeyError, TypeError, ValueError) as error:
         # A previous result can attest the test exit, never authorize deletion.
         if receipt_path.is_file():
             prior = load(receipt_path)
             if (isinstance(prior, dict) and prior.get("run_id") == run["run_id"]
-                    and prior.get("directory") == str(directory) and isinstance(prior.get("test"), dict)
-                    and prior["test"].get("status") in ("passed", "failed")
-                    and type(prior["test"].get("exit_code")) is int):
+                    and prior.get("directory") == str(directory) and _valid_test(prior.get("test"))):
                 pending = {**prior, "cleanup": {"status": "pending", "reason": f"Unverified seal: {error}"}}
-                try:
-                    write_json(receipt_path, pending)
-                except OSError as write_error:
-                    pending["cleanup"]["result_write_error"] = str(write_error)
-                return pending
+                return _save_result(directory, pending)
         raise
     result = {"directory": str(directory), **seal}
     try:
@@ -259,17 +283,7 @@ def _finish(directory, run):
         cleanup = {"status": "pending", "reason": str(exc) or type(exc).__name__}
 
     result["cleanup"] = cleanup
-    try:
-        write_json(receipt_path, result)
-    except (OSError, KeyboardInterrupt) as exc:
-        result["cleanup"] = {
-            **cleanup,
-            "status": "pending",
-            "result_write_error": f"Could not save {receipt_path}: {str(exc) or type(exc).__name__}",
-        }
-    except Exception as exc:
-        result["cleanup"] = {"status": "pending", "reason": f"Could not save {receipt_path}: {exc}"}
-    return result
+    return _save_result(directory, result)
 
 
 def _run(directory, workspace, command, *, cli_only=False):
@@ -314,7 +328,14 @@ def _run(directory, workspace, command, *, cli_only=False):
             return _finish(directory, _run_record(directory))
         except (Exception, KeyboardInterrupt) as exc:
             cleanup = {"status": "pending", "reason": f"Could not seal or verify {seal_path}: {str(exc) or type(exc).__name__}"}
-            return {"directory": str(directory), **seal, "cleanup": cleanup}
+            result = {"directory": str(directory), **seal, "cleanup": cleanup}
+            # Preserve the observed outcome only in the original run directory.
+            try:
+                if _run_record(directory) == run:
+                    return _save_result(directory, result)
+            except (OSError, KeyError, TypeError, ValueError):
+                pass
+            return result
 
 
 def main(argv=None):

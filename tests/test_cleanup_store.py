@@ -187,6 +187,136 @@ class CleanupStoreTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT id FROM threads").fetchall(), [(self.sibling,)])
         self.assertEqual(self.paths[self.sibling].read_bytes(), self.sibling_bytes)
 
+    def remove_leaf(self, args, **kwargs):
+        thread = args[-1]
+        with database(self.state) as db:
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM thread_spawn_edges WHERE parent_thread_id=?", (thread,)
+            ).fetchone())
+            db.execute("DELETE FROM thread_spawn_edges WHERE child_thread_id=?", (thread,))
+            db.execute("DELETE FROM threads WHERE id=?", (thread,))
+        self.paths[thread].unlink()
+        return subprocess.CompletedProcess(args, 0, stdout=b"", stderr=b"")
+
+    def test_catalog_reappearing_during_parent_retry_is_rechecked_without_another_delete(self):
+        def prepare():
+            self.child = self.add_thread(parent=self.root)
+            self.link(self.child)
+
+        def remove(args, **kwargs):
+            response = self.remove_leaf(args, **kwargs)
+            if args[-1] == self.child:
+                self.lock.touch()
+            return response
+
+        def refresh(paths):
+            if self.lock in paths:
+                self.lock.unlink()
+                self.add_catalog(self.child)
+            return self.owners.return_value
+
+        self.cli.side_effect = remove
+        self.owners.side_effect = refresh
+        with patch.object(store.time, "sleep") as pause:
+            outcome = self.start(prepare)
+        pause.assert_called_once()
+        self.assertEqual(outcome["status"], "complete", outcome)
+        self.assertFalse(outcome["results"][self.child]["catalog"]["present"])
+        self.assertTrue(outcome["results"][self.child]["catalog"]["repaired"])
+        self.assertEqual(self.rows(), {("local", self.sibling, str(self.workspace), "same title")})
+        self.assertEqual(self.invoke("finish")["status"], "complete")
+        self.assertEqual([call.args[0][-1] for call in self.cli.call_args_list], [self.child, self.root])
+
+    def test_child_pinned_during_parent_cleanup_stays_pending_until_released(self):
+        preferences = self.home / ".codex-global-state.json"
+
+        def prepare():
+            self.child = self.add_thread(parent=self.root)
+            self.link(self.child)
+
+        def refresh_during_delete(args, **kwargs):
+            if args[-1] == self.root:
+                self.add_catalog(self.child)
+                preferences.write_text(json.dumps({"pinned-thread-ids": [self.child]}), encoding="utf-8")
+            return self.remove_leaf(args, **kwargs)
+
+        self.cli.side_effect = refresh_during_delete
+        outcome = self.start(prepare)
+        self.assertEqual(outcome["status"], "pending")
+        self.assertIn("pinned", outcome["results"][self.child]["reason"])
+        self.assertIn(("local", self.child, str(self.workspace), "same title"), self.rows())
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        preferences.write_text('{"pinned-thread-ids":[]}', encoding="utf-8")
+        self.assertEqual(self.invoke("finish")["status"], "complete")
+        self.assertEqual(self.rows(), {("local", self.sibling, str(self.workspace), "same title")})
+        self.assertEqual([call.args[0][-1] for call in self.cli.call_args_list], [self.child, self.root])
+
+    def test_late_ancestor_owner_is_reported_on_the_ancestor(self):
+        def prepare():
+            self.child = self.add_thread(parent=self.root)
+            self.link(self.child)
+
+        resolve_cli = store._delete_cli
+
+        def lock_parent(workspace, env):
+            self.lock.touch()
+            return resolve_cli(workspace, env)
+
+        owner = {"status": "owner_reported", "pids": [13131]}
+        self.owners.side_effect = lambda paths: owner if self.lock in paths else self.owners.return_value
+        with patch.object(store, "_delete_cli", side_effect=lock_parent), patch.object(store.time, "sleep") as pause:
+            outcome = self.start(prepare)
+        results = outcome["results"]
+        self.assertEqual(outcome["status"], "pending")
+        self.assertEqual(results[self.root]["lock_owners"], owner)
+        self.assertEqual(results[self.root]["existing_lock_markers"], [str(self.lock)])
+        self.assertIn(self.root, results[self.child]["reason"])
+        self.cli.assert_not_called()
+        pause.assert_not_called()
+
+    def test_pinned_child_blocks_marker_wait_without_using_another_roots_budget(self):
+        def harness(command, workspace, env):
+            # Receipts are processed in UUID order. Put the blocked root first.
+            self.root, self.other = sorted((self.add_thread(), self.add_thread()))
+            self.child = self.add_thread(parent=self.root)
+            self.link(self.child)
+            with patch.dict(os.environ, env):
+                for root in (self.root, self.other):
+                    launcher.record_created(workspace, root)
+            with database(self.state) as db:
+                db.execute("UPDATE threads SET is_pinned=1 WHERE id=?", (self.child,))
+            self.lock = self.home / "thread-writer-locks" / f"{self.root}.lock"
+            self.other_lock = self.lock.with_name(f"{self.other}.lock")
+            self.lock.touch()
+            self.other_lock.touch()
+            return {"status": "passed", "exit_code": 0}
+
+        def release_other(paths):
+            if self.other_lock in paths:
+                self.other_lock.unlink()
+            return self.owners.return_value
+
+        self.command.side_effect = harness
+        self.cli.side_effect = self.remove_leaf
+        self.owners.side_effect = release_other
+        with patch.object(store.time, "sleep") as pause:
+            outcome = self.invoke("run", "--workspace", str(self.workspace), "--", "fixture-test")
+        self.assertEqual(outcome["status"], "pending")
+        self.assertIn("pinned", outcome["results"][self.child].get("reason", ""))
+        self.assertEqual(outcome["results"][self.other]["status"], "complete")
+        self.assertTrue(self.lock.exists())
+        pause.assert_called_once()
+        self.assertEqual([call.args[0][-1] for call in self.cli.call_args_list], [self.other])
+
+    def test_preflight_records_original_observations_separately_from_final_results(self):
+        outcome = self.start()
+        snapshot = json.loads((self.run_dir / "session-store.json").read_text(encoding="utf-8"))
+        self.assertEqual(snapshot["last_result"], outcome)
+        before = snapshot["preflight"][self.root]
+        self.assertTrue(before["catalog"]["present"])
+        self.assertNotIn("cli_exit_code", before)
+        self.assertFalse(outcome["results"][self.root]["catalog"]["present"])
+
     def test_multilevel_tree_is_removed_leaf_first_and_finish_does_not_delete_twice(self):
         def prepare():
             child = self.add_thread(parent=self.root)
@@ -196,18 +326,7 @@ class CleanupStoreTests(unittest.TestCase):
             self.order = [grandchild, child, self.root]
             self.add_catalog(grandchild, host="remote")
 
-        def remove_leaf(args, **kwargs):
-            thread = args[-1]
-            with database(self.state) as db:
-                self.assertIsNone(db.execute(
-                    "SELECT 1 FROM thread_spawn_edges WHERE parent_thread_id=?", (thread,)
-                ).fetchone())
-                db.execute("DELETE FROM thread_spawn_edges WHERE child_thread_id=?", (thread,))
-                db.execute("DELETE FROM threads WHERE id=?", (thread,))
-            self.paths[thread].unlink()
-            return subprocess.CompletedProcess(args, 0, stdout=b"", stderr=b"")
-
-        self.cli.side_effect = remove_leaf
+        self.cli.side_effect = self.remove_leaf
         self.assertEqual(self.start(prepare)["status"], "complete")
         self.assertEqual(self.invoke("finish")["status"], "complete")
         self.assertEqual(self.invoke("finish")["status"], "complete")

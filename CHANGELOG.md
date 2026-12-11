@@ -1,5 +1,19 @@
 # 更新记录
 
+## 2026-12-11 · Codex Team v1.5.6 与 DSH-Codex Task v2.2.6
+
+| 版本 | 安装包 | SHA-256 |
+| --- | --- | --- |
+| Codex Team v1.5.6 | [codex-team.zip](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v1.5.6/codex-team.zip) | `745db4f3fdc667f007bdd61538a29e08cf34635a7d038d5dae0859a88ca6ced8` |
+| DSH-Codex Task v2.2.6 | [dsh-codex-task.zip](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v2.2.6/dsh-codex-task.zip) | `943994320ca4a04a2734090b4f9193eddb25bf4397d33c8014744d8d7e5c9633` |
+
+- 多会话测试收尾会在返回前复查已完成的目标。等待父会话写锁期间若桌面重新写入子会话的目录记录，会按原凭据重新核验。无法确认或目标已置顶时保留 `pending`，不会重复调用删除命令。
+- 整树预检发现置顶等其他阻塞条件时，保留等待时间给其他树。回执分别保留预检快照和最终结果，并将持锁进程信息记在对应的父会话下。
+- 测试封存失败时，尽量将测试结果保存到原回执目录。`finish` 可保留已知的退出码或启动失败原因。缺少有效封存记录时不会执行清理。
+- DSH 源码安装和 ZIP 构建共用明确的运行文件清单，排除本地调试脚本、笔记和旧插件副本。新包校验逐项核对文件名和内容，覆盖说明文档和随包测试。
+- 发布只处理当前两版，创建前先检查两个标签及其对应安装包，重试时优先核对已有附件。历史发行版保持原样。
+- 本轮采用离线模拟、解压包测试和从 v1.5.5、v2.2.5 升级的安装验证。上版 Codex Desktop 实测记录保留在下方。
+
 ## 2026-12-11 · Codex Team v1.5.5 与 DSH-Codex Task v2.2.5
 
 | 版本 | 安装包 | SHA-256 |

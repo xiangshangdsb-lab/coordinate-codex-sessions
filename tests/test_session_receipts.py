@@ -149,6 +149,80 @@ class SessionFlowTests(unittest.TestCase):
         self.assertEqual(self.backend.call_count, 2)
         self.harness.assert_called_once()
 
+    def test_seal_write_failure_keeps_test_outcome_for_finish_without_cleanup(self):
+        save = launcher.write_json
+
+        def fail_seal(path, payload):
+            if path.name == "seal.json":
+                raise OSError("seal temporarily unavailable")
+            save(path, payload)
+
+        with patch.object(launcher, "write_json", side_effect=fail_seal):
+            code, result = self._invoke("run")
+        self.assertEqual((code, result["cleanup"]["status"]), (7, "pending"))
+        self.assertFalse((self.receipts / "seal.json").exists())
+        code, retried = self._invoke("finish")
+        self.assertEqual((code, retried["test"], retried["cleanup"]["status"]),
+                         (7, result["test"], "pending"))
+        self.assertEqual(launcher.load(self.receipts / "result.json"), retried)
+        self.harness.assert_called_once()
+        self.backend.assert_not_called()
+
+    def test_invalid_sealed_test_preserves_prior_outcome_without_backend(self):
+        code, original = self._invoke("run")
+        self.assertEqual(code, 7)
+        path = self.receipts / "seal.json"
+        seal = launcher.load(path)
+        for test in (None, {}, {"status": "failed", "exit_code": "7"},
+                     {"status": "failed", "exit_code": 0}, {"status": "failed", "exit_code": None},
+                     {"status": "passed", "exit_code": 7}, {"status": "passed", "exit_code": False}):
+            with self.subTest(test=test):
+                launcher.write_json(path, {**seal, "test": test})
+                code, retried = self._invoke("finish")
+                self.assertEqual((code, retried["test"], retried["cleanup"]["status"]),
+                                 (7, original["test"], "pending"))
+                self.assertEqual(launcher.load(self.receipts / "result.json"), retried)
+                self.backend.assert_called_once()
+        launcher.write_json(path, seal)
+        self.assertEqual(self._invoke("finish"), (7, original))
+        self.harness.assert_called_once()
+        self.assertEqual(self.backend.call_count, 2)
+
+    def test_missing_test_without_prior_outcome_stays_unverified(self):
+        self._invoke("run")
+        path = self.receipts / "seal.json"
+        seal = launcher.load(path)
+        del seal["test"]
+        launcher.write_json(path, seal)
+        (self.receipts / "result.json").unlink()
+        code, retried = self._invoke("finish")
+        self.assertEqual((code, retried["test"]["status"], retried["cleanup"]["status"]),
+                         (1, "unverified", "pending"))
+        self.assertFalse((self.receipts / "result.json").exists())
+        self.backend.assert_called_once()
+
+    def test_launch_failure_with_no_exit_code_is_still_a_known_test_failure(self):
+        failure = {"status": "failed", "exit_code": None, "reason": "fixture could not start"}
+        self.harness.side_effect = None
+        self.harness.return_value = failure
+        code, result = self._invoke("run")
+        self.assertEqual((code, result["test"]), (1, failure))
+        (self.receipts / "seal.json").unlink()
+        code, retried = self._invoke("finish")
+        self.assertEqual((code, retried["test"], retried["cleanup"]["status"]), (1, failure, "pending"))
+        self.harness.assert_called_once()
+        self.backend.assert_not_called()
+
+    def test_interrupted_wait_with_zero_exit_remains_failed(self):
+        failure = {"status": "failed", "exit_code": 0, "reason": "interrupted wait"}
+        self.harness.side_effect = None
+        self.harness.return_value = failure
+        for action in ("run", "finish"):
+            code, result = self._invoke(action)
+            self.assertEqual((code, result["test"], result["cleanup"]["status"]), (1, failure, "complete"))
+        self.harness.assert_called_once()
+        self.backend.assert_not_called()
+
     def test_control_finish_rechecks_registered_root_without_rerunning_test(self):
         for action in ("run", "finish"):
             code, response = self._invoke(action)

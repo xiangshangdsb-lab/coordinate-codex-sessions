@@ -5,6 +5,7 @@ come from fresh creation receipts. This module has no standalone delete entry.
 """
 
 from contextlib import closing, contextmanager
+from copy import deepcopy
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -510,8 +511,11 @@ def _verify(state, home, workspace, thread_id, tree, started, ended, result, int
     else:
         with _read_db(path) as db:
             catalog_row = _catalog_row(db, thread_id, workspace, proof)
+            repaired = result.get('catalog', {}).get('repaired', False)
             result['catalog'] = {'database': str(path), 'uuid_column': 'thread_id', 'host_id': 'local',
                                  'present': bool(catalog_row)}
+            if repaired and not catalog_row:
+                result['catalog']['repaired'] = True
             if row is None and catalog_row:
                 _catalog_write_guard(db, thread_id)
             if row is None and not catalog_row:
@@ -567,8 +571,9 @@ def _delete_cli(workspace, env):
     raise Hold('Codex CLI unavailable outside the fixture; check the launching PATH or COORDINATE_CODEX_BIN')
 
 
-def _delete_leaf(state, home, workspace, thread_id, tree, started, ended, result, intent, *,
+def _delete_leaf(state, home, workspace, thread_id, tree, started, ended, results, intent, *,
                  desktop_catalog, cli_only):
+    result = results[thread_id]
     with _read_db(state) as db:
         present = _row(db, thread_id) is not None
         if present:
@@ -590,8 +595,15 @@ def _delete_leaf(state, home, workspace, thread_id, tree, started, ended, result
     parent = tree[thread_id]['parent']
     while parent is not None:
         parent_intent = intent.parent / f'delete-{parent}.json'
-        ancestors[parent] = _verify(state, home, workspace, parent, tree, started, ended, {}, parent_intent,
-                                    desktop_catalog=desktop_catalog, allow_marker_wait=True)
+        try:
+            ancestors[parent] = _verify(state, home, workspace, parent, tree, started, ended,
+                                        results[parent], parent_intent, desktop_catalog=desktop_catalog,
+                                        allow_marker_wait=True)
+        except LingeringWriterMarker:
+            raise
+        except CHECK_ERRORS as error:
+            results[parent]['reason'] = str(error)
+            raise Hold(f'ancestor {parent} failed verification: {error}') from error
         if ancestors[parent] is None:
             raise Hold('ancestor is missing immediately before deletion')
         parent = tree[parent]['parent']
@@ -735,14 +747,22 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                 try:
                     if root not in tree:
                         raise Hold('snapshot is missing its registered root')
+                    marker = None
                     for thread_id in tree:
                         intent = directory / f'delete-{_uuid(thread_id)}.json'
-                        _verify(state, home, workspace, thread_id, tree, started, ended, results[thread_id], intent,
-                                desktop_catalog=desktop_catalog, allow_marker_wait=True)
-                    return True
-                except CHECK_ERRORS as error:
-                    if isinstance(error, LingeringWriterMarker) and wait_for_marker():
+                        try:
+                            _verify(state, home, workspace, thread_id, tree, started, ended, results[thread_id],
+                                    intent, desktop_catalog=desktop_catalog, allow_marker_wait=True)
+                        except LingeringWriterMarker as error:
+                            # Check for other blockers before spending the shared wait budget.
+                            marker = marker or (thread_id, error)
+                    if marker is None:
+                        return True
+                    if wait_for_marker():
                         continue
+                    thread_id, error = marker
+                    raise error
+                except CHECK_ERRORS as error:
                     results[thread_id].update(status='pending', reason=str(error))
                     if thread_id != root:
                         results[root]['reason'] = f'whole-tree preflight failed at {thread_id}'
@@ -779,7 +799,7 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                 ready[root] = tree
 
         # Commit the scoped Desktop checks before the first external deletion.
-        saved['preflight'] = results
+        saved['preflight'] = deepcopy(results)
         _save(store, saved)
         for root, tree in ready.items():
             remaining = list(tree)
@@ -791,7 +811,7 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                            if tree[child]['parent'] == thread_id):
                         raise Hold('a frozen child still has pending cleanup')
                     intent = directory / f'delete-{_uuid(thread_id)}.json'
-                    _delete_leaf(state, home, workspace, thread_id, tree, started, ended, result, intent,
+                    _delete_leaf(state, home, workspace, thread_id, tree, started, ended, results, intent,
                                  desktop_catalog=desktop_catalog, cli_only=cli_only)
                     result['status'] = 'complete'
                 except LingeringWriterMarker as error:
@@ -803,8 +823,27 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                         break
                     continue
                 except CHECK_ERRORS as error:
-                    result['reason'] = str(error)
+                    result.setdefault('reason', str(error))
                 remaining.pop()
+
+        # A desktop rescan can restore an earlier leaf's projection while a
+        # later leaf is being handled. Reconcile only confirmed absences, never
+        # dispatch the CLI again or retry a failed target in this pass.
+        if len(results) > 1:
+            for tree in ready.values():
+                for thread_id, proof in tree.items():
+                    result = results[thread_id]
+                    if result['status'] != 'complete':
+                        continue
+                    try:
+                        if not proof.get('confirmed_absent'):
+                            raise Hold('missing confirmation of source removal')
+                        intent = directory / f'delete-{thread_id}.json'
+                        _verify(state, home, workspace, thread_id, tree, started, ended, result, intent,
+                                desktop_catalog=desktop_catalog, repair=True)
+                    except CHECK_ERRORS as error:
+                        result.update(status='pending', reason=str(error))
+
         response['status'] = 'complete' if all(r['status'] == 'complete' for r in results.values()) else 'pending'
         saved['last_result'] = response
         _save(store, saved)

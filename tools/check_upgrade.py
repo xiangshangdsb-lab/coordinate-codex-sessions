@@ -8,13 +8,13 @@ import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from build_release import V1, V2
+from build_release import V1, V2, package_files
 
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.5.4", V1),
-    ("dsh-codex-task", "v2.2.4", V2),
+    ("codex-team", "v1.5.5", V1),
+    ("dsh-codex-task", "v2.2.5", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
 NOTES = "\ufeff# 自定义说明  \r\n".encode()
@@ -42,6 +42,18 @@ def release(path, directory, current):
         for item in entries:
             check(item.startswith(name + "/") and ".." not in PurePosixPath(item).parts and "\\" not in item,
                   f"unexpected ZIP member {item}")
+        if current:
+            expected = {f"{name}/{rel}": data for rel, data in package_files(name).items()}
+            difference = set(entries) ^ expected.keys()
+            check(not difference, f"Unexpected or missing ZIP files: {sorted(difference)}")
+            for item, original in expected.items():
+                data = package.read(item)
+                # Windows checkouts may have automatic newline conversion.
+                # Installation verification below always compares the ZIP's exact bytes.
+                if os.name == "nt":
+                    data = data.replace(b"\r\n", b"\n")
+                    original = original.replace(b"\r\n", b"\n")
+                check(data == original, f"ZIP differs from checkout: {item}")
         package.extractall(directory)
     source = directory / name
     content = files(source)
@@ -51,12 +63,6 @@ def release(path, directory, current):
     check(f"name: {name}" in content["SKILL.md"].decode("utf-8").splitlines()[:4], "wrong edition")
     payload = {rel: data for rel, data in content.items()
                if rel == "SKILL.md" or rel.startswith(("scripts/", "references/", "agents/", "integrations/"))}
-    if current:
-        for rel, data in payload.items():
-            original = MAIN / (skill_source if rel == "SKILL.md" else rel)
-            check(original.read_bytes() == data, f"ZIP differs from checkout: {original}")
-        for module in ("review_context", "file_transaction"):
-            check(f"scripts/{module}.py" in payload, f"missing {module} in {name}")
     print(f"{path.parent.name}/{path.name}: SHA256 {digest(path.read_bytes())} ({len(payload)} payload files)")
     return source, payload
 
