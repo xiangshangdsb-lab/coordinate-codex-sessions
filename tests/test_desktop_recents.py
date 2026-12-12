@@ -107,9 +107,39 @@ class DesktopRecents(unittest.TestCase):
         self.assertEqual(result["cleanup"]["status"], "complete")
         self.assertEqual(result.get("recents", {}).get("status"), "unverified")
 
+    def test_copied_marker_on_a_different_thread_blocks_the_ui_action(self):
+        c = self.case
+
+        def copied(args, **kwargs):
+            result = c.delete_source(args, **kwargs)
+            with fixtures.database(c.state) as db:
+                db.execute("UPDATE threads SET name=? WHERE id=?", (self.title, c.sibling))
+            return result
+
+        c.cli.side_effect = copied
+        _, result = self.start()
+        self.assertEqual(result["cleanup"]["status"], "complete")
+        self.assertEqual(result.get("recents", {}).get("status"), "unverified")
+        self.sidebar.assert_not_called()
+        self.assertTrue(c.paths[c.sibling].exists())
+
+    def test_remote_copy_of_deleted_id_is_never_selected(self):
+        c = self.case
+
+        def remote_copy(args, **kwargs):
+            result = c.delete_source(args, **kwargs)
+            c.add_catalog(c.root, host="remote", title=self.title)
+            return result
+
+        c.cli.side_effect = remote_copy
+        _, result = self.start()
+        self.assertEqual(result["cleanup"]["status"], "complete")
+        self.assertEqual(result.get("recents", {}).get("status"), "unverified")
+        self.sidebar.assert_not_called()
+        self.assertIn(("remote", c.root, str(c.workspace), self.title), c.rows())
+
     def test_pending_backend_never_invokes_a_sidebar_action(self):
         code, result = self.start(pinned=True)
         self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
         self.sidebar.assert_not_called()
         self.case.cli.assert_not_called()
-
