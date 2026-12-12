@@ -26,6 +26,51 @@ class ReleasePackageTests(unittest.TestCase):
             with patch.object(build_release, "ROOT", source):
                 self.assertFalse(extras.intersection(build_release.dsh_files()))
 
+    def test_routing_copy_is_exact_and_cannot_hide_other_install_changes(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            profile = home / "AGENTS.md"
+            profile.write_bytes(b"before")
+            other = home / "unmanaged"
+            other.write_bytes(b"unchanged")
+            before = check_upgrade.files(home)
+            archive = home / (".coordinate-v1-install-pending-recovery-" + "a" * 32)
+            archive.mkdir(mode=0o700)
+            leaf = ".coordinate-install-" + "b" * 32
+            private = home / leaf
+            backup = archive / (leaf + ".original")
+            backup.write_bytes(b"before")
+            operation = {"path": str(profile), "retained": backup.name, "backup": str(private / "original"),
+                         "stage": str(private / "new"), "undo": str(private / "unpublished"),
+                         "stage_anchor": str(private / "new.keep"), "held": str(home / (leaf + ".held"))}
+            log = archive / "operations.jsonl"
+
+            def journal(entry):
+                records = [{"status": "writing", "paths": [str(profile)]}, entry, {"status": "committed"}]
+                log.write_text("".join(json.dumps(item) + "\n" for item in records), encoding="utf-8")
+
+            journal(operation)
+            profile.write_bytes(b"after")
+            def verify():
+                return check_upgrade.verify_routing_change(home, before, b"after", retain=True)
+
+            self.assertEqual(verify(), check_upgrade.files(home))
+            for file in (profile, other, backup, log, archive / "extra"):
+                with self.subTest(file=file.name):
+                    original = file.read_bytes() if file.exists() else None
+                    file.write_bytes(b"unexpected")
+                    with self.assertRaises((AssertionError, ValueError)):
+                        verify()
+                    if original is None:
+                        file.unlink()
+                    else:
+                        file.write_bytes(original)
+            journal({**operation, "path": str(other)})
+            with self.assertRaises(AssertionError):
+                verify()
+
     def test_current_zip_must_match_all_declared_files(self):
         cases = [("missing", "references/dsh.md"), ("stale", "tests/test_dsh_work.py"),
                  ("stale", "README.md"), ("extra", "tests/test_dsh_local.py")]

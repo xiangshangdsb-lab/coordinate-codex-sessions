@@ -177,6 +177,62 @@ class DisposableShutdown(unittest.TestCase):
 
 
 class PosixEditor(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux no-lease recovery")
+    def test_interrupted_cleanup_recovers_private_candidate_or_keeps_an_editor_replacement(self):
+        import errno
+        import fcntl
+        from peer_files import WorkspaceDirectory
+
+        real_fcntl, rename = fcntl.fcntl, WorkspaceDirectory.rename
+
+        def unsupported(fd, op, *args):
+            if op == fcntl.F_SETLEASE:
+                raise OSError(errno.ENOTSUP, "no read leases")
+            return real_fcntl(fd, op, *args)
+
+        for driver in (develop, dsh_work):
+            for changed in (False, True):
+                with self.subTest(driver=driver.__name__, changed=changed), tempfile.TemporaryDirectory() as tmp:
+                    root, receipt = Path(tmp) / "project", Path(tmp) / "run"
+                    root.mkdir()
+                    receipt.mkdir()
+                    file = root / "report"
+                    file.write_bytes(b"original")
+                    old, binding = driver.files.snapshot(root, file.name)
+                    item = dict(path=file.name, nonce=uuid4().hex, before=driver.encode(old),
+                                after=driver.encode(b"approved"))
+                    journal = dict(phase="reviewed", attempted=0, workspace=str(root), changes=[item],
+                                   baseline={file.name: driver.sha(old)}, bindings={file.name: binding})
+
+                    def interrupt(parent, source, target, identity):
+                        rename(parent, source, target, identity)
+                        if source == file.name and journal["phase"] == "committed":
+                            raise KeyboardInterrupt
+
+                    def resume():
+                        driver.settle(root, receipt, driver.load(receipt / "transaction.json"))
+
+                    with patch.object(fcntl, "fcntl", unsupported):
+                        with patch.object(WorkspaceDirectory, "rename", interrupt), self.assertRaises(KeyboardInterrupt):
+                            driver.settle(root, receipt, journal)
+                        self.assertFalse(file.exists())
+                        if changed:
+                            file.write_bytes(b"editor")
+                            with self.assertRaises(ValueError):
+                                resume()
+                            self.assertEqual(file.read_bytes(), b"editor")
+                            file.unlink()
+                            with self.assertRaises(ValueError):
+                                resume()
+                            self.assertFalse(file.exists())
+                        else:
+                            resume()
+                            resume()
+                            self.assertEqual(list(root.iterdir()), [file])
+                            self.assertEqual(file.read_bytes(), b"approved")
+                            self.assertEqual(file.stat().st_nlink, 1)
+                        self.assertTrue(any(p.read_bytes() == old for p in receipt.glob("*.original")))
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux mount without read leases")
     def test_editor_write_and_atomic_replacement_preserve_both_results_without_leases(self):
         import errno
