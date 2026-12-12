@@ -199,6 +199,124 @@ class CodexInstallerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "operations.jsonl"):
             self.run_install()
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux lease fallback")
+    def test_unavailable_leases_preserve_normal_publication_and_preimages(self):
+        import errno
+        import fcntl
+
+        project = self.home / "work"
+        project.mkdir()
+        original = project / "report"
+        original.write_bytes(b"before")
+        import develop
+        from uuid import uuid4
+
+        run = self.home / "receipt"
+        run.mkdir()
+        before, binding = develop.files.snapshot(project, original.name)
+        change = dict(path=original.name, nonce=uuid4().hex,
+                      before=develop.encode(before), after=develop.encode(b"after"))
+        journal = dict(phase="reviewed", attempted=0, workspace=str(project), changes=[change],
+                       baseline={original.name: develop.sha(before)}, bindings={original.name: binding})
+        fcntl_call = fcntl.fcntl
+
+        def without_leases(fd, operation, *args):
+            if operation == fcntl.F_SETLEASE:
+                raise OSError(errno.ENOTSUP, "leases unsupported on test mount")
+            return fcntl_call(fd, operation, *args)
+
+        with patch.object(fcntl, "fcntl", without_leases):
+            self.run_install()
+            (self.source / "SKILL.md").write_bytes(b"updated")
+            self.run_install()
+            self.assertEqual((self.skill / "SKILL.md").read_bytes(), b"updated")
+            self.assertTrue(any(p.read_bytes() == b"release SKILL.md"
+                                for p in self.home.glob("*/.coordinate-install-*.original")))
+            develop.settle(project, run, journal)
+            develop.settle(project, run, develop.load(run / "transaction.json"))
+        self.assertEqual(original.read_bytes(), b"after")
+        self.assertEqual(original.stat().st_nlink, 1)
+        self.assertTrue(any(p.read_bytes() == b"before" for p in run.glob("*.original")))
+
+    def test_editor_write_to_detached_rollback_original_remains_recoverable(self):
+        import os
+        import peer_files
+
+        self.run_install()
+        target = self.skill / "SKILL.md"
+        (self.source / "SKILL.md").write_bytes(b"replacement")
+        if os.name == "nt":
+            import msvcrt
+            handle = peer_files._windows_handle(target, 0x40000000, share=7)
+            writer = os.fdopen(msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY), "wb", buffering=0)
+        else:
+            writer = target.open("r+b", buffering=0)
+        old = target.stat()
+        move = install_files.move
+        link = install_files.link
+
+        def abort(src, dst, parent, private):
+            move(src, dst, parent, private)
+            if src == target:
+                raise OSError("interrupted after moving preimage")
+
+        def replace_after_restore(src, dst, private, parent):
+            link(src, dst, private, parent)
+            if dst == target and src.name == "original":
+                other = self.home / "editor"
+                other.write_bytes(b"replacement by editor")
+                other.replace(target)
+
+        with writer, patch.object(install_files, "move", abort), patch.object(install_files, "link", replace_after_restore):
+            with self.assertRaises((OSError, ValueError)):
+                self.run_install()
+            writer.write(b"late save by original editor")
+            os.fsync(writer.fileno())
+        names = [p for p in (target, *self.skill.glob(".coordinate-install-*/original"))
+                 if p.exists() and os.path.samestat(old, p.stat())]
+        self.assertTrue(names, "rollback removed the only name of an open document")
+        self.assertEqual(names[0].read_bytes(), b"late save by original editor")
+        if not target.exists() or target not in names:
+            self.assertTrue(list(self.home.glob("*/operations.jsonl")))
+
+    def test_post_commit_atomic_save_during_backup_removal_preserves_editor_and_original(self):
+        from peer_files import WorkspaceDirectory
+
+        self.run_install()
+        target = self.skill / "SKILL.md"
+        old = target.read_bytes()
+        (self.source / "SKILL.md").write_bytes(b"replacement")
+        remove = WorkspaceDirectory.remove
+        replacement = self.home / "editor.save"
+        replacement.write_bytes(b"late editor save")
+        attempted = []
+
+        def save(directory, name, identity):
+            if name in ("original", "new") and directory.path.parent == self.skill and not attempted and (
+                    name == "original" or (directory.path.parent / target.name).samefile(directory.path / "new")):
+                attempted.append(name)
+                try:
+                    replacement.replace(target)
+                except PermissionError:  # A host may prevent replacement while the commit is pinned.
+                    pass
+            remove(directory, name, identity)
+
+        diagnostic = None
+        with patch.object(WorkspaceDirectory, "remove", save):
+            try:
+                self.run_install()
+            except ValueError as exc:
+                diagnostic = exc
+        self.assertTrue(attempted)
+        if replacement.exists():
+            self.assertEqual(target.read_bytes(), b"replacement")
+            return
+        self.assertEqual(target.read_bytes(), b"late editor save")
+        backups = [*self.skill.glob(".coordinate-install-*/original"), *self.home.glob("*/.coordinate-install-*.original")]
+        self.assertTrue(any(p.read_bytes() == old for p in backups))
+        self.assertIsNotNone(diagnostic)
+        self.assertTrue(list(self.home.glob("*/operations.jsonl")))
+
     def test_post_commit_change_keeps_backup_and_reports_incomplete_cleanup(self):
         self.run_install()
         target = self.skill / "SKILL.md"

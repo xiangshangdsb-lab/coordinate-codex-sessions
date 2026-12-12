@@ -29,6 +29,133 @@ class LateEvidence(unittest.TestCase):
                      "peers": [{"alias": "a"}, {"alias": "b"}],
                      "routes": [route("first", assignee="a"), route("second", assignee="b")]}
 
+    def test_live_handoff_to_shared_prerequisite_is_independent_of_reply_order(self):
+        for order in ("DS", "SD"):
+            with self.subTest(order=order), tempfile.TemporaryDirectory() as folder:
+                plan = {**self.plan, "cwd": folder, "routes": [route("A"), route("D", ["A"], assignee="a"),
+                                                             route("S", ["A"], assignee="b")]}
+                sent = []
+
+                def reply(item):
+                    name, ctx = item["route"]["id"], item["context"]
+                    if "submission" in ctx:
+                        return review(ctx)
+                    sent.append(name)
+                    return work(ctx, handoffs=["A"] if name == "S" else [], findings=name + str(sent.count(name)))
+
+                class Ordered(Host):
+                    def run_turns(self, prompts, **options):
+                        responses = super().run_turns(prompts, **options)
+                        if len(responses) == 2 and '"submission":' not in next(iter(prompts.values())):
+                            names = {key: json.loads(prompt.split("Project task: ", 1)[1])["route"]["id"]
+                                     for key, prompt in prompts.items()}
+                            return {key: responses[key] for key in sorted(responses, key=lambda k: order.index(names[k]))}
+                        return responses
+
+                result = run(plan, Path(folder), Ordered(reply), timeout_seconds=20)
+                self.assertEqual(result["status"], "completed")
+                with closing(sqlite3.connect(Path(folder) / "board.sqlite3")) as db:
+                    self.assertEqual([json.loads(row[0])["result"] for row in db.execute(
+                        "SELECT detail FROM events WHERE task_id='D' AND kind='submit'")], ["D2"])
+
+    def test_terminal_history_lookup_error_still_recovers_the_verified_sibling(self):
+        class Stop(Host):
+            def run_turns(self, prompts, **options):
+                super().run_turns(prompts, **options)
+                self.failed = next(key for key, prompt in prompts.items() if '"id":"first"' in prompt)
+                raise KeyboardInterrupt
+
+        prior = Stop(lambda item: work(item["context"], findings="retained"))
+        with self.assertRaises(KeyboardInterrupt):
+            run(self.plan, self.root, prior, timeout_seconds=20)
+
+        class Recovery(Host):
+            def find_turn(self, root, marker, **opts):
+                if root == prior.failed:
+                    raise PeerRPCError("permission mismatch", failed_turns={root: "permission mismatch\udcff"})
+                return super().find_turn(root, marker, **opts)
+
+        peer = Recovery(lambda _: self.fail("a terminal error must not trigger another turn"))
+        peer.turns.update(prior.turns)
+        for _ in range(2):
+            result = run(self.plan, self.root, peer, timeout_seconds=20)
+            self.assertEqual(result["status"], "peer_failed")
+            self.assertIsNone(result["routes"][0]["submission"])
+            self.assertEqual(result["routes"][1]["submission"]["findings"], "retained")
+
+
+    def test_terminal_recovery_applies_ready_evidence_before_breaking_a_cycle(self):
+        # C invalidates A. A therefore cannot invalidate B, even though A and B
+        # initially appear to depend on each other's pending handoffs.
+        plan = {**self.plan, "peers": [{"alias": x} for x in "abcd"],
+                "routes": [route("P", assignee="a"), route("Q", assignee="b"), route("R", assignee="c"),
+                           route("A", ["P"], assignee="a"), route("B", ["Q"], assignee="b"),
+                           route("C", ["R"], assignee="c"), route("Z", ["R"], assignee="d")]}
+
+        def reply(item):
+            name, ctx = item["route"]["id"], item["context"]
+            if "submission" in ctx:
+                return review(ctx)
+            return work(ctx, handoffs={"A": ["Q"], "B": ["P"], "C": ["P"]}.get(name, []), findings=name)
+
+        class Stop(Host):
+            def run_turns(self, prompts, **options):
+                replies = super().run_turns(prompts, **options)
+                if len(prompts) == 4:
+                    root, prompt = next((k, p) for k, p in prompts.items() if '"id":"Z"' in p)
+                    self.turns[root, prompt.splitlines()[0]] = {"status": "failed", "error": "terminal"}
+                    raise KeyboardInterrupt
+                return replies
+
+        prior = Stop(reply)
+        with self.assertRaises(KeyboardInterrupt):
+            run(plan, self.root, prior, timeout_seconds=20)
+        peer = Host(lambda _: self.fail("no automatic retry after a failed turn"))
+        peer.turns.update(prior.turns)
+        for _ in range(2):
+            self.assertEqual(run(plan, self.root, peer, timeout_seconds=20)["status"], "peer_failed")
+            with closing(sqlite3.connect(self.root / "board.sqlite3")) as db:
+                self.assertEqual(dict(db.execute(
+                    "SELECT task_id,state FROM dispatches WHERE task_id IN ('A','B','C','Z') AND stage='work'")),
+                    {"A": "obsolete", "B": "applied", "C": "applied", "Z": "peer_failed"})
+
+    def test_expired_lease_cannot_override_a_buffered_handoff_when_ordering_crosses_deadline(self):
+        from auto_run import Run
+
+        def respond(item):
+            name, ctx = item["route"]["id"], item["context"]
+            if "submission" in ctx:
+                return review(ctx)
+            return work(ctx, handoffs=["first" if name == "second" else "second"])
+
+        class Stop(Host):
+            def run_turns(self, prompts, **options):
+                super().run_turns(prompts, **options)
+                raise KeyboardInterrupt
+
+        prior = Stop(respond)
+        with self.assertRaises(KeyboardInterrupt):
+            run(self.plan, self.root, prior, timeout_seconds=20)
+        with closing(sqlite3.connect(self.root / "board.sqlite3")) as db, db:
+            db.execute("UPDATE tasks SET lease_until=CASE WHEN id='first' THEN 1001 ELSE 1500 END")
+        peer = Host(respond)
+        peer.turns.update(prior.turns)
+        clock = [1000]
+        apply = Run.apply
+
+        def expire(runner, job, *args, **kwargs):
+            if job["state"] == "buffered" and not kwargs.get("buffer"):
+                clock[0] = 1001
+            return apply(runner, job, *args, **kwargs)
+
+        with patch("time.time", side_effect=lambda: clock[0]), patch.object(Run, "apply", expire):
+            result = run(self.plan, self.root, peer, timeout_seconds=20)
+        self.assertEqual(result["status"], "completed")
+        with closing(sqlite3.connect(self.root / "board.sqlite3")) as db:
+            self.assertEqual(dict(db.execute(
+                "SELECT task_id,state FROM dispatches WHERE attempt=1 AND stage='work'")),
+                {"first": "obsolete", "second": "applied"})
+
     def test_recovery_waits_for_a_running_sibling_before_resending_a_missing_prompt(self):
         plan = {**self.plan, "peers": [{"alias": x} for x in "abc"],
                 "routes": [route("A"), route("D", ["A"], assignee="a"),
@@ -174,6 +301,49 @@ class LateEvidence(unittest.TestCase):
 
 
 class FileInterruption(unittest.TestCase):
+    def test_atomic_save_while_discarding_original_is_detected_by_both_editions(self):
+        for driver in (develop, dsh_work):
+            with self.subTest(driver=driver.__name__), tempfile.TemporaryDirectory() as tmp:
+                root, run = Path(tmp) / "workspace", Path(tmp) / "run"
+                root.mkdir()
+                run.mkdir()
+                target, editor = root / "report", root / "editor.save"
+                target.write_bytes(b"old")
+                editor.write_bytes(b"concurrent save")
+                before, binding = driver.files.snapshot(root, target.name)
+                change = dict(path=target.name, nonce=uuid4().hex, before=driver.encode(before),
+                              after=driver.encode(b"new"))
+                j = dict(phase="reviewed", attempted=0, workspace=str(root), baseline={target.name: driver.sha(before)},
+                         bindings={target.name: binding}, changes=[change])
+                remove = WorkspaceDirectory.remove
+                attempted = []
+
+                def save(directory, name, identity):
+                    if name.endswith((".original", ".stage")) and not attempted:
+                        attempted.append(name)
+                        try:
+                            editor.replace(target)
+                        except PermissionError:
+                            pass  # Replacement may be excluded by a host lock.
+                    remove(directory, name, identity)
+
+                error = None
+                with patch.object(WorkspaceDirectory, "remove", save):
+                    try:
+                        driver.settle(root, run, j)
+                    except ValueError as exc:
+                        error = exc
+                self.assertTrue(attempted)
+                if editor.exists():
+                    self.assertEqual(target.read_bytes(), b"new")
+                    continue
+                self.assertIsNotNone(error)
+                for _ in range(2):
+                    self.assertEqual(target.read_bytes(), b"concurrent save")
+                    self.assertTrue(any(p.read_bytes() == before for p in (*root.glob("*.original"), *run.glob("*.original"))))
+                    with self.assertRaises(ValueError):
+                        driver.settle(root, run, driver.load(run / "transaction.json"))
+
     def test_rollback_does_not_undo_deletion_of_a_recovered_editor_copy(self):
         for driver in (develop, dsh_work):
             with self.subTest(driver=driver.__name__), tempfile.TemporaryDirectory() as tmp:

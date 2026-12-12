@@ -22,6 +22,22 @@ class DesktopProtocol(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             test_cleanup._sidebar({str(uuid4()): "ordinary chat"})
 
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell provider")
+    def test_offline_sidebar_lists_and_identity(self):
+        tests = Path(__file__).resolve().parent
+        helper = tests / "fixtures" / "sidebar_cases.ps1"
+        source = tests.parent / "scripts" / "desktop_recents.ps1"
+        shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        child = subprocess.run(
+            [str(shell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
+             "-File", str(helper), "-Source", str(source)],
+            capture_output=True, stdin=subprocess.DEVNULL, timeout=40,
+        )
+        self.assertEqual(child.returncode, 0, (child.stdout, child.stderr))
+        results = json.loads(child.stdout)
+        self.assertEqual(len({case["case"] for case in results}), 27)
+        self.assertTrue(all(case["pass"] for case in results))
+
     def test_registration_keeps_task_id_and_exact_test_marker_on_title_retry(self):
         for label in ("planner", "a" * 64):
             with self.subTest(label=label), TemporaryDirectory() as temp:

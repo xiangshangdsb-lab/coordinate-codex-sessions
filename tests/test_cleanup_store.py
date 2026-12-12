@@ -422,6 +422,39 @@ class CleanupStoreTests(unittest.TestCase):
         self.assertIn(("local", self.root, str(self.workspace), display), self.rows())
         self.cli.assert_not_called()
 
+    def test_old_sqlite_catalog_without_table_list_still_checks_foreign_keys_and_triggers(self):
+        class Legacy(sqlite3.Connection):
+            def execute(self, sql, *args):
+                if "table_list" in sql.lower():
+                    raise sqlite3.OperationalError("no such table: pragma_table_list")
+                return super().execute(sql, *args)
+
+        connect = sqlite3.connect
+
+        def legacy(*args, **kwargs):
+            return connect(*args, factory=Legacy, **kwargs)
+
+        with patch.object(sqlite3, "sqlite_version_info", (3, 35, 5)), patch.object(sqlite3, "connect", legacy):
+            with database(self.catalog) as db:
+                db.executescript("""
+                    CREATE TABLE saved(host, thread, FOREIGN KEY(host,thread)
+                        REFERENCES local_thread_catalog(host_id,thread_id) ON DELETE CASCADE);
+                    CREATE TRIGGER clear_all AFTER DELETE ON local_thread_catalog
+                        BEGIN DELETE FROM local_thread_catalog; END;
+                """)
+            self.assertEqual(self.start()["status"], "pending")
+            self.assertEqual(len(self.rows()), 2, "unsafe catalog edit")
+            with database(self.catalog) as db:
+                db.execute("DROP TRIGGER clear_all")
+            self.assertEqual(self.invoke("finish")["status"], "pending")
+            self.assertEqual(len(self.rows()), 2, "unsafe catalog edit")
+            with database(self.catalog) as db:
+                db.execute("DROP TABLE saved")
+            self.assertEqual(self.invoke("finish")["status"], "complete")
+            self.assertEqual(self.rows(), {("local", self.sibling, str(self.workspace), "same title")})
+            self.cli.assert_called_once()
+            self.command.assert_called_once()
+
     def test_existing_catalog_disappears_then_returns_on_retry(self):
         moved = self.catalog.with_suffix(".moved")
         outcome = self.start(lambda: self.catalog.rename(moved))
@@ -698,6 +731,88 @@ class CleanupStoreTests(unittest.TestCase):
         self.assertFalse(intent.exists())
         self.assertEqual(self.invoke("finish")["status"], "pending")
         self.assertIn(("local", self.root, str(self.workspace), "same title"), self.rows())
+
+    def test_recovery_reappearance_during_absence_check_does_not_redelete(self):
+        def capture():
+            with database(self.state) as db:
+                self.original = db.execute("SELECT * FROM threads WHERE id=?", (self.root,)).fetchone()
+            self.log = self.paths[self.root].read_bytes()
+
+        def interrupt(args, **kwargs):
+            self.delete_source(args, **kwargs)
+            raise KeyboardInterrupt
+
+        self.cli.side_effect = interrupt
+        self.assertEqual(self.start(capture)["status"], "pending")
+        absent = store._absent_source
+
+        def reappear(*args, **kwargs):
+            with database(self.state) as db:
+                db.execute("INSERT INTO threads VALUES(?,?,?,?,?,?)", self.original)
+            self.paths[self.root].write_bytes(self.log)
+            return absent(*args, **kwargs)
+
+        with patch.object(store, "_absent_source", reappear):
+            self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.cli.side_effect = self.delete_source
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.assertEqual(self.cli.call_count, 1)
+        self.assertEqual(self.paths[self.root].read_bytes(), self.log)
+
+    def test_locked_intent_after_failed_launch_cannot_authorize_cleanup(self):
+        unlink = Path.unlink
+
+        def busy(path, *args, **kwargs):
+            if path.name == f"delete-{self.root}.json" and path.exists():
+                raise PermissionError("intent locked")
+            return unlink(path, *args, **kwargs)
+
+        def failed(*args, **kwargs):
+            self.remove_source()
+            raise FileNotFoundError("not launched")
+
+        self.cli.side_effect = failed
+        with patch.object(Path, "unlink", busy):
+            self.assertEqual(self.start()["status"], "pending")
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.assertEqual(self.cli.call_count, 1)
+        self.assertIn(("local", self.root, str(self.workspace), "same title"), self.rows())
+
+
+    def test_successful_delete_followed_by_same_turn_reappearance_is_not_retried(self):
+        def delete_and_restore(args, **kwargs):
+            with database(self.state) as db:
+                row = db.execute("SELECT * FROM threads WHERE id=?", (self.root,)).fetchone()
+            self.before = self.paths[self.root].read_bytes()
+            result = self.delete_source(args, **kwargs)
+            self.paths[self.root].write_bytes(self.before)
+            with database(self.state) as db:
+                db.execute("INSERT INTO threads VALUES(?,?,?,?,?,?)", row)
+            return result
+
+        self.cli.side_effect = delete_and_restore
+        self.assertEqual(self.start()["status"], "pending")
+        self.cli.side_effect = self.delete_source
+        for _ in range(2):
+            self.assertEqual(self.invoke("finish")["status"], "pending")
+            self.assertEqual(self.paths[self.root].read_bytes(), self.before)
+        self.cli.assert_called_once()
+        self.command.assert_called_once()
+
+    def test_transcript_alone_reappearing_invalidates_catalog_repair(self):
+        def save():
+            self.before = self.paths[self.root].read_bytes()
+
+        self.assertEqual(self.start(save)["status"], "complete")
+        self.paths[self.root].write_bytes(self.before)
+        self.add_catalog(self.root)
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.paths[self.root].unlink()
+        for _ in range(2):
+            self.assertEqual(self.invoke("finish")["status"], "pending")
+            self.assertIn(("local", self.root, str(self.workspace), "same title"), self.rows())
+        self.cli.assert_called_once()
+        self.command.assert_called_once()
 
     def test_legacy_catalog_only_title_is_not_authority_for_shorter_orphan(self):
         title = "Q" * 95

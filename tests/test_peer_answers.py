@@ -110,6 +110,59 @@ class PeerAnswers(unittest.TestCase):
             self.assertIn("unsuccessful", error.failed_turns)
             self.assertEqual(sum(call.args[0]["method"] == "turn/start" for call in send.call_args_list), 4)
 
+    def test_disposable_timeout_reserves_time_for_bound_interrupt_and_preserves_verified_sibling(self):
+        import os
+        from uuid import uuid4
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CODEX_TEAM_TEST_RUN=folder):
+            rpc = PeerRPC(Path(folder), codex=sys.executable, team_members=True, register_v1_roots=True)
+            roots = [str(uuid4()), str(uuid4())]
+            launched, interrupted, closes = [], [], []
+            clock = [0.0]
+            with patch("test_cleanup.record_created", return_value="") as register:
+                for root in roots:
+                    rpc._register_root({"thread": {"id": root, "sessionId": root, "ephemeral": False}}, created=True)
+                self.assertEqual(register.call_count, 2)
+
+            def send(data, *, deadline):
+                self.assertLess(clock[0], deadline)
+                name, params = data["method"], data["params"]
+                if name == "turn/start":
+                    root = params["threadId"]
+                    launched.append(root)
+                    rpc.messages.put({"id": data["id"], "result": {"turn": {"id": root + "-turn"}}})
+                    if root == roots[0]:
+                        rpc.messages.put({"method": "turn/completed", "params": {"threadId": root,
+                                         "turn": {"id": root + "-turn", **self.completed("keep me")}}})
+                elif name == "turn/interrupt":
+                    interrupted.append((params["threadId"], params["turnId"], deadline))
+                    rpc.messages.put({"id": data["id"], "result": {}})
+                    rpc.messages.put({"method": "turn/completed", "params": {"threadId": params["threadId"],
+                                      "turn": {"id": params["turnId"], "status": "interrupted"}}})
+                else:
+                    self.fail(name)
+
+            receive = rpc._receive
+
+            def timeout(deadline, *args, **kwargs):
+                if rpc.messages.empty():
+                    clock[0] = deadline
+                    raise PeerRPCError("turn/completed: timed out")
+                receive(deadline, *args, **kwargs)
+
+            def close(deadline=None, *, abort=False):
+                closes.append((deadline, abort, (roots[1], roots[1] + "-turn") in rpc.finished_turns))
+
+            with patch.object(rpc, "_send", send), patch.object(rpc, "_receive", timeout), \
+                    patch.object(rpc, "close", close), patch("time.monotonic", side_effect=lambda: clock[0]):
+                with self.assertRaisesRegex(PeerRPCError, "timed out") as caught:
+                    rpc.run_turns(dict.fromkeys(roots, "work"), timeout=100)
+            self.assertEqual(caught.exception.completed_replies, {roots[0]: "keep me"})
+            self.assertEqual(launched, roots)
+            self.assertEqual(interrupted, [(roots[1], roots[1] + "-turn", 100)])
+            self.assertEqual(closes, [(100, False, True)])
+            self.assertLessEqual(clock[0], 100)
+
     def test_timeout_preserves_a_sibling_verified_before_deadline(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"CODEX_HOME": tmp}):
             rpc = self.streaming_batch(Path(tmp))
