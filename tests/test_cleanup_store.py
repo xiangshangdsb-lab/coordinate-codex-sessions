@@ -124,11 +124,20 @@ class CleanupStoreTests(unittest.TestCase):
         with database(self.state) as db:
             db.execute("INSERT INTO thread_spawn_edges VALUES(?,?,'running')", (parent or self.root, child))
 
-    def add_catalog(self, thread, host="local"):
+    def add_catalog(self, thread, host="local", title="same title"):
         with database(self.catalog) as db:
-            db.execute("INSERT INTO local_thread_catalog(host_id,thread_id,cwd,display_title) "
-                       "VALUES(?,?,?,'same title')",
-                       (host, thread, str(self.workspace)))
+            db.execute("INSERT INTO local_thread_catalog(host_id,thread_id,cwd,display_title) VALUES(?,?,?,?)",
+                       (host, thread, str(self.workspace), title))
+
+    def set_local_title(self, thread, title):
+        with database(self.catalog) as db:
+            db.execute("UPDATE local_thread_catalog SET display_title=? WHERE host_id='local' AND thread_id=?",
+                       (title, thread))
+
+    def set_titles(self, thread, name, display_title):
+        with database(self.state) as db:
+            db.execute("UPDATE threads SET name=? WHERE id=?", (name, thread))
+        self.set_local_title(thread, display_title)
 
     def rows(self):
         with database(self.catalog) as db:
@@ -336,6 +345,83 @@ class CleanupStoreTests(unittest.TestCase):
                                        ("local", self.sibling, str(self.workspace), "same title")})
         self.assertTrue(self.paths[self.sibling].is_file())
 
+    def test_long_titles_allow_tree_cleanup_and_reappearing_local_projection(self):
+        root_name = "会话清理交接记录" * 11
+        child_name = "child cleanup receipt " * 4 + "review"
+        root_display = root_name[:79] + "…"
+        child_display = child_name[:79] + "…"
+
+        def prepare():
+            self.child = self.add_thread(parent=self.root)
+            self.link(self.child)
+            self.set_titles(self.root, root_name, root_display)
+            self.set_titles(self.child, child_name, child_display)
+            self.add_catalog(self.child, host="remote", title=child_display)
+
+        self.cli.side_effect = self.remove_leaf
+        outcome = self.start(prepare)
+        self.assertEqual(outcome["status"], "complete", outcome)
+        survivors = {("remote", self.child, str(self.workspace), child_display),
+                     ("local", self.sibling, str(self.workspace), "same title")}
+        self.assertEqual(self.rows(), survivors)
+        with database(self.state) as db:
+            self.assertEqual(db.execute("SELECT id FROM threads").fetchall(), [(self.sibling,)])
+        self.add_catalog(self.child, title=child_display)
+        for _ in range(2):
+            outcome = self.invoke("finish")
+            self.assertEqual(outcome["status"], "complete", outcome)
+            self.assertEqual(self.rows(), survivors)
+        self.assertEqual([call.args[0][1:] for call in self.cli.call_args_list],
+                         [["delete", "--force", self.child], ["delete", "--force", self.root]])
+        self.command.assert_called_once()
+
+    def test_unverified_long_title_projections_block_deletion_and_orphan_repair(self):
+        name = "0123456789" * 9
+
+        def check_projections(source_present):
+            for display in (name[:79], name[:78] + "…", name[:80] + "…", name[:79] + "...",
+                            name[:78] + "X…", "renamed chat"):
+                with self.subTest(display=display, source_present=source_present):
+                    self.set_local_title(self.root, display)
+                    outcome = self.invoke("finish")
+                    self.assertEqual(outcome["status"], "pending", outcome)
+                    self.assertIn("title", outcome["results"][self.root]["reason"])
+                    self.assertEqual(self.paths[self.root].is_file(), source_present)
+                    self.assertIn(("local", self.root, str(self.workspace), display), self.rows())
+
+        self.freeze_after_failed_delete(lambda: self.set_titles(self.root, name, name))
+        self.cli.side_effect = self.delete_source
+        check_projections(source_present=True)
+        self.cli.assert_not_called()
+        self.set_local_title(self.root, name)
+        outcome = self.invoke("finish")
+        self.assertEqual(outcome["status"], "complete", outcome)
+        self.add_catalog(self.root)
+        check_projections(source_present=False)
+        self.cli.assert_called_once()
+
+    def test_eighty_character_name_requires_the_full_catalog_title(self):
+        name = "0123456789" * 8
+        display = name[:79] + "…"
+        outcome = self.start(lambda: self.set_titles(self.root, name, display))
+        self.assertEqual(outcome["status"], "pending", outcome)
+        self.assertIn("title", outcome["results"][self.root]["reason"])
+        self.assertIn(("local", self.root, str(self.workspace), display), self.rows())
+        self.cli.assert_not_called()
+
+    def test_renamed_source_with_same_desktop_preview_stays_pending(self):
+        name = "0123456789" * 9
+        self.freeze_after_failed_delete(lambda: self.set_titles(self.root, name, name))
+        self.cli.side_effect = self.delete_source
+        display = name[:79] + "…"
+        self.set_titles(self.root, name + " revised", display)
+        outcome = self.invoke("finish")
+        self.assertEqual(outcome["status"], "pending", outcome)
+        self.assertIn("title", outcome["results"][self.root]["reason"])
+        self.assertTrue(self.paths[self.root].is_file())
+        self.assertIn(("local", self.root, str(self.workspace), display), self.rows())
+        self.cli.assert_not_called()
+
     def test_existing_catalog_disappears_then_returns_on_retry(self):
         moved = self.catalog.with_suffix(".moved")
         outcome = self.start(lambda: self.catalog.rename(moved))
@@ -487,6 +573,29 @@ class CleanupStoreTests(unittest.TestCase):
         self.assertFalse(self.paths[self.root].exists())
         self.assertEqual(self.rows(), {("local", self.sibling, str(self.workspace), "same title")})
 
+    def test_run_waits_for_unowned_writer_marker_released_after_two_seconds(self):
+        release_after = 2.0
+        elapsed = 0.0
+
+        def advance(seconds):
+            nonlocal elapsed
+            if elapsed < release_after <= elapsed + seconds:
+                self.cli.assert_not_called()
+                self.lock.unlink()  # The fixture's writer releases its marker.
+            elapsed += seconds
+
+        self.owners.side_effect = [self.owners.return_value] * 64
+        with patch.multiple(store.time, monotonic=lambda: elapsed, sleep=advance):
+            outcome = self.start(lambda: self.lock.touch())
+        self.assertGreaterEqual(elapsed, release_after, "cleanup returned before the fixture released its marker")
+        self.assertEqual(outcome["status"], "complete", outcome)
+        self.assertFalse(self.lock.exists())
+        self.assertFalse(self.paths[self.root].exists())
+        self.assertEqual(self.rows(), {("local", self.sibling, str(self.workspace), "same title")})
+        self.assertEqual(self.invoke("finish")["status"], "complete")
+        self.cli.assert_called_once()
+        self.command.assert_called_once()
+
     def test_persistent_unowned_writer_marker_reaches_pending_without_deleting(self):
         # Limit successful owner probes so a runaway polling loop fails the test.
         self.owners.side_effect = [self.owners.return_value] * 64
@@ -589,6 +698,25 @@ class CleanupStoreTests(unittest.TestCase):
         self.assertFalse(intent.exists())
         self.assertEqual(self.invoke("finish")["status"], "pending")
         self.assertIn(("local", self.root, str(self.workspace), "same title"), self.rows())
+
+    def test_desktop_pin_at_the_final_grant_stops_cli_and_retains_source(self):
+        save = store._save
+        settings = self.home / ".codex-global-state.json"
+
+        def pinned(path, value):
+            save(path, value)
+            if path.name == f"delete-{self.root}.json":
+                settings.write_text(json.dumps({"pinned-thread-ids": [self.root]}), encoding="utf-8")
+
+        with patch.object(store, "_save", side_effect=pinned):
+            result = self.start()
+        self.assertEqual(result["status"], "pending")
+        self.assertEqual(self.cli.call_count, 0)
+        self.assertTrue(self.paths[self.root].exists())
+        self.assertFalse((self.run_dir / f"delete-{self.root}.json").exists())
+        settings.write_text('{"pinned-thread-ids":[]}', encoding="utf-8")
+        self.assertEqual(self.invoke("finish")["status"], "complete")
+        self.cli.assert_called_once()
 
     def test_pin_committed_while_flushing_grant_prevents_dispatch(self):
         save = store._save

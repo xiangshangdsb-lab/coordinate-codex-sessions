@@ -110,6 +110,13 @@ class StructuredRecoveryTests(unittest.TestCase):
                 self.assertTrue(sent[-1].startswith("stage-2\n"))
                 self.assertIn("Completed turn has no final answer", sent[-1])
 
+    def test_invalid_unicode_in_a_nested_field_spends_one_correction(self):
+        self.rpc.find_turn.side_effect = [None, None]
+        invalid = json.dumps({**ANSWER, "limits": ["\udcff"]})
+        self.rpc.run_turns.side_effect = [{"root": invalid}, {"root": json.dumps(ANSWER)}]
+        self.assertEqual(self.recover(), ANSWER)
+        self.assertEqual(self.rpc.run_turns.call_count, 2)
+
     def test_communication_error_propagates_without_spending_a_correction(self):
         self.rpc.find_turn.return_value = None
         self.rpc.run_turns.side_effect = PeerRPCError("Disconnected")

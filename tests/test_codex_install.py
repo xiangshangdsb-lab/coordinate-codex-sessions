@@ -128,6 +128,48 @@ class CodexInstallerTests(unittest.TestCase):
         self.assertEqual(self.guide.read_bytes(), latest)
         self.assertFalse((self.skill / "SKILL.md").exists())
 
+    def test_upgrade_rollback_retains_editor_deletion_and_detached_original(self):
+        self.run_install()
+        target = self.skill / "SKILL.md"
+        old = target.read_bytes()
+        (self.source / "SKILL.md").write_bytes(b"next version")
+        real = install_files.Change.publish
+
+        def remove_then_fail(change):
+            if change.path == target:
+                real(change)
+                target.unlink()
+                raise OSError("simulated installation error")
+            real(change)
+
+        with patch.object(install_files.Change, "publish", remove_then_fail):
+            with self.assertRaises((OSError, ValueError)):
+                self.run_install()
+        self.assertFalse(target.exists(), "installation rollback undid the editor deletion")
+        backup, = self.skill.glob(".coordinate-install-*/original")
+        self.assertEqual(backup.read_bytes(), old)
+        with self.assertRaisesRegex(ValueError, "operations.jsonl"):
+            self.run_install()
+
+    def test_post_commit_change_keeps_backup_and_reports_incomplete_cleanup(self):
+        self.run_install()
+        target = self.skill / "SKILL.md"
+        old = target.read_bytes()
+        (self.source / "SKILL.md").write_bytes(b"next version")
+        record = install_files.record
+
+        def concurrent_edit(log, **event):
+            record(log, **event)
+            if event.get("status") == "committed":
+                target.write_bytes(b"local work")
+
+        with patch.object(install_files, "record", side_effect=concurrent_edit):
+            with self.assertRaisesRegex(ValueError, "committed"):
+                self.run_install()
+        self.assertEqual(target.read_bytes(), b"local work")
+        backup, = self.skill.glob(".coordinate-install-*/original")
+        self.assertEqual(backup.read_bytes(), old)
+
     def test_killed_upgrade_leaves_a_clear_recovery_diagnostic(self):
         self.run_install()
         target = self.skill / "SKILL.md"

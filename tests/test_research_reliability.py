@@ -82,6 +82,27 @@ class ResearchReliabilityTests(unittest.TestCase):
         return {"goal": "Evaluate the routes", "cwd": str(self.directory), "acceptance": "Check evidence",
                 "peers": [{"alias": "a"}, {"alias": "b"}], "routes": list(routes)}
 
+    def test_unencodable_reply_retries_only_the_affected_route_and_stage(self):
+        for stage in ("work", "review"):
+            with self.subTest(stage=stage):
+                calls = []
+
+                def respond(item):
+                    name, ctx = item["route"]["id"], item["context"]
+                    role = "review" if "submission" in ctx else "work"
+                    value = review(ctx) if role == "review" else work(ctx)
+                    if name == "first" and role == stage and (name, role) not in calls:
+                        value["note" if role == "review" else "findings"] = "invalid \udcff"
+                    calls.append((name, role))
+                    return value
+
+                result = run(self.plan(route("first"), route("sibling")), self.directory / stage,
+                             Host(respond), timeout_seconds=30)
+                self.assertEqual(result["status"], "completed")
+                self.assertCountEqual(calls, [("first", "work"), ("first", "review"),
+                                              ("sibling", "work"), ("sibling", "review"), ("first", stage)])
+                auto.report(result).encode("utf-8")
+
     def test_formal_late_revise_requires_new_work_even_when_handoff_disappears_on_resume(self):
         observed_revision = []
         withdrawn_rechecks = []

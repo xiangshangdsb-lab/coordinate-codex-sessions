@@ -23,7 +23,7 @@ class RecoveryTests(unittest.TestCase):
         self.first = self.root / "first.txt"
         self.second = self.root / "later.txt"
 
-    def interrupt_before_second(self, original=None):
+    def reviewed_journal(self, original):
         if original is not None:
             self.first.write_bytes(original)
         paths = [self.first.name, self.second.name]
@@ -35,6 +35,10 @@ class RecoveryTests(unittest.TestCase):
             journal["bindings"][rel] = binding
             journal["changes"].append({"path": rel, "before": files.encode(before),
                                        "after": files.encode(b"approved"), "nonce": uuid4().hex})
+        return journal
+
+    def interrupt_before_second(self, original=None):
+        journal = self.reviewed_journal(original)
 
         def interrupt(root, rel, *args):
             if rel == self.second.name:
@@ -46,6 +50,66 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.first.read_bytes(), b"approved")
         self.assertFalse(self.second.exists())
         return develop.load(self.run / "transaction.json")
+
+    def interrupt_after_first_publish(self, original):
+        self.second.write_bytes(b"later original")
+        journal = self.reviewed_journal(original)
+        install = develop.install_one
+
+        def interrupt(*args):
+            install(*args)
+            raise KeyboardInterrupt
+
+        with patch.object(develop, "install_one", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            develop.settle(self.root, self.run, journal)
+        journal = develop.load(self.run / "transaction.json")
+        self.assertEqual(journal["phase"], "applying")
+        self.assertEqual(journal["attempted"], 1)
+        self.assertEqual(journal.get("installed", 0), 0)
+        stage = files.transaction_file(self.first, journal["changes"][0]["nonce"], ".stage")
+        self.assertTrue(stage.samefile(self.first))
+        self.assertEqual(self.first.read_bytes(), b"approved")
+        self.assertEqual(self.second.read_bytes(), b"later original")
+        return journal
+
+    def check_deleted_publication(self, original):
+        journal = self.interrupt_after_first_publish(original)
+        backup = files.transaction_file(self.first, journal["changes"][0]["nonce"], ".original")
+        if original is not None:
+            backup_inode = backup.stat().st_ino
+        later = files.snapshot(self.root, self.second.name)
+        self.first.unlink()
+        for _ in range(2):
+            journal = develop.load(self.run / "transaction.json")
+            with self.assertRaisesRegex(ValueError, r"first\.txt"):
+                develop.settle(self.root, self.run, journal)
+            phase = develop.load(self.run / "transaction.json")["phase"]
+            self.assertNotIn(phase, ("committed", "rolled_back"))
+            self.assertFalse(self.first.exists())
+            self.assertEqual(files.snapshot(self.root, self.second.name), later)
+            if original is not None:
+                self.assertEqual(backup.stat().st_ino, backup_inode)
+                self.assertEqual(backup.read_bytes(), original)
+
+    def test_deleted_new_file_conflicts_before_install_count_is_saved(self):
+        self.check_deleted_publication(None)
+
+    def test_deleted_replacement_conflicts_before_install_count_is_saved(self):
+        self.check_deleted_publication(b"original")
+
+    def check_unchanged_publication(self, original):
+        journal = self.interrupt_after_first_publish(original)
+        develop.settle(self.root, self.run, journal)
+        self.assertEqual(develop.load(self.run / "transaction.json")["phase"], "committed")
+        self.assertEqual(self.first.read_bytes(), b"approved")
+        self.assertEqual(self.second.read_bytes(), b"approved")
+        self.assertCountEqual(self.root.iterdir(), [self.first, self.second])
+
+    def test_unchanged_new_file_resumes_before_install_count_is_saved(self):
+        self.check_unchanged_publication(None)
+
+    def test_unchanged_replacement_resumes_before_install_count_is_saved(self):
+        self.check_unchanged_publication(b"original")
 
     def test_resume_verifies_completed_files_and_only_installs_remaining_files(self):
         journal = self.interrupt_before_second(b"original")

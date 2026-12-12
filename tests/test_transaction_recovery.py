@@ -12,6 +12,39 @@ import dsh_work
 
 
 class ColdResume(unittest.TestCase):
+    def test_failed_second_install_does_not_undo_an_external_deletion(self):
+        for driver in (develop, dsh_work):
+            with self.subTest(driver=driver.__name__), tempfile.TemporaryDirectory() as tmp:
+                root, run = Path(tmp) / "project", Path(tmp) / "run"
+                root.mkdir()
+                run.mkdir()
+                first = root / "first.txt"
+                first.write_bytes(b"original")
+                journal = {"phase": "reviewed", "attempted": 0, "workspace": str(root),
+                           "baseline": {"first.txt": driver.sha(b"original"), "last.txt": None},
+                           "changes": [{"path": name, "nonce": uuid4().hex, "before": driver.encode(before),
+                                        "after": driver.encode(b"approved")}
+                                       for name, before in (("first.txt", b"original"), ("last.txt", None))]}
+                install = driver.install_one
+
+                def fail_after_deletion(workspace, name, *args):
+                    if name == "last.txt":
+                        self.assertEqual(first.read_bytes(), b"approved")
+                        first.unlink()
+                        raise OSError("second install interrupted")
+                    install(workspace, name, *args)
+
+                with patch.object(driver, "install_one", side_effect=fail_after_deletion), self.assertRaises(ValueError):
+                    driver.settle(root, run, journal)
+                self.assertFalse(first.exists(), "rollback recreated the path deleted by an editor")
+                self.assertFalse((root / "last.txt").exists())
+                backup, = root.glob("*.original")
+                self.assertEqual(backup.read_bytes(), b"original")
+                with self.assertRaises(ValueError):
+                    driver.settle(root, run, driver.load(run / "transaction.json"))
+                self.assertFalse(first.exists())
+                self.assertTrue(backup.is_file())
+
     def test_later_conflict_preserves_first_backup_in_both_editions(self):
         self.check_conflict("project")
 

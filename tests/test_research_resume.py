@@ -3,6 +3,7 @@
 from collections import Counter
 from contextlib import closing, ExitStack, redirect_stderr
 import io
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -186,6 +187,179 @@ class ResearchFlow(unittest.TestCase):
             observed, [("accepted", 2, "accepted", 2)],
             "Expected only the approved revision at dispatch (database state/version, prompt state/version)",
         )
+
+    def test_cold_review_waits_for_reopened_grandparent(self):
+        # A pending review may already have a stored answer, or may not have been delivered.
+        for saved in (True, False):
+            with self.subTest(saved=saved):
+                path = self.directory / str(saved)
+                db = path / "board.sqlite3"
+                plan = self.plan(route("a"), route("b", ["a"]), route("c", ["b"]))
+
+                class StopAtReview(Host):
+                    def run_turns(self, prompts, **options):
+                        with closing(board.connect(db, "ro")) as conn:
+                            stop = conn.execute("select 1 from dispatches where task_id='c' "
+                                                "and stage='review' and state='sent'").fetchone()
+                        if stop:
+                            if saved:
+                                super().run_turns(prompts, **options)
+                            raise KeyboardInterrupt
+                        return super().run_turns(prompts, **options)
+
+                def answer(item):
+                    ctx = item["context"]
+                    return review(ctx) if "submission" in ctx else work(ctx)
+
+                first = StopAtReview(answer)
+                with self.assertRaises(KeyboardInterrupt):
+                    run(plan, path, first, timeout_seconds=30)
+                with closing(board.connect(db)) as conn, conn:
+                    Run.reopen_for_revision(conn, "a", "b", "New source")
+                observed = []
+
+                def resumed(item):
+                    if item["route"]["id"] == "c":
+                        with closing(board.connect(db, "ro")) as conn:
+                            observed.append((board.task(conn, "a")["state"], conn.execute(
+                                "SELECT COUNT(*) FROM events WHERE task_id='b' AND kind='late_handoff_review'"
+                            ).fetchone()[0]))
+                    return answer(item)
+
+                host = Host(resumed)
+                host.turns.update(first.turns)
+                result = run(plan, path, host, timeout_seconds=30)
+                with closing(board.connect(db, "ro")) as conn:
+                    states = [r[0] for r in conn.execute(
+                        "SELECT state FROM dispatches WHERE task_id='c' AND stage='review' ORDER BY id")]
+                self.assertEqual((result["status"], states, observed),
+                                 ("completed", ["obsolete", "applied"], [("accepted", 1)]))
+
+    def test_pending_chain_resumes_with_unchanged_approvals(self):
+        self.check_pending_chain(revision=None)
+
+    def test_pending_chain_restarts_only_after_the_middle_route_is_rechecked(self):
+        self.check_pending_chain(revision="accept")
+
+    def test_pending_chain_stays_idle_after_a_failed_revision(self):
+        self.check_pending_chain(revision="revise")
+
+    def check_pending_chain(self, revision):
+        for saved in (False, True):
+            for lease_offset in (-1, 1):
+                with self.subTest(saved=saved, lease_offset=lease_offset, revision=revision):
+                    self.resume_pending_chain(saved, lease_offset, revision)
+
+    def resume_pending_chain(self, saved, lease_offset, revision):
+        directory = self.directory / f"{saved}-{lease_offset}-{revision}"
+        db = directory / "board.sqlite3"
+        plan = self.plan(route("first", assignee="a"), route("middle", ["first"]), route("last", ["middle"]))
+
+        class StopAtLast(Host):
+            def run_turns(self, prompts, **options):
+                with closing(board.connect(db, "ro")) as conn:
+                    pending = conn.execute("SELECT prompt FROM dispatches WHERE task_id = 'last' "
+                                           "AND stage = 'work' AND state = 'sent'").fetchone()
+                if pending and pending["prompt"] in prompts.values():
+                    if saved:
+                        super().run_turns(prompts, **options)
+                    raise KeyboardInterrupt
+                return super().run_turns(prompts, **options)
+
+        original = StopAtLast(lambda item: review(item["context"]) if "submission" in item["context"]
+                              else work(item["context"], findings="Original " + item["route"]["id"]))
+        with self.assertRaises(KeyboardInterrupt):
+            run(plan, directory, original, timeout_seconds=30, max_rounds=1)
+        with closing(board.connect(db)) as conn, conn:
+            old, = conn.execute("SELECT * FROM dispatches WHERE task_id = 'last'")
+            self.assertEqual(old["state"], "sent")
+            root = board.participant(conn, old["actor"])["thread_id"]
+            marker = old["prompt"].splitlines()[0]
+            reply = original.find_turn(root, marker)
+            self.assertEqual(reply is not None, saved)
+            resume_at = board.task(conn, "last")["lease_until"] + lease_offset
+            if revision:
+                Run.reopen_for_revision(conn, "first", "b", "Late evidence")
+                self.assertEqual(board.task(conn, "first")["state"], "ready")
+            self.assertEqual(board.task(conn, "middle")["state"], "accepted")
+
+        rechecks_at_delivery = []
+
+        def answer(item):
+            name, ctx = item["route"]["id"], item["context"]
+            if "submission" in ctx:
+                if name == "first" and revision:
+                    return review(ctx, verdict=revision)
+                if name == "middle" and "late_review" in ctx:
+                    source, = ctx["cross_route_context"]
+                    return review(ctx, note=f"Checked {source['findings']} ({source['review_state']})")
+                return review(ctx)
+            if name == "last":
+                with closing(board.connect(db, "ro")) as conn:
+                    rechecks_at_delivery.append(conn.execute(
+                        "SELECT count(*) FROM events WHERE task_id = 'middle' AND kind = 'late_handoff_review'"
+                    ).fetchone()[0])
+            return work(ctx, findings="Resumed " + name)
+
+        resumed = Host(answer)
+        resumed.turns.update(original.turns)
+        with patch("time.time", return_value=resume_at):
+            result = run(plan, directory, resumed, timeout_seconds=30, max_rounds=1)
+        rows = {row["id"]: row for row in result["routes"]}
+        with closing(board.connect(db, "ro")) as conn:
+            history, *later_work = conn.execute(
+                "SELECT id, attempt, state, output FROM dispatches WHERE task_id = 'last' AND stage = 'work' ORDER BY id"
+            )
+            submitted = [json.loads(row[0])["result"] for row in conn.execute(
+                "SELECT detail FROM events WHERE task_id = 'last' AND kind = 'submit' ORDER BY id"
+            )]
+
+        self.assertEqual(history["id"], old["id"])
+        if revision is None:
+            expected = "Original last" if saved else "Resumed last"
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(history["state"], "applied")
+            self.assertEqual(later_work, [])
+            self.assertEqual(rechecks_at_delivery, [] if saved else [0])
+            self.assertEqual(submitted, [expected])
+            self.assertEqual(rows["last"]["result"], expected)
+            return
+
+        self.assertEqual(history["state"], "obsolete",
+                         f"Last submissions: {submitted}, middle rechecks at delivery: {rechecks_at_delivery}")
+        self.assertEqual(resumed.find_turn(root, marker), reply)
+        self.assertEqual(json.loads(history["output"]) if history["output"] is not None else None,
+                         json.loads(reply["output"]) if saved else None)
+        report = auto.report(result)
+        self.assertNotIn("Original last", report)
+        self.assertIn(("first", 2, revision), [(entry["route_id"], entry["attempt"], entry["verdict"])
+                                              for entry in result["discussion"]])
+        if revision == "revise":
+            self.assertEqual(result["status"], "blocked")
+            self.assertEqual(later_work, [])
+            self.assertEqual(rechecks_at_delivery, [])
+            self.assertEqual(submitted, [])
+            self.assertIsNone(rows["last"]["submission"])
+            self.assertNotIn("Resumed last", report)
+            self.assertEqual(rows["middle"]["disposition"], "unknown")
+            self.assertIn("等待复核", report.split("## middle\n", 1)[1].split("## ", 1)[0])
+        else:
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual([job["state"] for job in later_work], ["applied"])
+            self.assertEqual(rows["middle"]["late_review"]["note"], "Checked Resumed first (accepted)")
+            self.assertEqual(rechecks_at_delivery, [1])
+            with closing(board.connect(db, "ro")) as conn:
+                events = conn.execute(
+                    "SELECT kind, detail FROM events WHERE (task_id = 'middle' AND kind = 'late_handoff_review') "
+                    "OR (task_id = 'last' AND kind = 'claim') ORDER BY id"
+                )
+                order = [(kind, json.loads(detail)["attempt" if kind == "claim" else "verdict"])
+                         for kind, detail in events]
+            self.assertEqual(order, [("claim", old["attempt"]), ("late_handoff_review", "accept"),
+                                     ("claim", later_work[0]["attempt"])])
+            self.assertEqual(submitted, ["Resumed last"])
+            self.assertEqual(rows["last"]["result"], "Resumed last")
+            self.assertIn("Resumed last", report)
 
     def check_transitive_prerequisite(self, *, reject_revision):
         # The resource makes "last" eligible in the same batch as the

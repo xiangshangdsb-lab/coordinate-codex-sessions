@@ -334,6 +334,35 @@ class Wave(unittest.TestCase):
                                         separators=(",", ":"), sort_keys=True).encode()
             self.assertEqual(hashlib.sha256(expected_basis).hexdigest(), result["evidence"][label]["baseline_sha256"])
 
+    def test_bad_unicode_spends_only_the_affected_workers_retry(self):
+        for broken in ("author", "review"):
+            with self.subTest(broken=broken):
+                calls = {"author": [], "review": []}
+
+                class MockRPC:
+                    def start_root(self):
+                        return str(uuid4())
+
+                    def run_turns(self, prompts, timeout, schema):
+                        stage = "review" if schema == work.REVIEW else "author"
+                        calls[stage].append(list(prompts))
+                        good = ({"approved": True, "reason": "checked"} if stage == "review" else
+                                {"outcome": "satisfied", "summary": "checked", "edits": []})
+                        replies = dict.fromkeys(prompts, json.dumps(good))
+                        if stage == broken and len(calls[stage]) == 1:
+                            damaged = {**good, ("reason" if stage == "review" else "summary"): "\udcff"}
+                            replies[next(iter(prompts))] = json.dumps(damaged)
+                        return replies
+
+                directory = self.run / broken
+                directory.mkdir()
+                result = {}
+                self.assertEqual(work.collaborate(MockRPC(), self.plan, self.before, directory,
+                                                 time.monotonic() + 10, result), {})
+                self.assertEqual(calls[broken][1:], [[calls[broken][0][0]]])
+                self.assertEqual(len(calls["review" if broken == "author" else "author"]), 1)
+                self.assertTrue(all(row["approved"] for row in result["evidence"].values()))
+
     def test_missing_author_final_retries_only_missing_assignment(self):
         calls, review_calls = [], []
 

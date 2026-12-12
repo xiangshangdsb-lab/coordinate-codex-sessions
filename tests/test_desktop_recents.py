@@ -1,0 +1,115 @@
+"""Exercise the Desktop handoff with sealed, disposable local stores only."""
+
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tests")]
+
+import test_cleanup as launcher
+import test_cleanup_store as fixtures
+from peer_rpc import PeerRPC
+
+
+class DesktopRecents(unittest.TestCase):
+    def setUp(self):
+        # Use the same real SQLite / transcript fixtures as the deletion tests.
+        self.case = fixtures.CleanupStoreTests()
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+        self.stack = self.case.stack
+        self.stack.enter_context(patch.object(launcher, "_desktop_host", return_value=True, create=True))
+        self.sidebar = self.stack.enter_context(patch.object(launcher, "_sidebar", create=True))
+        self.sidebar.return_value = {"removed": [], "remaining": []}
+
+    def start(self, *, tagged=True, pinned=False):
+        c = self.case
+
+        def launch(command, workspace, env):
+            c.root, c.sibling = c.add_thread(), c.add_thread(active=True)
+            self.tag = f"[CT:{c.root}] "
+            self.title = (self.tag if tagged else "") + "Title test"
+            with patch.dict(os.environ, env):
+                rpc = PeerRPC(workspace, team_members=True)
+                receipt = {"thread": {"id": c.root, "sessionId": c.root, "ephemeral": False}}
+                with patch.object(rpc, "_request", side_effect=[receipt, {}]) as send:
+                    self.assertEqual(rpc.start_root(title="Title test"), c.root)
+                    self.requested = send.call_args.args[1]["name"]
+            with fixtures.database(c.state) as db:
+                db.execute("UPDATE threads SET name=?, is_pinned=? WHERE id=?", (self.title, pinned, c.root))
+            with fixtures.database(c.catalog) as db:
+                db.execute("UPDATE local_thread_catalog SET display_title=? WHERE thread_id=?", (self.title, c.root))
+            return {"status": "passed", "exit_code": 0}
+
+        c.command.side_effect = launch
+        return self.invoke("run", "--workspace", str(c.workspace), "--", "fixture-test")
+
+    def invoke(self, *args):
+        action, *rest = args
+        with redirect_stdout(io.StringIO()) as out:
+            code = launcher.main([action, "--run-dir", str(self.case.run_dir), *rest])
+        outcome = json.loads(out.getvalue())
+        self.assertEqual(outcome["test"], {"status": "passed", "exit_code": 0})
+        return code, outcome
+
+    def test_only_tagged_registered_roots_after_confirmed_deletion(self):
+        c = self.case
+
+        def inspect(titles):
+            self.assertEqual(titles, {c.root: self.title})
+            self.assertFalse(c.paths[c.root].exists())
+            self.assertTrue(c.paths[c.sibling].is_file())
+            self.assertEqual(c.rows(), {("local", c.sibling, str(c.workspace), "same title")})
+            return {"removed": [c.root], "remaining": []}
+
+        self.sidebar.side_effect = inspect
+        code, result = self.start()
+        self.assertEqual(self.requested, self.title)
+        self.sidebar.assert_called_once()
+        self.assertEqual((code, result["cleanup"]["status"]), (0, "complete"))
+        self.assertEqual(result["recents"]["status"], "checked")
+        self.assertEqual(result["recents"]["removed"], [c.root])
+
+    def test_stale_cache_rechecked_without_repeating_the_test_or_delete(self):
+        c = self.case
+        self.sidebar.side_effect = lambda titles: {"removed": [], "remaining": [c.root]}
+        code, result = self.start()
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "complete"))
+        self.assertEqual(result["recents"]["status"], "pending")
+        self.sidebar.side_effect = None
+        code, result = self.invoke("finish")
+        self.assertEqual((code, result["recents"]["status"]), (0, "checked"))
+        self.assertEqual(self.sidebar.call_count, 2)
+        c.cli.assert_called_once()
+        c.command.assert_called_once()
+
+    def test_unavailable_ui_cannot_report_an_observed_cleanup(self):
+        self.sidebar.side_effect = OSError("UI not available")
+        _, result = self.start()
+        self.assertEqual(result["cleanup"]["status"], "complete")
+        self.assertEqual(result.get("recents", {}).get("status"), "unverified")
+
+    def test_unrelated_returned_ids_cannot_report_success(self):
+        self.sidebar.return_value = {"removed": [str(uuid4())], "remaining": []}
+        _, result = self.start()
+        self.assertEqual(result.get("recents", {}).get("status"), "unverified")
+
+    def test_untagged_title_never_selects_a_sidebar_row(self):
+        _, result = self.start(tagged=False)
+        self.sidebar.assert_not_called()
+        self.assertEqual(result["cleanup"]["status"], "complete")
+        self.assertEqual(result.get("recents", {}).get("status"), "unverified")
+
+    def test_pending_backend_never_invokes_a_sidebar_action(self):
+        code, result = self.start(pinned=True)
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        self.sidebar.assert_not_called()
+        self.case.cli.assert_not_called()
+
