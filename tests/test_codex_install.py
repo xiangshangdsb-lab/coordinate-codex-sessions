@@ -128,6 +128,54 @@ class CodexInstallerTests(unittest.TestCase):
         self.assertEqual(self.guide.read_bytes(), latest)
         self.assertFalse((self.skill / "SKILL.md").exists())
 
+    def test_interrupt_inside_link_after_publish_restores_original_unless_deleted(self):
+        self.run_install()
+        target = self.skill / "SKILL.md"
+        old = target.read_bytes()
+        (self.source / "SKILL.md").write_bytes(b"replacement")
+        link = install_files.link
+
+        def cut(source, dest, src, dst):
+            link(source, dest, src, dst)
+            if dest == target and source.name == "new":
+                if deleted:
+                    target.unlink()
+                raise KeyboardInterrupt
+
+        with patch.object(install_files, "link", side_effect=cut):
+            deleted = False
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_install()
+            self.assertEqual(target.read_bytes(), old)
+            deleted = True
+            with self.assertRaises(ValueError):
+                self.run_install()
+        self.assertFalse(target.exists())
+        backup, = self.skill.glob(".coordinate-install-*/original")
+        self.assertEqual(backup.read_bytes(), old)
+
+    def test_unknown_install_link_outcome_cannot_overwrite_an_external_deletion(self):
+        import errno
+
+        self.run_install()
+        target = self.skill / "SKILL.md"
+        old = target.read_bytes()
+        (self.source / "SKILL.md").write_bytes(b"replacement")
+        link = install_files.link
+
+        def uncertain(source, destination, src, dst):
+            link(source, destination, src, dst)
+            if destination == target and source.name == "new":
+                target.unlink()
+                raise OSError(errno.EIO, "outcome unknown after link")
+
+        with patch.object(install_files, "link", side_effect=uncertain):
+            with self.assertRaises((OSError, ValueError)):
+                self.run_install()
+        self.assertFalse(target.exists())
+        backup, = self.skill.glob(".coordinate-install-*/original")
+        self.assertEqual(backup.read_bytes(), old)
+
     def test_upgrade_rollback_retains_editor_deletion_and_detached_original(self):
         self.run_install()
         target = self.skill / "SKILL.md"

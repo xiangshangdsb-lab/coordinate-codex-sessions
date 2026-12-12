@@ -138,6 +138,20 @@ class DesktopRecents(unittest.TestCase):
         self.sidebar.assert_not_called()
         self.assertIn(("remote", c.root, str(c.workspace), self.title), c.rows())
 
+    def test_case_variant_marker_on_another_host_prevents_archive(self):
+        c = self.case
+
+        def remote_copy(args, **kwargs):
+            result = c.delete_source(args, **kwargs)
+            c.add_catalog(c.sibling, host="remote", title="alias " + self.tag.upper())
+            return result
+
+        c.cli.side_effect = remote_copy
+        _, result = self.start()
+        self.assertEqual(result["cleanup"]["status"], "complete")
+        self.assertEqual(result.get("recents", {}).get("status"), "unverified")
+        self.sidebar.assert_not_called()
+
     def test_pending_backend_never_invokes_a_sidebar_action(self):
         code, result = self.start(pinned=True)
         self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))

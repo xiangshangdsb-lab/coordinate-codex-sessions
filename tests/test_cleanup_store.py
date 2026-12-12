@@ -699,6 +699,132 @@ class CleanupStoreTests(unittest.TestCase):
         self.assertEqual(self.invoke("finish")["status"], "pending")
         self.assertIn(("local", self.root, str(self.workspace), "same title"), self.rows())
 
+    def test_legacy_catalog_only_title_is_not_authority_for_shorter_orphan(self):
+        title = "Q" * 95
+        self.assertEqual(self.start(lambda: self.set_titles(self.root, title, title))["status"], "complete")
+        store_path = self.run_dir / "session-store.json"
+        record = json.loads(store_path.read_bytes())
+        tree = record["trees"][self.root]
+        # Legacy receipts could fill 'title' from the catalog without a source name.
+        tree[self.root] = {k: tree[self.root][k] for k in
+                           ("parent", "paths", "evidence", "title", "confirmed_absent")}
+        store_path.write_text(json.dumps(record), encoding="utf-8")
+        self.add_catalog(self.root, title=title[:79] + "…")
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.assertIn(("local", self.root, str(self.workspace), title[:79] + "…"), self.rows())
+        self.cli.assert_called_once()
+
+    def test_failed_process_creation_cannot_authorize_an_orphan_repair(self):
+        def no_cli(*args, **kwargs):
+            self.remove_source()  # An independent actor removed it while creation failed.
+            raise FileNotFoundError("CLI disappeared")
+
+        self.cli.side_effect = no_cli
+        self.assertEqual(self.start()["status"], "pending")
+        self.assertFalse((self.run_dir / f"delete-{self.root}.json").exists())
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.assertIn(("local", self.root, str(self.workspace), "same title"), self.rows())
+        self.cli.assert_called_once()
+
+    def test_confirmed_child_cannot_be_deleted_again_after_parent_interrupt(self):
+        def prepare():
+            self.child = self.add_thread(parent=self.root)
+            self.link(self.child)
+            self.child_bytes = self.paths[self.child].read_bytes()
+            with database(self.state) as db:
+                self.child_row = db.execute("SELECT * FROM threads WHERE id=?", (self.child,)).fetchone()
+
+        def interrupt(args, **kwargs):
+            if args[-1] == self.root:
+                raise KeyboardInterrupt
+            return self.remove_leaf(args, **kwargs)
+
+        self.cli.side_effect = interrupt
+        self.assertEqual(self.start(prepare)["status"], "pending")
+        self.assertFalse(self.paths[self.child].exists())
+        self.paths[self.child].write_bytes(self.child_bytes)
+        with database(self.state) as db:
+            db.execute("INSERT INTO threads VALUES(?,?,?,?,?,?)", self.child_row)
+        self.link(self.child)
+        self.cli.side_effect = self.remove_leaf
+        self.cli.reset_mock()
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.assertEqual(self.cli.call_count, 0)
+        self.assertTrue(self.paths[self.child].exists())
+        self.assertTrue(self.paths[self.root].exists())
+
+    def test_ambiguous_or_uppercase_pin_in_preferences_stops_dispatch(self):
+        save = store._save
+        settings = self.home / ".codex-global-state.json"
+
+        def pin(path, obj):
+            save(path, obj)
+            if path.name == f"delete-{self.root}.json":
+                settings.write_text(json.dumps({"pinned-thread-ids": [self.root.upper()]}), encoding="utf-8")
+
+        with patch.object(store, "_save", side_effect=pin):
+            self.assertEqual(self.start()["status"], "pending")
+        self.assertEqual(self.cli.call_count, 0)
+        settings.write_text('{"pinned-thread-ids":["' + self.root + '"],"pinned-thread-ids":[]}', encoding="utf-8")
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.assertEqual(self.cli.call_count, 0)
+        self.assertTrue(self.paths[self.root].exists())
+
+    def test_single_target_rescan_during_final_checkpoint(self):
+        save = store._save
+        injected = False
+
+        def rescan(path, data):
+            nonlocal injected
+            if path.name == "session-store.json" and not injected:
+                if data["trees"][self.root].get(self.root, {}).get("confirmed_absent"):
+                    injected = True
+                    self.add_catalog(self.root)
+            save(path, data)
+
+        def remove_all(args, **kwargs):
+            result = self.delete_source(args, **kwargs)
+            with database(self.catalog) as db:
+                db.execute("DELETE FROM local_thread_catalog WHERE thread_id=?", (self.root,))
+            return result
+
+        self.cli.side_effect = remove_all
+        with patch.object(store, "_save", rescan):
+            outcome = self.start()
+        self.assertTrue(injected)
+        self.assertEqual(outcome["status"], "complete")
+        self.assertFalse(any(row[1] == self.root for row in self.rows()))
+        self.cli.assert_called_once()
+
+    def test_failed_revocation_checkpoint_does_not_revive_a_stale_grant(self):
+        def prepare():
+            with database(self.state) as db:
+                self.original = db.execute("SELECT * FROM threads WHERE id=?", (self.root,)).fetchone()
+            self.log = self.paths[self.root].read_bytes()
+
+        def stop(args, **kwargs):
+            self.delete_source(args, **kwargs)
+            raise KeyboardInterrupt
+
+        self.cli.side_effect = stop
+        self.assertEqual(self.start(prepare)["status"], "pending")
+        with database(self.state) as db:
+            db.execute("INSERT INTO threads VALUES(?,?,?,?,?,?)", self.original)
+        self.paths[self.root].write_bytes(self.log)
+        save = store._save
+
+        def fail_checkpoint(path, data):
+            if path.name == "session-store.json" and data["trees"][self.root][self.root].get("uncertain_dispatch"):
+                raise OSError("checkpoint interrupted")
+            save(path, data)
+
+        with patch.object(store, "_save", fail_checkpoint):
+            self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.remove_source()
+        self.assertEqual(self.invoke("finish")["status"], "pending")
+        self.assertIn(("local", self.root, str(self.workspace), "same title"), self.rows())
+        self.cli.assert_called_once()
+
     def test_desktop_pin_at_the_final_grant_stops_cli_and_retains_source(self):
         save = store._save
         settings = self.home / ".codex-global-state.json"
