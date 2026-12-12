@@ -1,5 +1,6 @@
 """Interleavings seen while reviewing the recovery paths. No live hosts."""
 from contextlib import closing
+from itertools import product
 import json
 from pathlib import Path
 import sqlite3
@@ -27,6 +28,103 @@ class LateEvidence(unittest.TestCase):
         self.plan = {"goal": "compare", "cwd": str(self.root), "acceptance": "Verify samples",
                      "peers": [{"alias": "a"}, {"alias": "b"}],
                      "routes": [route("first", assignee="a"), route("second", assignee="b")]}
+
+    def test_recovery_waits_for_a_running_sibling_before_resending_a_missing_prompt(self):
+        plan = {**self.plan, "peers": [{"alias": x} for x in "abc"],
+                "routes": [route("A"), route("D", ["A"], assignee="a"),
+                           route("S", ["A"], assignee="b"), route("U", ["A"], assignee="c")]}
+
+        def respond(item):
+            ctx = item["context"]
+            if "submission" in ctx:
+                return review(ctx)
+            return work(ctx, handoffs=["A", "D"] if item["route"]["id"] == "S" else [])
+
+        class Stop(Host):
+            def run_turns(self, prompts, **options):
+                if len(prompts) < 3:
+                    return super().run_turns(prompts, **options)
+                for key, prompt in prompts.items():
+                    name = json.loads(prompt.split("Project task: ", 1)[1])["route"]["id"]
+                    if name != "D":
+                        super().run_turns({key: prompt}, **options)
+                    if name == "U":
+                        self.inflight = key, prompt.splitlines()[0]
+                raise KeyboardInterrupt
+
+        prior = Stop(respond)
+        with self.assertRaises(KeyboardInterrupt):
+            run(plan, self.root, prior, timeout_seconds=20)
+
+        class Poll(Host):
+            count = 0
+
+            def find_turn(self, root, marker, **opts):
+                if (root, marker) == prior.inflight:
+                    self.count += 1
+                    if self.count == 1:
+                        return {"status": "inProgress", "live": True}
+                return super().find_turn(root, marker, **opts)
+
+        observed = []
+
+        def monitor(item):
+            if item["route"]["id"] == "D" and "submission" not in item["context"]:
+                observed.append((peer.count, sorted(x["from_route"] for x in item["context"]["cross_route_context"])))
+            return respond(item)
+
+        peer = Poll(monitor)
+        peer.turns.update(prior.turns)
+        result = run(plan, self.root, peer, timeout_seconds=20, poll_interval=0.01)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(observed, [(2, ["A", "S"])])
+        with closing(sqlite3.connect(self.root / "board.sqlite3")) as db:
+            self.assertEqual(list(db.execute("SELECT state FROM dispatches WHERE task_id='D' "
+                                             "AND stage='work' ORDER BY id")), [("obsolete",), ("applied",)])
+
+    def test_recovery_combines_buffered_and_host_evidence_before_downstream_submission(self):
+        for buffered in (set(), {"S"}, {"D"}, {"S", "D"}):
+            with self.subTest(buffered=buffered), tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp).resolve()
+                db = directory / "board.sqlite3"
+                plan = {**self.plan, "cwd": str(directory), "routes": [
+                    route("A"), route("D", ["A"], assignee="a"), route("S", ["A"], assignee="b")]}
+
+                def reply(item):
+                    context = item["context"]
+                    if "submission" in context:
+                        return review(context)
+                    source = item["route"]["id"] == "S"
+                    return work(context, handoffs=["A"] if source else [], findings="prior " + item["route"]["id"])
+
+                class Stop(Host):
+                    def run_turns(self, prompts, **options):
+                        answers = super().run_turns(prompts, **options)
+                        if len(prompts) == 2:
+                            with closing(sqlite3.connect(db)) as conn, conn:
+                                for key, prompt in prompts.items():
+                                    route_id = json.loads(prompt.split("Project task: ", 1)[1])["route"]["id"]
+                                    if route_id in buffered:
+                                        conn.execute("UPDATE dispatches SET state='buffered', output=? WHERE prompt=?",
+                                                     (answers[key], prompt))
+                            raise KeyboardInterrupt
+                        return answers
+
+                host = Stop(reply)
+                with self.assertRaises(KeyboardInterrupt):
+                    run(plan, directory, host, timeout_seconds=30)
+                restored = Host(lambda item: reply(item) if "submission" in item["context"]
+                                else work(item["context"], findings="current " + item["route"]["id"]))
+                restored.turns.update(host.turns)
+                result = run(plan, directory, restored, timeout_seconds=30)
+                self.assertEqual(result["status"], "completed")
+                with closing(sqlite3.connect(db)) as conn:
+                    submissions = [json.loads(r[0])["result"] for r in conn.execute(
+                        "SELECT detail FROM events WHERE task_id='D' AND kind='submit' ORDER BY id")]
+                    self.assertEqual(submissions, ["current D"])
+                    states = list(conn.execute("SELECT state FROM dispatches WHERE task_id='D' "
+                                               "AND stage='work' ORDER BY id"))
+                    self.assertEqual(states, [("obsolete",), ("applied",)])
 
     def test_resending_an_undelivered_prompt_includes_new_handoffs(self):
         class Partial(Host):
@@ -123,6 +221,39 @@ class FileInterruption(unittest.TestCase):
                     original, = root.glob("*.original")
                     self.assertEqual(original.read_bytes(), b"original")
 
+    def test_failed_intent_save_restores_original_before_any_link(self):
+        for driver in (develop, dsh_work):
+            with self.subTest(driver=driver.__name__), tempfile.TemporaryDirectory() as tmp:
+                root, run = Path(tmp) / "workspace", Path(tmp) / "run"
+                root.mkdir()
+                run.mkdir()
+                target = root / "target"
+                target.write_bytes(b"original")
+                change = dict(path=target.name, nonce=uuid4().hex, before=driver.encode(b"original"),
+                              after=driver.encode(b"reviewed"))
+                j = dict(phase="reviewed", attempted=0, workspace=str(root),
+                         baseline={target.name: driver.sha(b"original")}, changes=[change])
+                write = driver.write_json
+                interrupted = False
+
+                def fail_once(path, value):
+                    nonlocal interrupted
+                    evidence = value.get("auxiliary", {}).get(change["nonce"], {})
+                    if not interrupted and evidence.get("publication") == "publishing":
+                        interrupted = True
+                        raise OSError("journal write failed")
+                    write(path, value)
+
+                with patch.object(driver, "write_json", fail_once), patch.object(WorkspaceDirectory, "link") as link:
+                    with self.assertRaises(ValueError):
+                        driver.settle(root, run, j)
+                self.assertTrue(interrupted)
+                link.assert_not_called()
+                self.assertTrue(target.exists())
+                self.assertEqual(target.read_bytes(), b"original")
+                self.assertEqual(driver.load(run / "transaction.json")["phase"], "rolled_back")
+                self.assertEqual(list(root.iterdir()), [target])
+
     def test_ambiguous_link_error_cannot_revert_a_concurrent_deletion(self):
         import errno
 
@@ -155,8 +286,11 @@ class FileInterruption(unittest.TestCase):
     def test_refused_hardlink_restores_the_original_when_nothing_was_published(self):
         import errno
 
-        for driver in (develop, dsh_work):
-            with self.subTest(driver=driver.__name__), tempfile.TemporaryDirectory() as tmp:
+        refusals = [errno.ENOTSUP]
+        if sys.platform.startswith("linux"):
+            refusals.extend([errno.EDQUOT, errno.EROFS])
+        for driver, code in product((develop, dsh_work), refusals):
+            with self.subTest(driver=driver.__name__, code=code), tempfile.TemporaryDirectory() as tmp:
                 root, run = Path(tmp) / "workspace", Path(tmp) / "run"
                 root.mkdir()
                 run.mkdir()
@@ -166,7 +300,9 @@ class FileInterruption(unittest.TestCase):
                           "after": driver.encode(b"new"), "nonce": uuid4().hex}
                 journal = {"phase": "reviewed", "attempted": 0, "workspace": str(root),
                            "baseline": {file.name: driver.sha(b"old")}, "changes": [change]}
-                with patch.object(WorkspaceDirectory, "link", side_effect=OSError(errno.ENOTSUP, "no links")):
+                # Inject an explicit local refusal independently of the CI runner's mount.
+                with patch.object(develop.files, "_local_linux_link_errors", return_value=True, create=True), \
+                        patch.object(WorkspaceDirectory, "link", side_effect=OSError(code, "link refused")):
                     with self.assertRaises(ValueError):
                         driver.settle(root, run, journal)
                 self.assertTrue(file.exists(), list(root.iterdir()))
