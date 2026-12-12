@@ -114,6 +114,93 @@ class Wave(unittest.TestCase):
     def settle(self, j):
         return work.settle(self.root, self.run, j)
 
+    def reviewed_wave(self):
+        directory = self.run / "reviewed"
+        tasks = [*self.plan["tasks"], {"id": "check", "role": "check", "goal": "verify", "files": []}]
+        plan = {**self.plan, "tasks": tasks}
+        edit = {"outcome": "edit", "summary": "Replace a",
+                "edits": [{"path": "a.txt", "before": "before", "after": "approved"}]}
+        satisfied = {"outcome": "satisfied", "summary": "Checked", "edits": []}
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(plan))), \
+                patch.object(work, "PeerRPC") as transport, patch.object(work, "settle", side_effect=KeyboardInterrupt):
+            rpc = transport.return_value.__enter__.return_value
+            rpc.start_root.side_effect = ["first", "second", "third"]
+            rpc.profiles = {}
+            rpc.run_turns.side_effect = [
+                {"first": json.dumps(edit), "second": json.dumps(satisfied), "third": json.dumps(satisfied)},
+                dict.fromkeys(("first", "second", "third"), '{"approved":true,"reason":"Verified"}'),
+            ]
+            args = ["--workspace", str(self.root), "--run-dir", str(directory)]
+            with self.assertRaises(KeyboardInterrupt):
+                work.main([*args, "--plan", "-"])
+        return directory, [*args, "--resume"]
+
+    def test_resume_requires_the_original_plan_proposals_and_review_assignments(self):
+        directory, args = self.reviewed_wave()
+        for filename in ("proposals-1.json", "plan.json", "progress.json", "transaction.json"):
+            with self.subTest(filename=filename):
+                path = directory / filename
+                original = path.read_bytes()
+                data = work.load(path)
+                if filename == "proposals-1.json":
+                    data["a"]["edits"][0]["after"] = "different"
+                elif filename == "plan.json":
+                    data["tasks"][0]["goal"] = "different assignment"
+                elif filename == "progress.json":
+                    # Still independent, but now assigned to the wrong reviewer.
+                    data["workers"][0]["reviewer_thread_id"] = "third"
+                else:
+                    del data["candidate_sha256"]
+                work.write_json(path, data)
+                try:
+                    with redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(work.main(args), 1)
+                    self.assertIn("review", json.loads(output.getvalue())["error"].lower())
+                    self.assertEqual(self.a.read_bytes(), b"before")
+                finally:
+                    path.write_bytes(original)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(work.main(args), 0)
+        self.assertEqual(self.a.read_bytes(), b"approved")
+
+    def test_missing_new_journal_fields_do_not_downgrade_a_reviewed_wave(self):
+        directory, args = self.reviewed_wave()
+        journal = work.load(directory / "transaction.json")
+        del journal["candidate_sha256"], journal["review_sha256"]
+        work.write_json(directory / "transaction.json", journal)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(work.main(args), 1)
+        self.assertEqual(self.a.read_bytes(), b"before")
+
+    def test_existing_file_hash_review_can_still_resume_after_upgrade(self):
+        directory, args = self.reviewed_wave()
+        for filename in ("progress.json", "transaction.json"):
+            record = work.load(directory / filename)
+            del record["review_sha256"]
+            work.write_json(directory / filename, record)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(work.main(args), 0)
+        self.assertEqual(self.a.read_bytes(), b"approved")
+
+    def test_malformed_author_or_review_text_retries_only_that_worker(self):
+        valid = json.dumps({"outcome": "satisfied", "summary": "Verified", "edits": []})
+        verdict = json.dumps({"approved": True, "reason": "Verified"})
+        for case, bad in (("depth", "[" * 3000 + "]" * 3000), ("encoding", valid.replace("Verified", r"\ud800"))):
+            with self.subTest(case=case), patch.object(sys, "stdin", io.StringIO(json.dumps(self.plan))), \
+                    patch.object(work, "PeerRPC") as transport, redirect_stdout(io.StringIO()) as out:
+                rpc = transport.return_value.__enter__.return_value
+                rpc.start_root.side_effect = ["first", "second"]
+                rpc.profiles = {}
+                rpc.run_turns.side_effect = [
+                    {"first": bad, "second": valid}, {"first": valid},
+                    {"first": verdict, "second": verdict.replace("Verified", r"\ud800")}, {"second": verdict},
+                ]
+                directory = self.run / case
+                code = work.main(["--workspace", str(self.root), "--run-dir", str(directory), "--plan", "-"])
+                self.assertEqual(code, 0, out.getvalue())
+                self.assertEqual([set(c.args[0]) for c in rpc.run_turns.call_args_list],
+                                 [{"first", "second"}, {"first"}, {"first", "second"}, {"second"}])
+
     def test_apply_and_resume(self):
         j = self.transaction()
         self.settle(j)

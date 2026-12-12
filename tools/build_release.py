@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from install_codex import FILES
 from install_dsh import runtime_files
 
-V1, V2 = "v1.5.6", "v2.2.6"
+V1, V2 = "v1.5.7", "v2.2.7"
 DSH_README = f"""# DSH-Codex Task {V2}
 
 在解压目录运行 `python -X utf8 scripts/install_dsh.py` 安装或升级。重新打开 DSH，在项目聊天中给出目标。
@@ -49,7 +49,7 @@ def archive(name, files):
     buffer = BytesIO()
     with zipfile.ZipFile(buffer, "w") as out:
         for rel, data in sorted(files.items()):
-            item = zipfile.ZipInfo(f"{name}/{rel}", (2026, 12, 11, 0, 0, 0))
+            item = zipfile.ZipInfo(f"{name}/{rel}", (2026, 12, 12, 0, 0, 0))
             item.create_system = 3
             item.external_attr = 0o100644 << 16
             out.writestr(item, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)

@@ -149,6 +149,129 @@ class PeerAnswers(unittest.TestCase):
             self.assertEqual(set(caught.exception.unverified_replies), {"unverified"})
             self.assertNotIn("last_verified_turn_id", rpc.permissions["unverified"])
 
+    def test_delayed_rollout_path_is_refetched_without_redispatch(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"CODEX_HOME": tmp}):
+            rpc = self.streaming_batch(Path(tmp))
+            self.stream_finished(rpc, "valid", 1)
+            path = rpc.rollout_paths.pop("valid")
+            reads = []
+
+            def reply(message, **kwargs):
+                if message["method"] == "thread/read":
+                    reads.append(message["params"]["threadId"])
+                    rpc.messages.put({"id": message["id"], "result": {
+                        "thread": {"path": path if len(reads) > 1 else None},
+                    }})
+
+            with patch.object(rpc, "_send", side_effect=reply) as send:
+                self.assertEqual(rpc.run_turns({"valid": "finish"}, timeout=1.5), {"valid": "valid answer"})
+            self.assertEqual(reads, ["valid", "valid"])
+            self.assertEqual(rpc.permissions["valid"]["last_verified_turn_id"], "turn-valid")
+            self.assertEqual([c.args[0]["method"] for c in send.call_args_list],
+                             ["turn/start", "thread/read", "thread/read"])
+
+    def test_persistently_missing_path_is_bounded_and_never_validates_the_reply(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"CODEX_HOME": tmp}):
+            rpc = self.streaming_batch(Path(tmp))
+            self.stream_finished(rpc, "valid", 1)
+            self.stream_finished(rpc, "unverified", 2)
+            del rpc.rollout_paths["unverified"]
+            reads = []
+
+            def no_path(message, **kwargs):
+                if message["method"] == "thread/read":
+                    reads.append(message["params"]["threadId"])
+                    rpc.messages.put({"id": message["id"], "result": {"thread": {"path": None}}})
+
+            with patch.object(rpc, "_send", side_effect=no_path), self.assertRaises(PeerRPCError) as error:
+                rpc.run_turns({"valid": "finish", "unverified": "finish"}, timeout=0.65)
+            self.assertEqual(error.exception.completed_replies, {"valid": "valid answer"})
+            self.assertEqual(set(error.exception.unverified_replies), {"unverified"})
+            self.assertNotIn("last_verified_turn_id", rpc.permissions["unverified"])
+            self.assertGreaterEqual(len(reads), 2)
+            self.assertLessEqual(len(reads), 8)
+
+    def test_recovery_refetches_path_for_the_persisted_turn(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"CODEX_HOME": tmp}):
+            rpc = self.streaming_batch(Path(tmp))
+            root = "88888888-8888-4888-8888-888888888888"
+            rpc.roots.add(root)
+            rpc.permissions[root] = {}
+            self.stream_finished(rpc, root, 1)
+            path = rpc.rollout_paths.pop(root)
+            turn = {"id": "turn-" + root, **self.completed("saved answer")}
+            turn["items"].insert(0, {"type": "userMessage", "content": [{"type": "text", "text": "marker"}]})
+            responses = [{"data": [turn]}, {"thread": {"path": None}}, {"thread": {"path": path}}]
+            with patch.object(rpc, "_request", side_effect=responses) as request:
+                result = rpc.find_turn(root, "marker", timeout=1.5)
+            self.assertEqual(result["output"], "saved answer")
+            self.assertEqual(rpc.permissions[root]["last_verified_turn_id"], turn["id"])
+            self.assertEqual([c.args[0] for c in request.call_args_list],
+                             ["thread/turns/list", "thread/read", "thread/read"])
+
+    def test_invalid_start_response_preserves_completed_sibling(self):
+        for bad in ({"result": {}}, {"result": {"turn": None}}, {}):
+            with self.subTest(response=bad):
+                rpc = PeerRPC(Path.cwd(), codex=sys.executable, team_members=True)
+                rpc.roots.update(("invalid", "valid"))
+                rpc.messages.put({"id": 1, **bad})
+                rpc.messages.put({"id": 2, "result": {"turn": {"id": "t"}}})
+                rpc.messages.put({"method": "turn/completed", "params": {
+                    "threadId": "valid", "turn": {"id": "t", **self.completed("verified")},
+                }})
+                with patch.object(rpc, "_send") as send, self.assertRaisesRegex(PeerRPCError, "turn/start") as caught:
+                    rpc.run_turns({"invalid": "start", "valid": "finish"}, timeout=1)
+                self.assertEqual(caught.exception.completed_replies, {"valid": "verified"})
+                self.assertEqual(send.call_count, 2)
+
+    def test_incomplete_terminal_event_preserves_another_roots_answer(self):
+        for method, data in (("turn/completed", {"turn": None}), ("item/completed", {"item": None})):
+            with self.subTest(method=method):
+                rpc = PeerRPC(Path.cwd(), codex=sys.executable, team_members=True)
+                rpc.roots.update(("invalid", "valid"))
+                for number in (1, 2):
+                    rpc.messages.put({"id": number, "result": {"turn": {"id": str(number)}}})
+                rpc.messages.put({"method": method, "params": {"threadId": "invalid", **data}})
+                rpc.messages.put({"method": "turn/completed", "params": {
+                    "threadId": "valid", "turn": {"id": "2", **self.completed("done")},
+                }})
+                with patch.object(rpc, "_send"), self.assertRaisesRegex(PeerRPCError, method) as caught:
+                    rpc.run_turns({"invalid": "inspect", "valid": "check"}, timeout=1)
+                self.assertEqual(caught.exception.completed_replies, {"valid": "done"})
+
+    def test_completed_snapshot_takes_precedence_over_an_earlier_streamed_final(self):
+        rpc = PeerRPC(Path.cwd(), codex=sys.executable, team_members=True)
+        rpc.roots.add("root")
+        rpc.messages.put({"id": 1, "result": {"turn": {"id": "t"}}})
+        rpc.messages.put({"method": "item/completed", "params": {
+            "threadId": "root", "turnId": "t", "item": self.completed("earlier")["items"][0],
+        }})
+        rpc.messages.put({"method": "turn/completed", "params": {
+            "threadId": "root", "turn": {"id": "t", **self.completed("final snapshot")},
+        }})
+        with patch.object(rpc, "_send"):
+            self.assertEqual(rpc.run_turns({"root": "answer"}), {"root": "final snapshot"})
+
+    def test_non_text_answer_does_not_discard_other_completed_work(self):
+        with self.assertRaises(PeerRPCError) as caught:
+            self.run_batch(bad=self.completed(None), valid=self.completed("done"))
+        self.assertEqual(caught.exception.completed_replies, {"valid": "done"})
+
+    def test_pagination_detects_nonconsecutive_cursor_cycles(self):
+        root = "88888888-8888-4888-8888-888888888888"
+        for name, operation in (
+            ("history", lambda rpc: rpc.find_turn(root, "marker")),
+            ("models", lambda rpc: rpc.start_root()),
+            ("MCP", lambda rpc: rpc._verify_no_mcp()),
+        ):
+            with self.subTest(name=name):
+                rpc = PeerRPC(Path.cwd(), codex=sys.executable, worker_profile={})
+                pages = [{"data": [], "nextCursor": c} for c in ("a", "b", "a")]
+                with patch.object(rpc, "_request", side_effect=pages) as request:
+                    with self.assertRaisesRegex(PeerRPCError, "cursor"):
+                        operation(rpc)
+                    self.assertEqual(request.call_count, 3)
+
     def test_interactive_request_is_delivered_and_reply_correlated_to_the_server_id(self):
         cases = (
             ("mcpServer/elicitation/request", {"serverName": "fixture", "mode": "form"},

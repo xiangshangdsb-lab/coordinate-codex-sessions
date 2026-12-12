@@ -8,10 +8,11 @@ import math
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import tempfile
 import time
-from auto_run import MAX_ROUTES, route_disposition
+from auto_run import AutoRunError, MAX_ROUTES, approved_disposition, route_disposition
 from peer_interaction import pending_requests
 from peer_rpc import MissingPeerAnswers, PeerRPCError
 from worker_models import PRESETS, V1_PRESETS, options
@@ -320,10 +321,13 @@ def report(result):
     disposition_labels = {"adopt": "采纳", "exclude": "排除", "uncertain": "待定", "unknown": "未知"}
     for item in result.get("routes", []):
         submission = item.get("submission") or {}
-        disposition = route_disposition(submission)
+        disposition = approved_disposition(item)
+        pending = submission and (item["state"] != "accepted" or item.get("unresolved_handoffs"))
+        state = "等待复核" if pending else item["state"]
+        verdict = "等待复核，以下保留原提案与证据" if pending else f"{disposition_labels[disposition]}（`{disposition}`）"
         rows.extend([f"## {item['id']}", "",
-                     f"{item.get('owner') or '—'} 执行，{item.get('reviewer') or '—'} 复核，状态 {item['state']}",
-                     f"路线结论　{disposition_labels[disposition]}（`{disposition}`）", ""])
+                     f"{item.get('owner') or '—'} 执行，{item.get('reviewer') or '—'} 复核，状态 {state}",
+                     f"路线结论　{verdict}", ""])
         if item.get("result"):
             rows.extend([item["result"], ""])
         if not submission:
@@ -420,19 +424,20 @@ def execute(request, directory, paths, deadline, remaining, *, interaction_dir=N
     # A finished board does not reconnect every worker before synthesis.
     # Retain observed metadata only when both participant and root still match.
     observations = {(peer["alias"], peer["thread_id"]): peer for peer in prior_peers}
+    terminal = None
     for attempt in (1, 2):
         result = None
-        transport = PeerRPC(Path(request["cwd"]), worker_profile=request.get("worker_profile"),
-                            team_members=team_members, team_presets=research_presets(request),
-                            register_v1_roots=(team_members and request.get("v1_profiles") is True
-                                               and request.get("host_mode") is None),
-                            inherit_permissions=team_members, host_mode=request.get("host_mode"),
-                            interaction_dir=interaction_dir or (directory / "interactions" if team_members else None))
-        transport.deadline = deadline
         try:
+            transport = PeerRPC(Path(request["cwd"]), worker_profile=request.get("worker_profile"),
+                                team_members=team_members, team_presets=research_presets(request),
+                                register_v1_roots=(team_members and request.get("v1_profiles") is True
+                                                   and request.get("host_mode") is None),
+                                inherit_permissions=team_members, host_mode=request.get("host_mode"),
+                                interaction_dir=interaction_dir or (directory / "interactions" if team_members else None))
+            transport.deadline = deadline
             with transport as rpc:
                 plan_path = directory / "plan.json"
-                if plan_path.is_file():
+                if terminal is not None or plan_path.is_file():
                     plan = load(plan_path)
                 else:
                     write_json(directory / "progress.json", {"status": "planning", **paths})
@@ -441,7 +446,8 @@ def execute(request, directory, paths, deadline, remaining, *, interaction_dir=N
                     )
                     write_json(plan_path, plan)
                 write_json(directory / "progress.json", {"status": "running", **paths})
-                result = run(plan, directory, rpc, timeout_seconds=remaining(), name_roots=team_members)
+                result = run(plan, directory, rpc, timeout_seconds=remaining(), name_roots=team_members,
+                             terminal_only=terminal is not None)
                 for peer in result.get("peers", []):
                     key = peer["alias"], peer["thread_id"]
                     previous = observations.get(key, {})
@@ -467,10 +473,19 @@ def execute(request, directory, paths, deadline, remaining, *, interaction_dir=N
                                 "可用 --resume DIR --retry-synthesis 仅重试一次汇总阶段。")
                         return {**result, "status": "synthesis_failed",
                                 "message": f"路线复核完成，汇总未通过校验。{hint} {error}"}
-                if result["status"] != "transport_error" or attempt == 2:
+                if attempt == 1 and result.get("unconfirmed_peers") and time.monotonic() < deadline:
+                    # A disconnect may report a failure before delivering a
+                    # sibling's answer. Use the one reconnect to read history
+                    # only, before --resume treats this failure as final.
+                    terminal = result
+                elif result["status"] != "transport_error" or attempt == 2:
                     return result
                 reason = result["message"]
-        except PeerRPCError as error:
+        except (PeerRPCError, OSError, ValueError, AutoRunError, sqlite3.Error) as error:
+            if terminal is not None:
+                return {**terminal, "message": f"{terminal['message']}. Sibling recovery failed: {error}"}
+            if not isinstance(error, PeerRPCError):
+                raise
             save_peer_evidence(directory, "research", attempt, error)
             if error.failed_turns:
                 evidence = result or {"goal": request.get("goal") or request["plan"]["goal"]}
@@ -478,6 +493,8 @@ def execute(request, directory, paths, deadline, remaining, *, interaction_dir=N
             if attempt == 2 or time.monotonic() >= deadline:
                 raise
             reason = str(error)
+        if terminal is not None and time.monotonic() >= deadline:
+            return terminal
         remaining()
         write_json(directory / "retry.json", {"attempt": attempt, "reason": reason})
         write_json(directory / "progress.json", {"status": "reconnecting", **paths})

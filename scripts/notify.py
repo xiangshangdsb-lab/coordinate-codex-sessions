@@ -9,11 +9,21 @@ import subprocess
 import sys
 import time
 
-from board import BoardError, connect, get_inbox, get_message
+from board import BoardError, connect, get_inbox, get_message, sender_envelope
 
 
-def reserve_attempt(path, message_id, retry):
+def reserve_attempt(path, message_id, actor, retry):
+    # An ACK or pause can arrive while this sender waits for another writer.
+    # Use the same snapshot for eligibility, destination and reservation.
     with closing(connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        message = sender_envelope(db, message_id, actor)
+        if message["ack_at"] is not None:
+            return message, None
+        if not message["thread_id"]:
+            raise BoardError("thread_missing", "Recipient has no registered Codex thread.")
+        if message["project_state"] != "active":
+            raise BoardError("project_inactive", "Notifications require an active board.")
         db.execute(
             """CREATE TABLE IF NOT EXISTS notification_attempts(
                 id INTEGER PRIMARY KEY,
@@ -23,19 +33,18 @@ def reserve_attempt(path, message_id, retry):
                 detail TEXT
             )"""
         )
-        db.execute("BEGIN IMMEDIATE")
         prior = db.execute(
             "SELECT * FROM notification_attempts WHERE message_id=? ORDER BY id DESC LIMIT 1",
             (message_id,),
         ).fetchone()
         now = time.time()
         if prior and (not retry or (prior["state"] == "sending" and now - prior["started_at"] < 90)):
-            return None
+            return message, None
         record = db.execute(
             "INSERT INTO notification_attempts(message_id, started_at, state) VALUES (?, ?, 'sending')",
             (message_id, now),
         )
-        return record.lastrowid
+        return message, record.lastrowid
 
 
 def latest_attempt(path, message_id):
@@ -106,14 +115,7 @@ def queue_message(args, message):
 
 
 def send(args):
-    message = get_message(args.db, args.message, args.actor)
-    if message["ack_at"] is not None:
-        return receipt(args.db, args.actor, args.message)
-    if not message["thread_id"]:
-        raise BoardError("thread_missing", "Recipient has no registered Codex thread.")
-    if message["project_state"] != "active":
-        raise BoardError("project_inactive", "Notifications require an active board.")
-    attempt_id = reserve_attempt(args.db, args.message, args.retry)
+    message, attempt_id = reserve_attempt(args.db, args.message, args.actor, args.retry)
     if attempt_id is not None:
         state, detail = queue_message(args, message)
         with closing(connect(args.db)) as db, db:

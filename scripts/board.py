@@ -398,17 +398,21 @@ def finish(conn, args):
     return project(conn)
 
 
+def sender_envelope(conn, message_id, actor):
+    """Read the sender, recipient binding and board state in the caller's transaction."""
+    participant(conn, actor)
+    record = message(conn, message_id)
+    if record["sender"] != actor:
+        raise BoardError("sender_required", "Only the message sender can notify its recipient")
+    record["thread_id"] = participant(conn, record["recipient"])["thread_id"]
+    record["project_state"] = project(conn)["state"]
+    return record
+
+
 def get_message(db, message_id, actor):
-    """Return the sender's persisted envelope and the recipient's chat binding."""
     with closing(connect(db, "ro")) as conn, conn:
         conn.execute("BEGIN")
-        participant(conn, actor)
-        record = message(conn, message_id)
-        if record["sender"] != actor:
-            raise BoardError("sender_required", "Only the message sender can notify its recipient")
-        record["thread_id"] = participant(conn, record["recipient"])["thread_id"]
-        record["project_state"] = project(conn)["state"]
-        return record
+        return sender_envelope(conn, message_id, actor)
 
 
 def get_inbox(db, actor, unread=False):

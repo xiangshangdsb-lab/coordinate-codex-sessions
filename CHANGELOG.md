@@ -1,5 +1,19 @@
 # 更新记录
 
+## 2026-12-12 · Codex Team v1.5.7 与 DSH-Codex Task v2.2.7
+
+| 版本 | 安装包 | SHA-256 |
+| --- | --- | --- |
+| Codex Team v1.5.7 | [codex-team.zip](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v1.5.7/codex-team.zip) | `c5a062c1900210354ceccdd596e7ddcd4ca50d0fec5c4bdb37eb81b76cbb35af` |
+| DSH-Codex Task v2.2.7 | [dsh-codex-task.zip](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v2.2.7/dsh-codex-task.zip) | `6f01c2e732a6b69669782214223f5b72b9f37988582825860e6d99529a0165a1` |
+
+- Codex Team 新事务把原计划、完整提案、作者与复核人的对应关系、复核结果绑定到同一份摘要。恢复时记录不一致会停止写回。无法保存为 UTF-8 的答复由原组员在剩余次数内纠正。
+- 中断后先核对已完成写入的文件，再继续后续文件。外部删除、原件备份丢失或暂存链接异常时保留冲突信息，避免误报提交或回滚成功。纯 LF 和纯 CRLF 文件沿用各自的换行约定。
+- 宿主暂时未返回记录路径时，在原期限内重新查询。回合完成快照优先于较早的同类消息，异常回包不会抹掉其他组员已核实的答复。历史、模型和工具列表分页可识别循环游标。
+- 调研路线等待整条依赖链复核通过。上游需要修订时，等待纠错的下游任务会释放共享资源。报告将未复核的提案标为等待复核，保留原始答复。某位组员失败后，可在原重连预算内找回同批已有答复，不重派失败任务。
+- 任务板登记唤醒尝试时，同步核对收件会话、已读状态与暂停状态。已登记的通知仍可能送达。
+- DSH-Codex Task 同步共享模块。安装升级验证从 v1.5.6 和 v2.2.6 开始，本轮协作流程采用离线模拟。
+
 ## 2026-12-11 · Codex Team v1.5.6 与 DSH-Codex Task v2.2.6
 
 | 版本 | 安装包 | SHA-256 |

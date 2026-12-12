@@ -2,12 +2,12 @@
 
 给出一个项目目标，多个独立 Codex 会话分工推进、交叉复核，由发起方整合并在原项目测试。仓库提供两个独立安装包，分别由 Codex 主聊天和 DeepSeek Harness 发起协作。
 
-当前版本为 **Codex Team v1.5.6** 和 **DSH-Codex Task v2.2.6**。多会话测试收尾会复查重新出现的桌面目录记录，并保留测试退出码与持锁诊断。DSH 从源码和 ZIP 安装时使用同一份运行文件清单。[更新记录与 SHA-256](CHANGELOG.md)
+当前版本为 **Codex Team v1.5.7** 和 **DSH-Codex Task v2.2.7**。Codex Team 恢复写回前会核对原提案和复核人。中断后发现已写入文件被删除时会暂停恢复。调研路线等待上游复核，报告会标明尚未确认的结论。[更新记录与 SHA-256](CHANGELOG.md)
 
 | 版本 | 在哪里给目标 | 谁负责交付 | 安装包 |
 | --- | --- | --- | --- |
-| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [下载 v1.5.6 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.5.6/codex-team.zip) · [更新说明](CHANGELOG.md) |
-| **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [下载 v2.2.6 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.6/dsh-codex-task.zip) · [更新说明](CHANGELOG.md) |
+| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [下载 v1.5.7 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.5.7/codex-team.zip) · [更新说明](CHANGELOG.md) |
+| **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [下载 v2.2.7 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.7/dsh-codex-task.zip) · [更新说明](CHANGELOG.md) |
 
 **Codex Team V1** 在派工前分别评估每项职责，包括复核和各层原生助手。常规任务默认用 `gpt-6.2-sol / ultra`，困难或重要任务默认用 `gpt-6.2-astra / ultra`，同一批可逐项选档。用户指定的模型和思考强度分别优先。**DSH-Codex Task V2** 默认用 `gpt-6.2-sol / ultra`，其 `routine` 档仍用 `gpt-6.2-sol / medium`。
 

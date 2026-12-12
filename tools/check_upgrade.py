@@ -13,8 +13,8 @@ from build_release import V1, V2, package_files
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.5.5", V1),
-    ("dsh-codex-task", "v2.2.5", V2),
+    ("codex-team", "v1.5.6", V1),
+    ("dsh-codex-task", "v2.2.6", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
 NOTES = "\ufeff# 自定义说明  \r\n".encode()

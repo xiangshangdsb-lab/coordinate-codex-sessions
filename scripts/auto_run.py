@@ -157,6 +157,13 @@ def route_disposition(submission):
     return value if value in ("adopt", "exclude", "uncertain") else "unknown"
 
 
+def approved_disposition(route):
+    """Keep the proposed decision in submission until its inputs and review are current."""
+    if route.get("state") != "accepted" or route.get("unresolved_handoffs"):
+        return "unknown"
+    return route_disposition(route.get("submission"))
+
+
 class Run:
     def __init__(self, plan, state_dir, rpc, timeout_seconds, max_rounds, poll_interval, *, name_roots=False):
         self.plan = plan
@@ -392,9 +399,18 @@ class Run:
         unresolved = []
         if index is None:
             index = {}
+        # The board inserts each route after its prerequisites. Propagate
+        # unsettled approvals through the chain even if an intermediate
+        # submission itself has not changed and still says "accepted".
+        unsettled = set()
         for task in tasks:
             if task["state"] != "accepted":
+                unsettled.add(task["id"])
                 continue
+            before = len(unresolved)
+            waiting = unsettled.intersection(task["depends"])
+            for source in sorted(waiting):
+                unresolved.append({"target_route": task["id"], "from_route": source, "reason": "prerequisite_pending"})
             previous = conn.execute(
                 "SELECT id, inputs, output FROM dispatches WHERE task_id = ? AND attempt = ? "
                 "AND stage IN ('review','recheck') AND state = 'applied' ORDER BY id DESC LIMIT 1",
@@ -411,10 +427,12 @@ class Run:
                     or json.loads(previous["output"])["verdict"] != "accept"):
                 unresolved.append({"target_route": task["id"], "reason": "current_candidate_not_approved"})
             for item in context:
-                if considered.get(item["from_route"]) != item["source_dispatch_id"]:
+                if item["from_route"] not in waiting and considered.get(item["from_route"]) != item["source_dispatch_id"]:
                     unresolved.append({"target_route": task["id"], **item})
             for source in sorted(considered.keys() - current.keys()):
                 unresolved.append({"target_route": task["id"], "from_route": source, "reason": "input_withdrawn"})
+            if len(unresolved) != before:
+                unsettled.add(task["id"])
         return unresolved
 
     def dispatch_history(self, conn, task, stage):
@@ -461,8 +479,10 @@ class Run:
             tasks = [board.task(conn, row[0], include_token=True) for row in rows]
             idle = set(self.aliases)
             index = {}
+            late_targets = {item["target_route"] for item in self.unresolved_handoffs(conn, tasks, index)}
+            unsettled = late_targets | {task["id"] for task in tasks if task["state"] != "accepted"}
             for task in tasks:
-                if task["state"] != "review":
+                if task["state"] != "review" or unsettled.intersection(task["depends"]):
                     continue
                 candidate = self.work_candidate(conn, task)
                 history = self.dispatch_history(conn, task, "review")
@@ -480,9 +500,8 @@ class Run:
                         "cross_route_context": context, "previous_error": failures[-1]["error"] if failures else None,
                     })
                     idle.remove(reviewer)
-            late_targets = {item["target_route"] for item in self.unresolved_handoffs(conn, tasks, index)}
             for task in tasks:
-                if task["id"] not in late_targets:
+                if task["id"] not in late_targets or unsettled.intersection(task["depends"]):
                     continue
                 work = self.work_candidate(conn, task)
                 context = self.work_context(conn, task, index)
@@ -506,7 +525,12 @@ class Run:
                 if len(previous) >= MAX_STAGE_TRIES:
                     board.block(conn, SimpleNamespace(actor=worker, task=task["id"], token=task["token"],
                                                       note="Repeated peer response validation or dispatch failures"))
-                elif previous[-1]["state"] == "rejected" and not late_targets.intersection(task["depends"]):
+                elif previous[-1]["state"] == "rejected":
+                    if unsettled.intersection(task["depends"]):
+                        # A correction waiting on a revision must not hold
+                        # resources needed to make that revision.
+                        self.release_claim(conn, task)
+                        continue
                     self.new_dispatch(conn, task, "work", worker, {
                         "cross_route_context": self.work_context(conn, task, index), "previous_error": previous[-1]["error"],
                         "previous_version": self.revision_context(conn, task),
@@ -520,7 +544,7 @@ class Run:
                         task["state"] == "active" and task["lease_until"] <= time.time()
                     ):
                         continue
-                    if late_targets.intersection(task["depends"]):
+                    if unsettled.intersection(task["depends"]):
                         continue  # A recheck can reopen this prerequisite before the work stage.
                     if self.revision_count(conn, task["id"]) >= self.max_rounds:
                         continue
@@ -571,6 +595,11 @@ class Run:
         conn.execute("UPDATE dispatches SET state = 'obsolete', output = ?, error = ? WHERE id = ?",
                      (output, reason, job["id"]))
 
+    @staticmethod
+    def release_claim(conn, task):
+        conn.execute("UPDATE tasks SET state = 'ready', owner = NULL, token = NULL, lease_until = NULL "
+                     "WHERE id = ?", (task["id"],))
+
     def ensure_work_lease(self, conn, job, task, *, output=None):
         """Recover only the dispatch still owned by this actor and attempt, under BEGIN IMMEDIATE."""
         if (task["attempt"] != job["attempt"] or task["state"] != "active"
@@ -591,8 +620,7 @@ class Run:
             if (any(key not in approved or versions[key] != previous.get(key) for key in task["depends"])
                     or ((expired or output is None) and versions != previous)):
                 self.retire(conn, job, "The prerequisites or evidence changed before delivery", output)
-                conn.execute("UPDATE tasks SET state = 'ready', owner = NULL, token = NULL, lease_until = NULL "
-                             "WHERE id = ?", (task["id"],))
+                self.release_claim(conn, task)
                 return False
         if expired:
             until = now + max(board.DEFAULT_LEASE, self.deadline - time.monotonic() + 30)
@@ -872,7 +900,6 @@ class Run:
                     # The manual board retains prior revision feedback across
                     # claims. Do not present it as the new attempt's evidence.
                     route.update(result=None, evidence=None, reviewer=None, review_note=None)
-                route["disposition"] = route_disposition(route["submission"])
                 route["review"] = applied.get("review") if route["submission"] else None
                 route["late_review"] = applied.get("recheck") if route["submission"] else None
                 current_review = route["late_review"] or route["review"]
@@ -882,6 +909,7 @@ class Run:
                 route["last_dispatch_error"] = matching[-1]["error"] if matching else None
                 route["review_rounds_exhausted"] = revisions[route["id"]] >= self.max_rounds
                 route["unresolved_handoffs"] = [item for item in unresolved if item["target_route"] == route["id"]]
+                route["disposition"] = approved_disposition(route)
             discussion = [{
                 "route_id": job["task_id"], "attempt": job["attempt"], "reviewer": job["actor"], "stage": job["stage"],
                 **json.loads(job["output"]),
@@ -889,17 +917,24 @@ class Run:
         if unresolved and status in ("completed", "finished", "blocked"):
             status = "blocked"
             message = "At least one route lacks current approval for its submission or cross-route evidence."
+        details = {}
+        if status == "peer_failed":
+            pending = [job["actor"] for job in rows if job["state"] in ("sent", "buffered")]
+            if pending:
+                details["unconfirmed_peers"] = pending
         return {
-            "status": "completed" if status == "finished" else status, "message": message, "board": str(self.db),
+            **details, "status": "completed" if status == "finished" else status, "message": message, "board": str(self.db),
             "goal": self.plan["goal"], "peers": snapshot["participants"], "routes": snapshot["tasks"], "discussion": discussion,
             "unresolved_handoffs": unresolved,
             "elapsed_seconds": round(time.monotonic() - self.started, 3),
             "verification_scope": "Independent peer analysis and reported checks. Project edits and acceptance of an integrated result are the caller's responsibility.",
         }
 
-    def execute(self):
+    def execute(self, *, terminal_only=False):
         self.setup()
         failure = self.terminal_turn_error()
+        if terminal_only and not failure:
+            raise AutoRunError("The original failed turn is missing from the board")
         if failure:
             pending = self.recover_terminal_siblings()
             failure = self.terminal_turn_error()
@@ -939,9 +974,10 @@ class Run:
             return self.report(status, str(exc))
 
 
-def run(plan, state_dir, transport, *, timeout_seconds=300, max_rounds=2, poll_interval=1, name_roots=False):
+def run(plan, state_dir, transport, *, timeout_seconds=300, max_rounds=2, poll_interval=1,
+        name_roots=False, terminal_only=False):
     """Run or resume one validated plan on an already-open peer transport."""
     runner = Run(plan, state_dir, transport, timeout_seconds, max_rounds, poll_interval, name_roots=name_roots)
     runner.state_dir.mkdir(parents=True, exist_ok=True)
     with process_lock(runner.state_dir / "run.lock"):
-        return runner.execute()
+        return runner.execute(terminal_only=terminal_only)

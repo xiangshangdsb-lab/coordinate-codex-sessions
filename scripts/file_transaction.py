@@ -27,15 +27,29 @@ def settle_reviewed(root, directory, journal, *, files, install, check_approvals
             journal["phase"] = "applying"
             save()
         if journal["phase"] == "applying":
+            # Older journals marked an attempt before each install. Starting
+            # the next path proves all earlier installs already returned.
+            installed = journal.get("installed", max(0, journal["attempted"] - 1))
+            if (type(installed) is not int or not 0 <= installed <= journal["attempted"] <= len(changes)
+                    or journal["attempted"] > installed + 1):
+                raise ValueError("Invalid transaction progress")
+            # Verify the completed prefix before mutating anything on resume.
+            # A missing visible file could be a deliberate concurrent deletion.
+            for change in changes[:installed]:
+                files.verify_after(root, change)
             try:
                 check_approvals(directory, journal)
                 check_inputs(unchanged, "Changed since dispatch")
-                for index, change in enumerate(changes):
+                for index, change in enumerate(changes[installed:], start=installed):
                     if index >= journal["attempted"]:
                         journal["attempted"] = index + 1
                         save()
                     install(root, change["path"], files.decode(change["before"]),
                             files.decode(change["after"]), change["nonce"])
+                    journal["installed"] = index + 1
+                # Earlier completions are already persisted with the next attempt.
+                if installed < len(changes):
+                    save()
                 verify_wave("Subsequent concurrent change in assigned file")
                 journal["phase"] = "committed"
                 save()

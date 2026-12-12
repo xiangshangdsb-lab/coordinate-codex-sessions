@@ -16,6 +16,7 @@ sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tests")]
 
 import auto
 import board
+from peer_rpc import PeerRPCError
 from auto_run import Run, run
 from test_research_reliability import Host, review, route, work
 
@@ -186,6 +187,83 @@ class ResearchFlow(unittest.TestCase):
             "Expected only the approved revision at dispatch (database state/version, prompt state/version)",
         )
 
+    def check_transitive_prerequisite(self, *, reject_revision):
+        # The resource makes "last" eligible in the same batch as the
+        # recheck of "frame". Its immediate dependency remains accepted.
+        plan = self.plan(
+            route("frame", assignee="a"),
+            route("target", ["frame"], assignee="b"),
+            route("trigger", ["target"], assignee="c", resource=["shared"]),
+            route("last", ["target"], assignee="d", resource=["shared"]),
+            peers="abcd",
+        )
+        target_reviews = []
+        last_started = []
+
+        def answer(item):
+            name, ctx = item["route"]["id"], item["context"]
+            if "submission" in ctx:
+                if name == "frame" and ("late_review" in ctx or reject_revision and ctx["attempt"] == 2):
+                    return review(ctx, verdict="revise", note="Revisit the premise")
+                if name == "target":
+                    source, = ctx["cross_route_context"]
+                    target_reviews.append((source["source_attempt"], source["review_state"]))
+                return review(ctx)
+            if name == "last":
+                last_started.append(list(target_reviews))
+            if name == "frame":
+                return work(ctx, findings="Corrected" if ctx["previous_version"] else "Initial")
+            return work(ctx, handoffs=["frame"] if name == "trigger" else [])
+
+        result = run(plan, self.directory, Host(answer), timeout_seconds=30)
+        if reject_revision:
+            self.assertEqual(result["status"], "blocked")
+            self.assertEqual(last_started, [])
+            self.assertEqual(target_reviews, [(1, "accepted")])
+            target = next(row for row in result["routes"] if row["id"] == "target")
+            self.assertEqual(target["submission"]["disposition"], "adopt")
+            self.assertEqual(target["disposition"], "unknown")
+            section = auto.report(result).split("## target\n", 1)[1].split("## ", 1)[0]
+            self.assertNotIn("路线结论　采纳", section)
+            self.assertIn("等待复核", section)
+            self.assertTrue(any(row["target_route"] == "target" and row["from_route"] == "frame"
+                                for row in result["unresolved_handoffs"]))
+        else:
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(last_started, [[(1, "accepted"), (2, "accepted")]])
+            self.assertEqual(target_reviews, [(1, "accepted"), (2, "accepted")])
+
+    def test_transitive_dependent_waits_until_the_revision_and_its_recheck_pass(self):
+        self.check_transitive_prerequisite(reject_revision=False)
+
+    def test_rejected_prerequisite_cannot_be_used_for_recheck_or_downstream_work(self):
+        self.check_transitive_prerequisite(reject_revision=True)
+
+    def test_waiting_correction_releases_a_resource_needed_by_an_upstream_revision(self):
+        plan = self.plan(
+            route("frame", assignee="a", resource=["shared"]),
+            route("target", ["frame"], assignee="b"),
+            route("trigger", ["target"], assignee="c"),
+            route("last", ["target"], assignee="d", resource=["shared"]),
+            peers="abcd",
+        )
+        attempts = Counter()
+
+        def answer(item):
+            name, ctx = item["route"]["id"], item["context"]
+            if "submission" in ctx:
+                if name == "frame" and "late_review" in ctx:
+                    return review(ctx, verdict="revise", note="Revisit the premise")
+                return review(ctx)
+            attempts[name] += 1
+            if name == "last" and attempts[name] == 1:
+                return {}
+            return work(ctx, handoffs=["frame"] if name == "trigger" else [])
+
+        result = run(plan, self.directory, Host(answer), timeout_seconds=30)
+        self.assertEqual(result["status"], "completed", result["message"])
+        self.assertEqual(attempts, {"frame": 2, "target": 1, "trigger": 1, "last": 2})
+
     def test_recovery_after_recording_failed_peer_still_reads_completed_sibling(self):
         plan = self.plan(route("first", assignee="a"), route("second", assignee="b"))
         host = InterruptedBatch(lambda item: work(item["context"], findings="Completed sibling"))
@@ -273,6 +351,52 @@ class FixtureHost(Host):
 
     def __exit__(self, *args):
         return False
+
+
+class LostBatchRecovery(unittest.TestCase):
+    def test_terminal_failure_recovers_saved_sibling_before_freezing_historical_result(self):
+        self.check_disconnected_batch(reconnect=True)
+
+    def test_failed_reconnect_retains_the_terminal_outcome_and_unconfirmed_sibling(self):
+        self.check_disconnected_batch(reconnect=False)
+
+    def test_unavailable_profile_during_recovery_keeps_the_original_failure(self):
+        self.check_disconnected_batch(reconnect=False, failure=ValueError("Peer unavailable"))
+
+    def check_disconnected_batch(self, *, reconnect, failure=None):
+        class LostReplies(FixtureHost):
+            def run_turns(self, prompts, **options):
+                super().run_turns(prompts, **options)
+                first = next(iter(prompts))
+                self.turns[first, prompts[first].splitlines()[0]] = {"status": "failed"}
+                raise PeerRPCError("Connection dropped", failed_turns={first: "failed: peer stopped"})
+
+        with tempfile.TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()):
+            root = Path(tmp).resolve()
+            plan = root / "plan.json"
+            auto.write_json(plan, {"goal": "Compare sources", "cwd": str(root), "acceptance": "Check",
+                                   "routes": [route("one", assignee="a"), route("two", assignee="b")]})
+            original = LostReplies(lambda item: work(item["context"], findings="Persisted sibling"))
+            recovered = FixtureHost(lambda _: self.fail("No new turns after terminal failure"))
+            recovered.turns = original.turns
+            retry = recovered if reconnect else failure or OSError("Peer unavailable")
+            with patch("peer_rpc.PeerRPC", side_effect=[original, retry]) as transport:
+                code, summary = auto.main(["--plan", str(plan), "--runs-root", str(root / "runs")])
+                self.assertEqual((code, summary["status"]), (1, "peer_failed"))
+                result = auto.load(Path(summary["result_file"]))
+                self.assertIsNone(result["routes"][0]["result"])
+                if reconnect:
+                    self.assertEqual(result["routes"][1]["result"], "Persisted sibling")
+                    self.assertEqual(result["routes"][1]["disposition"], "unknown")
+                    self.assertIn("等待复核", auto.report(result))
+                else:
+                    self.assertIsNone(result["routes"][1]["result"])
+                    self.assertEqual(result["unconfirmed_peers"], ["b"])
+                    self.assertIn("Peer unavailable", result["message"])
+                self.assertTrue(auto.main(["--resume", summary["run_dir"]])[1]["historical"])
+                self.assertEqual(transport.call_count, 2)
+                self.assertEqual(len(original.prompts), 2)
+                self.assertEqual(recovered.prompts, [])
 
 
 class SynthesisRecovery(unittest.TestCase):

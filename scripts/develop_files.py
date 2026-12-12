@@ -167,6 +167,7 @@ def as_text(data):
 def edited(source, hunks):
     text = as_text(source)
     crlf = "\r\n" in text and "\n" not in text.replace("\r\n", "")
+    lf = "\n" in text and "\r" not in text
     for hunk in hunks:
         before, after = hunk["before"], hunk["after"]
         if not isinstance(before, str) or not isinstance(after, str) or "\x00" in before + after:
@@ -174,6 +175,9 @@ def edited(source, hunks):
         if crlf:
             before = before.replace("\r\n", "\n").replace("\n", "\r\n")
             after = after.replace("\r\n", "\n").replace("\n", "\r\n")
+        elif lf:
+            before = before.replace("\r\n", "\n")
+            after = after.replace("\r\n", "\n")
         if not before and not text:
             text = after
         else:
@@ -327,6 +331,13 @@ def _verify_and_cleanup(root, change, *, remove):
         names = _parts(name, nonce)
         name, backup, stage, undo = names
         entries = _entries(directory, names)
+        # A committed wave may already have cleaned these links. Until
+        # commit, every completed install must remain reversible.
+        if journal.get("phase") == "applying":
+            if change["before"] is not None and entries[backup] is None:
+                raise ValueError(f"Original backup missing before commit: {change['path']}")
+            if entries[stage] is None:
+                raise ValueError(f"Missing stage before commit: {change['path']}")
         _approved_result(directory, entries, name, stage, change, binding, journal)
         if entries[undo] is not None:
             raise ValueError(f"Retained rollback entry in committed transaction: {directory.path / undo}")
@@ -350,6 +361,9 @@ def rollback_one(root, change):
         recorded = journal.get("auxiliary", {}).get(nonce, {})
         original = recorded.get("before", binding["file"] if binding else None)
         _owned_backup(directory, backup, entries[backup], original, before, legacy=binding is None)
+        if (entries[name] is not None and identity(entries[name]) == recorded.get("stage")
+                and not _same(entries, name, stage)):
+            raise ValueError(f"Installed file retained because its stage is missing or replaced: {rel}")
         linked_stage = _same(entries, name, stage) or _same(entries, stage, undo)
         owned_stage = entries[stage] is not None and (
             identity(entries[stage]) == recorded.get("stage")

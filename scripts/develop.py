@@ -186,6 +186,21 @@ def worker_title(project, task):
     return f"{prefix}{purpose}{suffix}"
 
 
+def peer_reply(raw, role):
+    reply = json.loads(raw)
+    if not isinstance(reply, dict):
+        raise ValueError(f"{role} must return a JSON object")
+    # JSON permits escaped lone surrogates, but UTF-8 receipts cannot store them.
+    # Reject a malformed reply before accepting it into the shared batch.
+    json.dumps(reply, ensure_ascii=False).encode("utf-8")
+    return reply
+
+
+def review_digest(plan, proposals, workers, evidence):
+    record = {"plan": plan, "proposals": proposals, "workers": workers, "evidence": evidence}
+    return sha(json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+
+
 def collaborate(rpc, plan, before, directory, deadline, result, *, project):
     rpc.review_enabled = True
     tasks = plan["tasks"]
@@ -243,12 +258,10 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
             try:
                 if roots[label] not in replies:
                     raise ValueError("Author completed without a final response")
-                answer = json.loads(replies[roots[label]])
-                if not isinstance(answer, dict):
-                    raise ValueError("Worker must return a JSON object")
+                answer = peer_reply(replies[roots[label]], "Worker")
                 changes[label] = draft(by_id[label], answer, before)
                 proposals[label] = answer
-            except (ValueError, KeyError, TypeError) as exc:
+            except (ValueError, KeyError, TypeError, RecursionError) as exc:
                 feedback[label] = str(exc)
         write_json(directory / f"proposals-{round_number}.json", proposals)
         if len(proposals) != len(tasks):
@@ -284,9 +297,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
                 try:
                     if reviewer not in verdicts:
                         raise ValueError("Missing reviewer response")
-                    verdict = json.loads(verdicts[reviewer])
-                    if not isinstance(verdict, dict):
-                        raise ValueError("Review must be a JSON object")
+                    verdict = peer_reply(verdicts[reviewer], "Review")
                     if verdict.keys() - REVIEW["properties"].keys():
                         raise ValueError("Review contains unexpected fields")
                     if not isinstance(verdict.get("approved"), bool):
@@ -314,6 +325,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
                 feedback[label] = row["review"]
                 del proposals[label]
         if len(proposals) == len(tasks):
+            result["review_sha256"] = review_digest(plan, proposals, result["workers"], evidence)
             return updated
 
 
@@ -329,14 +341,17 @@ def snapshot_fingerprints(baseline, changed):
 
 
 def check_approvals(directory, journal):
+    progress = directory / "progress.json"
     if "candidate_sha256" not in journal:
+        if "review_sha256" in journal or (progress.is_file() and "review_sha256" in load(progress)):
+            raise ValueError("The reviewed transaction is missing its candidate digest")
         return
     candidate = snapshot_fingerprints(journal["baseline"], {
         change["path"]: sha(decode(change["after"])) for change in journal["changes"]
     })["candidate_sha256"]
     if journal["candidate_sha256"] != candidate:
         raise ValueError("The journal candidate no longer matches the independently reviewed snapshot")
-    receipt = load(directory / "progress.json")
+    receipt = load(progress)
     approvals = receipt["evidence"]
     workers = receipt["workers"]
     roots = {worker["thread_id"] for worker in workers}
@@ -346,6 +361,14 @@ def check_approvals(directory, journal):
     if type(review_round) is not int or not 1 <= review_round <= len(workers) + 1:
         raise ValueError("Invalid independent review round")
     reviews = load(directory / f"reviews-{review_round}.json")
+    # Earlier runs recorded file hashes only. New runs also bind the exact
+    # plan, proposal text and reviewer mapping to the approved round.
+    if "review_sha256" in journal or "review_sha256" in receipt:
+        plan = load(directory / "plan.json")
+        proposals = load(directory / f"proposals-{review_round}.json")
+        digest = review_digest(plan, proposals, workers, approvals)
+        if digest != journal.get("review_sha256") or digest != receipt.get("review_sha256"):
+            raise ValueError("The independent review does not match the original plan, proposals or reviewers")
     for worker in workers:
         reviewer = worker["reviewer_thread_id"]
         row = approvals[worker["task"]]
@@ -401,6 +424,7 @@ def run(args, root, directory, result):
         write_json(directory / "progress.json", result)
         journal = {"phase": "reviewed", "attempted": 0, "workspace": str(root),
                    "candidate_sha256": review_snapshot(before, updated)["candidate_sha256"],
+                   "review_sha256": result["review_sha256"],
                    "workspace_identity": workspace.root, "bindings": bindings,
                    "baseline": {rel: sha(data) for rel, data in before.items()},
                    "changes": [{"path": rel, "before": encode(before[rel]), "after": encode(data),
