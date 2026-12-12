@@ -20,6 +20,52 @@ from test_research_reliability import Host, route, run, work
 
 
 class TerminalRecovery(unittest.TestCase):
+    def test_one_unreadable_history_does_not_hide_terminal_siblings(self):
+        from contextlib import closing
+        import sqlite3
+
+        for order in ("UFV", "FVU"):
+            for buffered in (True, False):
+                with self.subTest(order=order, buffered=buffered), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    plan = {"goal": "check", "cwd": temp, "acceptance": "verify", "peers": [{"alias": a} for a in "abc"],
+                            "routes": [route(name, assignee=a) for a, name in zip("abc", order)]}
+                    labels = {}
+
+                    class Stop(Host):
+                        def run_turns(self, prompts, **options):
+                            texts = super().run_turns(prompts, **options)
+                            for uid, prompt in prompts.items():
+                                name = json.loads(prompt.split("Project task: ", 1)[1])["route"]["id"]
+                                labels[uid] = name
+                                if name == "F":
+                                    self.turns[uid, prompt.splitlines()[0]] = {"status": "failed", "error": "terminal"}
+                                if name == "V" and buffered:
+                                    with closing(sqlite3.connect(root / "board.sqlite3")) as db, db:
+                                        db.execute("UPDATE dispatches SET state='buffered', output=? WHERE prompt=?",
+                                                   (texts[uid], prompt))
+                            raise KeyboardInterrupt
+
+                    class Recover(Host):
+                        def find_turn(self, uid, marker, **options):
+                            if labels[uid] == "U":
+                                raise PeerRPCError("isolated history failure")
+                            return super().find_turn(uid, marker, **options)
+
+                    prior = Stop(lambda item: work(item["context"], findings="verified"))
+                    with self.assertRaises(KeyboardInterrupt):
+                        run(plan, root, prior, timeout_seconds=20)
+                    reader = Recover(lambda _: self.fail("no resends on a failed or uncertain turn"))
+                    reader.turns.update(prior.turns)
+                    for _ in range(2):
+                        result = run(plan, root, reader, timeout_seconds=20)
+                        self.assertEqual(result["status"], "peer_failed")
+                        rows = {r["id"]: r for r in result["routes"]}
+                        self.assertEqual(rows["V"]["result"], "verified")
+                        self.assertIsNone(rows["U"]["submission"])
+                        self.assertTrue(result["unconfirmed_peers"])
+                        self.assertIn("terminal", result["message"])
+
     def test_live_independent_result_survives_failure_and_unconfirmed_sibling(self):
         class Partial(Host):
             calls = 0
@@ -87,6 +133,43 @@ class TerminalRecovery(unittest.TestCase):
 
 
 class CleanupEvidence(unittest.TestCase):
+    def test_checkpoint_failure_cannot_hide_a_reappearing_transcript(self):
+        import os
+
+        c = fixtures.CleanupStoreTests()
+        c.setUp()
+        self.addCleanup(c.doCleanups)
+        receipt = c.run_dir / "session-store.json"
+        saved = os.replace
+        failed = []
+
+        def fail_once(source, dest):
+            if not failed and dest == receipt:
+                entries = json.loads(Path(source).read_bytes())["trees"][c.root]
+                if entries.get(c.root, {}).get("confirmed_absent"):
+                    failed.append(True)
+                    raise PermissionError("busy on first absence checkpoint")
+            return saved(source, dest)
+
+        def delete(*args, **kwargs):
+            c.content = c.paths[c.root].read_bytes()
+            result = c.delete_source(*args, **kwargs)
+            c.lock.touch()
+            return result
+
+        c.cli.side_effect = delete
+        with patch.object(os, "replace", fail_once):
+            self.assertEqual(c.start()["status"], "pending")
+        self.assertTrue(failed)
+        c.lock.unlink()
+        c.paths[c.root].write_bytes(c.content)
+        self.assertEqual(c.invoke("finish")["status"], "pending")
+        c.paths[c.root].unlink()
+        for _ in range(2):
+            self.assertEqual(c.invoke("finish")["status"], "pending")
+            self.assertTrue(any(row[1] == c.root for row in c.rows()))
+        c.cli.assert_called_once()
+
     def test_transcript_reappearance_during_pin_or_lock_hold_revokes_catalog_authority(self):
         for blocker in ("pin", "lock"):
             for revived in (True, False):
@@ -177,13 +260,83 @@ class DisposableShutdown(unittest.TestCase):
 
 
 class PosixEditor(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux without file leases")
+    def test_unleased_cleanup_never_republishes_an_editor_deletion(self):
+        import errno
+        import fcntl
+        import install_files
+        from peer_files import WorkspaceDirectory, bind_workspace
+
+        real = fcntl.fcntl
+        rename, remove = WorkspaceDirectory.rename, WorkspaceDirectory.remove
+
+        def unsupported(fd, operation, *args):
+            if operation == fcntl.F_SETLEASE:
+                raise OSError(errno.ENOTSUP, "no leases")
+            return real(fd, operation, *args)
+
+        for driver in (develop, dsh_work, install_files):
+            with self.subTest(driver=driver.__name__), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                project, run = base / "project", base / "run"
+                project.mkdir()
+                public, saved = project / "file", project / "moved"
+                public.write_bytes(b"old")
+                actions = []
+
+                def move_away():
+                    editor = project / "next"
+                    editor.write_bytes(b"second save")
+                    editor.replace(public)
+                    public.rename(saved)
+                    actions.append("moved")
+
+                def during_rename(directory, source, target, expected):
+                    rename(directory, source, target, expected)
+                    if source == public.name and target.endswith(".held"):
+                        move_away()
+
+                def during_remove(directory, item, expected):
+                    if item.endswith(".keep") and not actions:
+                        public.write_bytes(b"first save")
+                        move_away()
+                    remove(directory, item, expected)
+
+                def apply():
+                    if driver is install_files:
+                        ws = bind_workspace(project)
+                        install_files.commit(ws, project / "pending",
+                                             [(public, install_files.preflight(ws, public), b"approved")])
+                    else:
+                        run.mkdir()
+                        old, binding = driver.files.snapshot(project, public.name)
+                        change = dict(path=public.name, nonce=uuid4().hex, before=driver.encode(old),
+                                      after=driver.encode(b"approved"))
+                        driver.settle(project, run, dict(phase="reviewed", attempted=0, workspace=str(project),
+                                                         changes=[change], baseline={public.name: driver.sha(old)},
+                                                         bindings={public.name: binding}))
+
+                with patch.object(fcntl, "fcntl", unsupported), patch.object(WorkspaceDirectory, "rename", during_rename), \
+                        patch.object(WorkspaceDirectory, "remove", during_remove):
+                    with self.assertRaises(ValueError):
+                        apply()
+                self.assertEqual(actions, ["moved"])
+                self.assertEqual(saved.read_bytes(), b"second save")
+                self.assertFalse(public.exists())
+                self.assertTrue(any(p.read_bytes() == b"first save" for p in base.rglob("*") if p.is_file()))
+                if driver is not install_files:
+                    for _ in range(2):
+                        with self.assertRaises(ValueError):
+                            driver.settle(project, run, driver.load(run / "transaction.json"))
+                        self.assertFalse(public.exists())
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux no-lease recovery")
     def test_interrupted_cleanup_recovers_private_candidate_or_keeps_an_editor_replacement(self):
         import errno
         import fcntl
         from peer_files import WorkspaceDirectory
 
-        real_fcntl, rename = fcntl.fcntl, WorkspaceDirectory.rename
+        real_fcntl, remove = fcntl.fcntl, WorkspaceDirectory.remove
 
         def unsupported(fd, op, *args):
             if op == fcntl.F_SETLEASE:
@@ -204,20 +357,22 @@ class PosixEditor(unittest.TestCase):
                     journal = dict(phase="reviewed", attempted=0, workspace=str(root), changes=[item],
                                    baseline={file.name: driver.sha(old)}, bindings={file.name: binding})
 
-                    def interrupt(parent, source, target, identity):
-                        rename(parent, source, target, identity)
-                        if source == file.name and journal["phase"] == "committed":
+                    def interrupt(parent, source, identity):
+                        remove(parent, source, identity)
+                        if source.endswith(".stage") and journal["phase"] == "committed":
                             raise KeyboardInterrupt
 
                     def resume():
                         driver.settle(root, receipt, driver.load(receipt / "transaction.json"))
 
                     with patch.object(fcntl, "fcntl", unsupported):
-                        with patch.object(WorkspaceDirectory, "rename", interrupt), self.assertRaises(KeyboardInterrupt):
+                        with patch.object(WorkspaceDirectory, "remove", interrupt), self.assertRaises(KeyboardInterrupt):
                             driver.settle(root, receipt, journal)
-                        self.assertFalse(file.exists())
+                        self.assertEqual(file.read_bytes(), b"approved")
                         if changed:
-                            file.write_bytes(b"editor")
+                            swap = root / "editor"
+                            swap.write_bytes(b"editor")
+                            swap.replace(file)
                             with self.assertRaises(ValueError):
                                 resume()
                             self.assertEqual(file.read_bytes(), b"editor")
@@ -231,6 +386,15 @@ class PosixEditor(unittest.TestCase):
                             self.assertEqual(list(root.iterdir()), [file])
                             self.assertEqual(file.read_bytes(), b"approved")
                             self.assertEqual(file.stat().st_nlink, 1)
+                            # A fresh alias created after successful teardown is not owned by this run.
+                            import os
+                            suffix = item["nonce"]
+                            prefix = ".codex-wave-" if driver is develop else ".dsh-"
+                            alias = root / (prefix + suffix + ".stage.keep")
+                            os.link(file, alias)
+                            with self.assertRaises(ValueError):
+                                resume()
+                            self.assertTrue(alias.samefile(file))
                         self.assertTrue(any(p.read_bytes() == old for p in receipt.glob("*.original")))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux mount without read leases")
