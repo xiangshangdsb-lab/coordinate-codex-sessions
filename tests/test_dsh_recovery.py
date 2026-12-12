@@ -324,10 +324,10 @@ class WaveTests(unittest.TestCase):
         argv = ["dsh_headless.py", "--workspace", str(self.workspace), "--goal", self.plan["goal"],
                 "--runs-root", str(self.base / "receipts")]
         output = io.StringIO()
-        with (patch.object(sys, "argv", argv),
-              patch.object(headless.shutil, "which", return_value=sys.executable),
-              patch.object(headless, "invoke", side_effect=simulate_dsh),
-              redirect_stdout(output), redirect_stderr(io.StringIO())):
+        with patch.object(sys, "argv", argv), \
+             patch.object(headless.shutil, "which", return_value=sys.executable), \
+             patch.object(headless, "invoke", side_effect=simulate_dsh), \
+             redirect_stdout(output), redirect_stderr(io.StringIO()):
             exit_code = headless.main()
         result = json.loads(output.getvalue())
         self.assertEqual(result, load(Path(result["record_dir"]) / "session.json"))

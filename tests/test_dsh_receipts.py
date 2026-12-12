@@ -34,10 +34,10 @@ class HeadlessDeadlineTests(unittest.TestCase):
             return [sys.executable, "-u", "-c", account_source if account else source]
 
         started = time.monotonic()
-        with (patch.object(sys, "argv", argv), patch.object(sys, "stdin", stdin),
-              patch.object(sys, "stdout", output), patch.object(sys, "stderr", io.StringIO()),
-              patch.object(dsh_headless.shutil, "which", return_value=sys.executable),
-              patch.object(dsh_headless, "command", side_effect=command)):
+        with patch.object(sys, "argv", argv), patch.object(sys, "stdin", stdin), \
+             patch.object(sys, "stdout", output), patch.object(sys, "stderr", io.StringIO()), \
+             patch.object(dsh_headless.shutil, "which", return_value=sys.executable), \
+             patch.object(dsh_headless, "command", side_effect=command):
             code = dsh_headless.main()
         elapsed = time.monotonic() - started
         result = json.loads(output.getvalue())
