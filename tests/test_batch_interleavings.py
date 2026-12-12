@@ -123,6 +123,35 @@ class FileInterruption(unittest.TestCase):
                     original, = root.glob("*.original")
                     self.assertEqual(original.read_bytes(), b"original")
 
+    def test_ambiguous_link_error_cannot_revert_a_concurrent_deletion(self):
+        import errno
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, run = Path(tmp) / "workspace", Path(tmp) / "run"
+            root.mkdir()
+            run.mkdir()
+            file = root / "report.txt"
+            file.write_bytes(b"old")
+            before, binding = develop.files.snapshot(root, file.name)
+            change = {"path": file.name, "before": develop.encode(before),
+                      "after": develop.encode(b"new"), "nonce": uuid4().hex}
+            journal = {"phase": "reviewed", "attempted": 0, "workspace": str(root),
+                       "baseline": {file.name: develop.sha(before)},
+                       "bindings": {file.name: binding}, "changes": [change]}
+            link = WorkspaceDirectory.link
+
+            def lost_result(*args):
+                link(*args)
+                self.assertEqual(file.read_bytes(), b"new")
+                file.unlink()
+                raise OSError(errno.EIO, "result unknown")
+
+            with patch.object(WorkspaceDirectory, "link", lost_result), self.assertRaises(ValueError):
+                develop.settle(root, run, journal)
+            self.assertFalse(file.exists())
+            backup, = root.glob("*.original")
+            self.assertEqual(backup.read_bytes(), b"old")
+
     def test_refused_hardlink_restores_the_original_when_nothing_was_published(self):
         import errno
 
