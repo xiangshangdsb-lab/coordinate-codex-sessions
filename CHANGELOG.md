@@ -4,8 +4,8 @@
 
 | 版本 | 安装包 | SHA-256 |
 | --- | --- | --- |
-| Codex Team v1.5.8 | [codex-team.zip](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v1.5.8/codex-team.zip) | `c7adfa139ddb3a3688af6f441b88b78f5be555670b82abc66d2d89af40429809` |
-| DSH-Codex Task v2.2.8 | [dsh-codex-task.zip](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v2.2.8/dsh-codex-task.zip) | `c75385694064a63f65b8835cfc8396a19eac2f983498719cbee7ed35e14355dd` |
+| Codex Team v1.5.8 | [codex-team.zip](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v1.5.8/codex-team.zip) | `a441613ce2da67be98db45d6cd7574bc05fe212b6d5cc294dd2589093aae7192` |
+| DSH-Codex Task v2.2.8 | [dsh-codex-task.zip](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v2.2.8/dsh-codex-task.zip) | `58bfd1d5604bfe2f03e171e71a4d730f929525a7c966e0713c4d369d7298dcb3` |
 
 - V1 新建的子主会话统一默认使用 `gpt-6.3-astra / ultra`，个人和组级配置按字段生效。旧调研按已有配置版本恢复。缺少指定模型或强度时停止并报错。
 - 主聊天使用 `:workspace` 且包含额外工作目录时，新建、恢复和每轮请求传入运行目录及已授权的范围，继续核对实际权限和审批策略。终端等能力仍取决于宿主服务。
