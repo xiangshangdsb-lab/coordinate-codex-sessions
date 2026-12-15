@@ -13,9 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "互审后恢复、选档校验与测试收尾",
-     "互审通过后先保存本轮回执及事务，再关闭连接。收尾中断时可核查写入阶段，复用原批准继续写回。"
-     "新计划会提示选档字段放错位置或空值。无主锁标记的整批等待预算为 6 秒。"),
+    (V1, "互审中断续跑与原生助手跟踪",
+     "开发分工支持在互审途中恢复。核对原计划、依赖、会话与派工记录后，复用已验证答复。"
+     "原生助手按父子关系记录，未确认的分支可用 --refresh-agents 补查。"),
     (V2, "同步共享模块和使用说明",
      "同步两版共用的运行文件和说明。保留 DSH 的模型档位、派工与恢复逻辑。"
      "本轮验证限于离线测试和安装升级，未实测 DSH 桌面派工。"),
