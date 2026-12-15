@@ -109,9 +109,9 @@ class ResearchMemberTests(unittest.TestCase):
         class AtTransport(BaseException):
             pass
 
-        def resume_effort(transport):
+        def resume_effort(transport, expected_model="gpt-6.2-sol"):
             client = PeerRPC(*transport.call_args.args, codex=sys.executable, **transport.call_args.kwargs)
-            client.catalog = {"gpt-6.2-sol": {"medium", "ultra"}}
+            client.catalog = {"gpt-6.2-sol": {"medium", "ultra"}, "gpt-6.3-astra": {"ultra"}}
 
             def resume_request(method, params, **kwargs):
                 if method == "config/read":
@@ -123,7 +123,7 @@ class ResearchMemberTests(unittest.TestCase):
                                                                        "CODEX_PERMISSION_PROFILE": ""}):
                 client.resume_root(str(uuid4()))
             method, params = client._request.call_args.args
-            self.assertEqual((method, params["model"]), ("thread/resume", "gpt-6.2-sol"))
+            self.assertEqual((method, params["model"]), ("thread/resume", expected_model))
             if client.team_members:
                 self.assertEqual(params["permissions"], ":danger-full-access")
                 self.assertEqual(params["approvalPolicy"], "on-request")
@@ -148,7 +148,7 @@ class ResearchMemberTests(unittest.TestCase):
                 with self.assertRaises(AtTransport):
                     codex_cli("--resume", str(v1_run))
                 self.assertIs(rpc.call_args.kwargs.get("team_members", False), True)
-                self.assertEqual(resume_effort(rpc), "ultra")
+                self.assertEqual(resume_effort(rpc, "gpt-6.3-astra"), "ultra")
                 with self.assertRaises(AtTransport):
                     dsh_bridge.start(workspace, dsh_run, {"mode": "research", "goal": "Compare options",
                                                           "profile": {"difficulty": "routine"}})
@@ -174,6 +174,13 @@ class ResearchMemberTests(unittest.TestCase):
                 legacy_run.mkdir()
                 request_path = legacy_run / "request.json"
                 request = auto.load(v1_run / "request.json")
+                request.pop("v1_profile_version", None)
+                auto.write_json(request_path, request)
+                with self.assertRaises(AtTransport):
+                    codex_cli("--resume", str(legacy_run))
+                self.assertEqual(resume_effort(rpc), "ultra")
+                self.assertEqual(auto.load(request_path), request)
+
                 del request["v1_profiles"]
                 auto.write_json(request_path, request)
                 with self.assertRaises(AtTransport):

@@ -57,6 +57,8 @@ class PermissionHost(PeerRPC):
                     "approvalsReviewer": "user", "activePermissionProfile": {"id": ":read-only"}}
         if method in {"thread/start", "thread/resume"}:
             active = ":danger-full-access" if self.root_sandbox == FULL else ":read-only"
+            if self.root_sandbox.get("type") == "workspaceWrite":
+                active = ":workspace"
             path = ("\\\\?\\" if method == "thread/resume" and self.cold_prefixed_path else "") + str(self.path)
             return {"thread": {"id": PEER, "sessionId": PEER, "ephemeral": False, "path": path, "name": "Peer"},
                     "sandbox": self.root_sandbox, "activePermissionProfile": {"id": active},
@@ -105,6 +107,30 @@ class HostPermissionTests(unittest.TestCase):
             self.assertEqual(params.get("approvalsReviewer"), "user")
             self.assertNotIn("sandbox", params)
             self.assertNotIn("sandboxPolicy", params)
+
+    def test_coordinator_workspace_roots_on_start_resume_and_turn(self):
+        extra = str(self.home / "shared")
+        policy = {"type": "workspace-write", "writable_roots": [extra], "network_access": False,
+                  "exclude_tmpdir_env_var": False, "exclude_slash_tmp": False}
+        context = {**FULL_CONTEXT, "sandbox_policy": policy, "active_permission_profile": {"id": ":workspace"}}
+        grant = {"type": "workspaceWrite", "writableRoots": [extra], "networkAccess": False,
+                 "excludeTmpdirEnvVar": False, "excludeSlashTmp": False}
+        with patch("peer_permissions._current_context", return_value=context):
+            rpc = PermissionHost(self.home)
+            rpc.root_sandbox, rpc.turn_context = grant, context
+            root = rpc.start_root()
+            rpc.resume_root(root)
+            self.assertEqual(rpc.run_turns({root: "check"}), {root: "done"})
+            self.assertEqual([m for m, _ in rpc.calls], ["thread/start", "thread/resume", "turn/start"])
+            for method, params in rpc.calls:
+                self.assertEqual(params.get("runtimeWorkspaceRoots"), [str(self.home), extra], method)
+                self.assertEqual(params["permissions"], ":workspace")
+            for field, value in (("writableRoots", []), ("writableRoots", [extra, str(self.home.parent)]),
+                                 ("networkAccess", True), ("excludeTmpdirEnvVar", True)):
+                with self.subTest(field=field, value=value):
+                    rpc.root_sandbox = {**grant, field: value}
+                    with self.assertRaisesRegex(PeerRPCError, field):
+                        rpc.resume_root(root)
 
     def test_root_reported_read_only_does_not_satisfy_full_access(self):
         rpc = PermissionHost(self.home)

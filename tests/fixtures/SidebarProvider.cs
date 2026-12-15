@@ -42,7 +42,7 @@ public class Node {
     public readonly Dictionary<string, FakePattern> Patterns = new Dictionary<string, FakePattern>();
     public Node Current { get { return this; } }
     public Node Cached { get { return this; } }
-    public Node Parent;
+    public Node Parent, LabeledBy;
     public ControlType ControlType;
     public string Name, ClassName, AutomationId = "";
     public bool IsEnabled = true, IsControlElement = true, HasKeyboardFocus, IsOffscreen;

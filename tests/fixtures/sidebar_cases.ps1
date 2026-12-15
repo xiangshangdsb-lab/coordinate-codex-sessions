@@ -73,6 +73,35 @@ function Attach-Actions($row) {
 }
 
 $expectations = [ordered]@{
+    'unsafe-owner-orphan' = 'blocked/0'
+    'unsafe-owner-name' = 'blocked/0'
+    'unsafe-owner-archive' = 'blocked/0'
+    'unsafe-owner-pin' = 'blocked/0'
+    'desktop-button-witness' = 'checked/0'
+    'desktop-button-target' = 'removed/1'
+    'desktop-button-selected' = 'remaining/0'
+    'desktop-button-pinned' = 'remaining/0'
+    'desktop-button-foreign' = 'blocked/0'
+    'desktop-button-no-controls' = 'blocked/0'
+    'desktop-button-menu' = 'blocked/0'
+    'desktop-button-folder' = 'blocked/0'
+    'conflict-list-target' = 'blocked/0'
+    'conflict-wrapper-target' = 'blocked/0'
+    'conflict-second-list' = 'blocked/0'
+    'second-button-target' = 'blocked/0'
+    'button-value-only' = 'blocked/0'
+    'layout-content-own-label' = 'checked/0'
+    'layout-content-foreign-label' = 'blocked/0'
+    'layout-folder-explicit' = 'checked/0'
+    'layout-folder-explicit-missing' = 'blocked/0'
+    'layout-chat-explicit' = 'checked/0'
+    'layout-chat-explicit-foreign' = 'blocked/0'
+    'three-native-all' = 'checked/0'
+    'three-native-one-missing' = 'blocked/0'
+    'independent-borrow' = 'blocked/0'
+    'independent-borrow-collapsed' = 'blocked/0'
+    'independent-single-header-mounted' = 'checked/0'
+    'independent-double-header-mounted' = 'checked/0'
     'expanded-folder-native-empty' = 'checked/0'
     'expanded-folder-still-loading' = 'blocked/0'
     'expanded-folder-label-only' = 'blocked/0'
@@ -134,7 +163,28 @@ $results = @(foreach ($caseName in $expectations.Keys) {
     $fixtureWindow = [Node]::new($null, 'Window', 'Fixture', '')
     $sidebarRoot = [Node]::new($fixtureWindow, 'Group', '', 'sidebar-foreground')
     $recentSection = Add-Section $sidebarRoot 'Recents' 'Expanded' -RawSection:($caseName -like 'raw-recents-*')
-    $null = Add-Row $recentSection.list 'Recent witness'
+    $witness = Add-Row $recentSection.list 'Recent witness'
+    if ($caseName -like 'desktop-button-*') {
+        $css = 'sidebar-item row-example data-[app-action-sidebar-thread-selected=true]:bg-secondary-ghost-hover'
+        $witness.ControlType = [ControlType]::Button
+        $witness.ClassName = $css
+        if ($caseName -eq 'desktop-button-menu') { $witness.ClassName = 'sidebar-item' }
+        if ($caseName -eq 'desktop-button-folder') { $witness.ClassName += ' group/folder-row' }
+        if ($caseName -notin 'desktop-button-witness','desktop-button-menu','desktop-button-folder') {
+            $row = Add-Row $recentSection.list $entry.title
+            $row.ControlType = [ControlType]::Button
+            $row.ClassName = $css
+            if ($caseName -eq 'desktop-button-foreign') { $row.AutomationId = $foreign }
+            if ($caseName -eq 'desktop-button-selected') { $row.ClassName += ' selected' }
+            if ($caseName -ne 'desktop-button-no-controls') {
+                $container = [Node]::new($row, 'Group', '', 'flex')
+                $container.IsControlElement = $false
+                Attach-Actions $container
+                $archiveCounter.DetachOnInvoke = $row.Parent
+                if ($caseName -eq 'desktop-button-pinned') { $container.Children[0].Name = 'Unpin chat' }
+            }
+        }
+    }
     if ($caseName -eq 'raw-recents-target' -or $caseName -eq 'recents-target-and-other-folded-project') {
         Attach-Actions (Add-Row $recentSection.list $entry.title)
     }
@@ -184,45 +234,7 @@ $results = @(foreach ($caseName in $expectations.Keys) {
         if ($caseName.EndsWith('target')) { Attach-Actions (Add-Row $one.list $entry.title) }
         $secondState = if ($caseName -like '*-open-*') { 'Expanded' } elseif ($caseName -like '*-closed-*') { 'Collapsed' }
         $two = Add-Section $rail 'Project 2' $secondState -RawHeading -RawSection:$raw
-        if ($caseName -like 'unloaded-project-and-*') {
-        $rail = [Node]::new($sidebarRoot, 'Group', '', '')
-        $one = Add-Section $rail 'Project 1' 'Expanded' -RawHeading
-        $null = Add-Row $one.list 'Project 1 witness'
-        if ($caseName.EndsWith('target')) { Attach-Actions (Add-Row $one.list $entry.title) }
-        $twoState = if ($caseName -like '*-closed-target') { 'Collapsed' } else { 'Expanded' }
-        $two = Add-Section $rail 'Project 2' $twoState -RawHeading -RawSection
-        $null = $two.owner.Children.Remove($two.list)
-        $two.list.Parent = $null
-        $nav = [Node]::new($rail, 'List', '', 'flex flex-col')
-        $item = [Node]::new($nav, 'ListItem', 'Menu', '')
-        if ($caseName -like '*-folder-list') {
-            $cwd = [Node]::new($item, 'Group', 'Project', 'group/cwd')
-            $null = [Node]::new($cwd, 'Button', 'Project', 'sidebar-item group/folder-row')
-        } else { $null = [Node]::new($item, 'Button', 'Menu', 'sidebar-item') }
-    } elseif ($caseName -eq 'nested-outer-closed') {
-        $outer = Add-Section $sidebarRoot 'Outer' 'Collapsed' -RawHeading
-        $null = Add-Row $outer.list 'Outer witness'
-        $inner = Add-Section $outer.owner 'Inner' 'Expanded'
-        $null = Add-Row $inner.list 'Inner witness'
-        Attach-Actions (Add-Row $inner.list $entry.title)
-    } elseif ($caseName -like '*project-folder' -or $caseName -like '*-folder-with-mounted-target') {
-        $projects = Add-Section $sidebarRoot 'Projects' $null -RawSection
-        $item = [Node]::new($projects.list, 'ListItem', '', '')
-        $cwd = [Node]::new($item, 'Group', 'Project', 'group/cwd')
-        $toggle = [Node]::new($cwd, 'Button', 'Project', 'sidebar-item group/folder-row')
-        $state = if ($caseName -like 'leaf-*') { 'LeafNode' } elseif ($caseName -like 'open-*') { 'Expanded' } else { 'Collapsed' }
-        Add-State $toggle $state
-        if ($caseName -like '*-folder-with-mounted-target') {
-            $nested = [Node]::new($cwd, 'List', '', '')
-            $null = Add-Row $nested 'Folder witness'
-            Attach-Actions (Add-Row $nested $entry.title)
-        }
-    } elseif ($caseName -eq 'foreign-link-on-target-list-item') {
-        $row = Add-Row $recentSection.list $entry.title
-        $link = [Node]::new($row.Parent, 'Hyperlink', 'Open chat', '')
-        $link.AutomationId = "codex://threads/$foreign"
-        Attach-Actions $row
-    } elseif ($caseName -like '*-unloaded-*') {
+        if ($caseName -like '*-unloaded-*') {
             $null = $two.owner.Children.Remove($two.list)
             $two.list.Parent = $null
         }
@@ -299,6 +311,127 @@ $results = @(foreach ($caseName in $expectations.Keys) {
         }
         $wrong = [Node]::new($linkParent, 'Hyperlink', 'Open chat', '')
         $wrong.AutomationId = "codex://threads/$foreign"
+    }
+    if ($caseName -like 'independent-*') {
+        $rail = [Node]::new($sidebarRoot, 'Group', 'Project sections', '')
+        if ($caseName -like '*borrow*') {
+            $pending = Add-Section $rail 'Waiting for project One' 'Expanded' -RawSection
+            $pending.owner.Name = 'Waiting for project One'
+            $null = $pending.owner.Children.Remove($pending.list)
+            $pending.list.Parent = $null
+            if ($caseName -like '*collapsed*') { Add-State $pending.owner 'Collapsed' }
+            $outside = [Node]::new($rail, 'List', 'Project Two chats', '')
+            $null = Add-Row $outside 'Project Two witness'
+        } else {
+            $good = Add-Section $rail 'Loaded section' 'Expanded' -RawHeading
+            if ($caseName -like '*double*') {
+                $inner = $good.header.Parent
+                $null = $inner.Children.Remove($good.header)
+                $extra = [Node]::new($inner, 'Group', '', '')
+                $extra.IsControlElement = $false
+                $good.header.Parent = $extra
+                $extra.Children.Add($good.header)
+            }
+            $null = Add-Row $good.list 'Readable witness'
+        }
+    }
+
+    if ($caseName -like 'three-native-*') {
+        $projects = Add-Section $sidebarRoot 'Projects' $null -RawSection
+        for ($k=0;$k -lt 3;$k++) {
+            $item = [Node]::new($projects.list, 'ListItem', '', '')
+            $body = [Node]::new($item, 'Group', "Project $k", 'group/cwd')
+            $toggle = [Node]::new($body, 'Button', "Project $k", 'sidebar-item group/folder-row')
+            Add-State $toggle 'Expanded'
+            if ($caseName -eq 'three-native-all' -or $k -ne 1) {
+                $wrap = [Node]::new($body, 'Group', '', 'contents')
+                $descr = [Node]::new($wrap, 'Group', '', 'text-codex-description')
+                $null = [Node]::new($descr, 'Text', (-join [char[]](0x6682,0x65e0,0x804a,0x5929)), '')
+            }
+        }
+    }
+
+    if ($caseName -in 'layout-folder-explicit','layout-folder-explicit-missing') {
+        $projects = Add-Section $sidebarRoot 'Projects' 'Expanded' -RawHeading
+        $projects.list.Name = $projects.header.Name
+        $projects.list.LabeledBy = $projects.header
+        for ($k=0; $k -lt 3; $k++) {
+            $item = [Node]::new($projects.list, 'ListItem', '', '')
+            $body = [Node]::new($item, 'Group', "Project $k", 'group/cwd')
+            $toggle = [Node]::new($body, 'Button', "Project $k", 'sidebar-item group/folder-row')
+            Add-State $toggle 'Expanded'
+            if ($caseName -eq 'layout-folder-explicit' -or $k -ne 1) {
+                $wrap = [Node]::new($body, 'Group', '', 'contents')
+                $descr = [Node]::new($wrap, 'Group', '', 'text-codex-description')
+                $null = [Node]::new($descr, 'Text', (-join [char[]](0x6682,0x65e0,0x804a,0x5929)), '')
+            }
+        }
+    }
+    if ($caseName -in 'layout-chat-explicit','layout-chat-explicit-foreign') {
+        $known = Add-Section $sidebarRoot 'Current' 'Expanded' -RawHeading
+        $owner = $known.owner
+        $mounted = $known.list
+        $null = $owner.Children.Remove($mounted)
+        $content = [Node]::new($owner, 'Group', 'Chat history', '')
+        $mounted.Parent = $content
+        $content.Children.Add($mounted)
+        $mounted.Name = $known.header.Name
+        $mounted.LabeledBy = if ($caseName -eq 'layout-chat-explicit') { $known.header } else { $recentSection.header }
+        $null = Add-Row $mounted 'Readable chat'
+    }
+
+    if ($caseName -in 'layout-content-own-label','layout-content-foreign-label') {
+        $rail = [Node]::new($sidebarRoot, 'Group', 'Project sections', '')
+        $one = Add-Section $rail 'Project One' 'Expanded' -RawSection
+        $null = $one.owner.Children.Remove($one.list)
+        $one.list.Parent = $null
+        $content = [Node]::new($rail, 'Group', '', '')
+        $content.IsControlElement = $false
+        $content.LabeledBy = if ($caseName -eq 'layout-content-own-label') { $one.header } else { $recentSection.header }
+        $list = [Node]::new($content, 'List', '', '')
+        $null = Add-Row $list 'Readable chat'
+    }
+
+    if ($caseName -like 'conflict-*') {
+        $part = Add-Section $sidebarRoot 'Work' 'Expanded'
+        $null = Add-Row $part.list 'Witness'
+        if ($caseName -eq 'conflict-second-list') {
+            $other = [Node]::new($part.owner, 'List', '', '')
+            $other.LabeledBy = $recentSection.header
+            $null = Add-Row $other 'Another witness'
+        } else {
+            Attach-Actions (Add-Row $part.list $entry.title)
+            if ($caseName -eq 'conflict-wrapper-target') {
+                $null = $part.owner.Children.Remove($part.list)
+                $wrapper = [Node]::new($part.owner, 'Group', '', '')
+                $wrapper.LabeledBy = $recentSection.header
+                $part.list.Parent = $wrapper
+                $wrapper.Children.Add($part.list)
+            } else { $part.list.LabeledBy = $recentSection.header }
+        }
+    } elseif ($caseName -eq 'second-button-target') {
+        $row = Add-Row $recentSection.list $entry.title
+        Attach-Actions $row
+        $button = [Node]::new($row.Parent, 'Button', 'Other', 'sidebar-item')
+        $button.AutomationId = "codex://threads/$foreign"
+    } elseif ($caseName -eq 'button-value-only') {
+        $item = [Node]::new($recentSection.list, 'ListItem', '', '')
+        $button = [Node]::new($item, 'Button', 'Other', 'sidebar-item')
+        $pattern = [FakePattern]::new()
+        $pattern.Value = "codex://threads/$id"
+        $button.Patterns['value'] = $pattern
+    }
+    if ($caseName -like 'unsafe-owner-*') {
+        $list = $recentSection.list
+        if ($caseName -eq 'unsafe-owner-orphan') {
+            $list = [Node]::new($sidebarRoot, 'List', '', '')
+            $list.LabeledBy = $recentSection.header
+        }
+        if ($caseName -eq 'unsafe-owner-name') { $list.Name = 'Other section' }
+        $row = Add-Row $list $entry.title
+        Attach-Actions $row
+        if ($caseName -eq 'unsafe-owner-pin') { $row.Children[0].AutomationId = $foreign }
+        if ($caseName -eq 'unsafe-owner-archive') { $row.Children[1].AutomationId = $foreign }
     }
     $reason = ''
     try {

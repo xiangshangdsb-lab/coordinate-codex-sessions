@@ -100,11 +100,11 @@ class TeamMemberTransport(unittest.TestCase):
                      "approvalPolicy": "never"}
 
     def test_v1_model_and_effort_reach_thread_and_turn(self):
-        sol, astra = "gpt-6.2-sol", "gpt-6.2-astra"
+        astra = "gpt-6.3-astra"
         cases = [
-            ({}, None, sol, "ultra"),
-            ({"difficulty": "important"}, {"difficulty": "routine"}, sol, "ultra"),
-            ({"difficulty": "important"}, {"difficulty": "standard"}, sol, "ultra"),
+            ({}, None, astra, "ultra"),
+            ({"difficulty": "important"}, {"difficulty": "routine"}, astra, "ultra"),
+            ({"difficulty": "important"}, {"difficulty": "standard"}, astra, "ultra"),
             ({"difficulty": "routine"}, {"difficulty": "important"}, astra, "ultra"),
             ({"difficulty": "complex"}, None, astra, "ultra"),
             ({"model": "custom"}, {"difficulty": "important"}, "custom", "ultra"),
@@ -130,10 +130,18 @@ class TeamMemberTransport(unittest.TestCase):
                 self.assertEqual((turn["params"]["model"], turn["params"]["effort"]), (model, effort))
 
     def test_unavailable_important_preset_stops_before_thread_creation(self):
-        self.rpc.catalog = {"gpt-6.2-sol": {"ultra"}, "gpt-6.2-astra": {"high"}}
+        self.rpc.catalog = {"gpt-6.2-sol": {"ultra"}, "gpt-6.3-astra": {"high"}}
         self.rpc._request = Mock()
         with self.assertRaisesRegex(ValueError, "ultra"):
             self.rpc.start_root(profile={"difficulty": "important"})
+        self.rpc._request.assert_not_called()
+
+    def test_missing_v1_default_does_not_fall_back_to_old_models(self):
+        self.rpc.worker_profile = {}
+        self.rpc.catalog = {"gpt-6.2-astra": {"ultra"}, "gpt-6.2-sol": {"ultra"}}
+        self.rpc._request = Mock()
+        with self.assertRaisesRegex(ValueError, "not advertise"):
+            self.rpc.start_root()
         self.rpc._request.assert_not_called()
 
     def test_team_root_sets_protocol_name_and_resume_preserves_it(self):
