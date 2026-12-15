@@ -857,9 +857,9 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
             nonlocal marker_deadline, marker_retries
             now = time.monotonic()
             if marker_deadline is None:
-                marker_deadline = now + 3.0
+                marker_deadline = now + 6.0
             remaining = marker_deadline - now
-            if remaining <= 0 or marker_retries >= 8:
+            if remaining <= 0 or marker_retries >= 14:
                 return False
             time.sleep(min(0.125 * 2 ** marker_retries, 0.5, remaining))
             marker_retries += 1
