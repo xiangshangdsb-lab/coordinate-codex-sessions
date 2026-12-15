@@ -35,7 +35,7 @@ class DesktopProtocol(unittest.TestCase):
         )
         self.assertEqual(child.returncode, 0, (child.stdout, child.stderr))
         results = json.loads(child.stdout)
-        self.assertEqual(len({case["case"] for case in results}), 76)
+        self.assertEqual(len({case["case"] for case in results}), 86)
         self.assertTrue(all(case["pass"] for case in results))
 
     def test_registration_keeps_task_id_and_exact_test_marker_on_title_retry(self):

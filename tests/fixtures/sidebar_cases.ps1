@@ -73,6 +73,16 @@ function Attach-Actions($row) {
 }
 
 $expectations = [ordered]@{
+    'named-recents' = 'removed/1'
+    'named-project' = 'removed/1'
+    'named-conflict' = 'blocked/0'
+    'flat-project' = 'checked/0'
+    'flat-project-expanded' = 'blocked/0'
+    'flat-project-closed' = 'blocked/0'
+    'flat-project-wrong-label' = 'blocked/0'
+    'flat-project-disabled' = 'blocked/0'
+    'flat-project-menu' = 'blocked/0'
+    'flat-project-unknown' = 'blocked/0'
     'unsafe-owner-orphan' = 'blocked/0'
     'unsafe-owner-name' = 'blocked/0'
     'unsafe-owner-archive' = 'blocked/0'
@@ -432,6 +442,28 @@ $results = @(foreach ($caseName in $expectations.Keys) {
         Attach-Actions $row
         if ($caseName -eq 'unsafe-owner-pin') { $row.Children[0].AutomationId = $foreign }
         if ($caseName -eq 'unsafe-owner-archive') { $row.Children[1].AutomationId = $foreign }
+    }
+    if ($caseName -like 'named-*') {
+        $area = $recentSection
+        if ($caseName -eq 'named-project') {
+            $area = Add-Section $sidebarRoot 'Projects' 'Expanded'
+            $null = Add-Row $area.list 'Existing chat'
+        }
+        $area.list.Name = if ($caseName -eq 'named-recents') { 'Recent chats' } else { 'Project chats' }
+        Attach-Actions (Add-Row $area.list $entry.title)
+    } elseif ($caseName -like 'flat-project*') {
+        $area = Add-Section $sidebarRoot 'Projects' 'Expanded'
+        $item = [Node]::new($area.list, 'ListItem', 'Fixture', '')
+        $button = [Node]::new($item, 'Button', 'Fixture', 'sidebar-item group/folder-row')
+        $null = [Node]::new($button, 'Button', 'More', '')
+        switch ($caseName) {
+            'flat-project-expanded' { Add-State $button 'Expanded' }
+            'flat-project-closed' { Add-State $button 'Collapsed' }
+            'flat-project-wrong-label' { $button.LabeledBy = $recentSection.header }
+            'flat-project-disabled' { $button.IsEnabled = $false }
+            'flat-project-menu' { $button.ClassName = 'sidebar-item' }
+            'flat-project-unknown' { $null = [Node]::new($item, 'Text', 'Unknown', '') }
+        }
     }
     $reason = ''
     try {
