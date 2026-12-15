@@ -1,5 +1,17 @@
 # 更新记录
 
+## 2026-12-15 · Codex Team v1.5.9 与 DSH-Codex Task v2.2.9 候选包
+
+| 版本 | 安装包 | SHA-256 |
+| --- | --- | --- |
+| Codex Team v1.5.9 | [dist/v1.5.9/codex-team.zip](dist/v1.5.9/codex-team.zip) | `5313fdfd304451f78133dd2d55b50b18d9ad1cdf0f43e014e83086b949a52c6b` |
+| DSH-Codex Task v2.2.9 | [dist/v2.2.9/dsh-codex-task.zip](dist/v2.2.9/dsh-codex-task.zip) | `80aab08e0529d3e20d797838be2608f4fafe35a3dd3e6e142ea18ef77a6845ec` |
+
+- V1 在关闭组员连接前保存完整互审回执与事务。收尾中断后，先用 `--status` 核对 `transaction_phase` 和原执行者状态。原进程退出后，用同一运行目录 `--resume`。写回仍核对候选、复核人、原文件身份和关键依赖。缺少事务时保留现场并交接。
+- V1 新计划会拒绝放错层级的模型和思考强度，以及显式传入的空模型或强度。需要整组低强度时使用 `--effort low`。普通新任务仍默认 `gpt-6.3-astra / ultra`，续跑保留原设置。
+- 测试收尾遇到无主写锁标记时，整批共用 6 秒等待预算，最多退避 14 次。遇到真实占用、置顶或无法确认归属时保留待处理状态。
+- V2 同步共享文件和文档，保留独立的模型、派工和恢复策略。本轮未实测 DSH 桌面端。
+
 ## 2026-12-15 · Codex Team v1.5.8 与 DSH-Codex Task v2.2.8
 
 | 版本 | 安装包 | SHA-256 |
