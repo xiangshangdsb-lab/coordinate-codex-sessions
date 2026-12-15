@@ -147,6 +147,16 @@ class NativeLifecycle(unittest.TestCase):
         ledger.turn(child, {"id": "new", "status": "completed"})
         self.assertEqual(json.loads(path.read_text())["agents"][child]["status"], "completed")
 
+    def test_transport_marks_interruption_separately_from_failure(self):
+        from peer_rpc import PeerRPCError
+        self.rpc.messages.put({"method": "turn/completed", "params": {
+            "threadId": self.root,
+            "turn": {"id": self.turn_id(self.root), "status": "interrupted", "items": []}}})
+        with patch.object(self.rpc, "_send"), self.assertRaises(PeerRPCError) as caught:
+            self.rpc.run_turns({self.root: "Review"}, timeout=5)
+        self.assertIn(self.root, caught.exception.failed_turns)
+        self.assertEqual(caught.exception.interrupted_turns, {self.root})
+
     def test_successful_wait_preserves_failed_agent_state(self):
         child = str(uuid4())
         self.collab(self.root, child)
