@@ -18,7 +18,9 @@ SHELL_SUFFIXES = {".bat", ".cmd", ".ps1", ".sh", ".bash", ".zsh", ".ksh", ".fish
 
 
 def wrapper_name(path):
-    name = path.name.lower().removesuffix(".exe")
+    name = path.name.lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
     return name in SHELLS or name in LAUNCHERS or path.suffix.lower() in SHELL_SUFFIXES
 
 

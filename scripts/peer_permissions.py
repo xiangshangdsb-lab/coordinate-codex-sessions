@@ -1,5 +1,7 @@
 """Carry the coordinator's observed Codex or DSH grant into peer requests."""
 
+from __future__ import annotations
+
 from contextlib import closing
 from dataclasses import dataclass
 import json
@@ -50,7 +52,8 @@ def read_turn_context(file, thread_id, turn_id=None):
     if not reported.is_absolute():
         return None
     path, home = reported.resolve(), _home()
-    if not any(path.is_relative_to(home / folder) for folder in ("sessions", "archived_sessions")):
+    session_roots = (home / "sessions", home / "archived_sessions")
+    if not any(path == root or root in path.parents for root in session_roots):
         return None
     found = None
     with path.open(encoding="utf-8") as stream:
@@ -97,6 +100,7 @@ class PermissionGrant:
     reviewer: str
     source: str
     disabled_plugins: list | None = None
+    runtime_roots: tuple = ()
 
     def parameters(self, *, turn=False):
         params = {"approvalPolicy": self.approval_policy, "approvalsReviewer": self.reviewer}
@@ -106,6 +110,8 @@ class PermissionGrant:
             params["sandboxPolicy"] = self.sandbox
         else:
             params["sandbox"] = self.mode
+        if self.runtime_roots:
+            params["runtimeWorkspaceRoots"] = list(self.runtime_roots)
         if turn and self.disabled_plugins is not None:
             params["disabledPluginIds"] = self.disabled_plugins
         return params
@@ -160,8 +166,14 @@ def effective_grant(request, cwd, host_mode, deadline, bounded_io):
             raise ValueError(f"Cannot transfer the coordinator's sandbox mode {mode}")
         if marker and profile and marker != profile:
             raise ValueError("The coordinator's live permission profile differs from the persisted turn")
-        return PermissionGrant(profile, mode, _sandbox(sandbox), approval, _reviewer(context.get("approvals_reviewer")),
-                               "coordinator_turn", context.get("disabled_plugin_ids"))
+        # With :workspace the server treats cwd as implicit. Replacing the
+        # runtime roots with only the extras also drops the default temp grants.
+        policy = _sandbox(sandbox)
+        roots = ()
+        if profile == ":workspace" and mode == "workspace-write" and policy.get("writableRoots"):
+            roots = tuple(dict.fromkeys([str(cwd), *policy["writableRoots"]]))
+        return PermissionGrant(profile, mode, policy, approval, _reviewer(context.get("approvals_reviewer")),
+                               "coordinator_turn", context.get("disabled_plugin_ids"), roots)
     if host_mode is None and os.environ.get("CODEX_THREAD_ID"):
         raise ValueError("Cannot verify the current coordinator turn's effective permissions")
 
@@ -170,19 +182,25 @@ def effective_grant(request, cwd, host_mode, deadline, bounded_io):
         raise ValueError(f"The DSH chat has an unsupported sandbox mode {host_mode}")
     profile = config.get("default_permissions") if host_mode is None else None
     mode = host_mode or config.get("sandbox_mode") or _PROFILES.get(profile)
-    if profile is None and mode is None:
-        # The CLI calculates implicit permissions from trust and platform support.
-        # A non-persistent, turnless probe observes that result without doing work.
+    if mode is None:
+        # Custom profiles and implicit defaults need an observed sandbox.
+        # A non-persistent, turnless probe observes the effective workspace default.
         actual = request("thread/start", {"cwd": str(cwd), "ephemeral": True})
         sandbox = _sandbox(actual.get("sandbox") or {})
         mode = _LEGACY_MODES.get(sandbox.get("type"))
-        profile = _profile_id(actual.get("activePermissionProfile"))
+        active_profile = _profile_id(actual.get("activePermissionProfile"))
         approval = actual.get("approvalPolicy")
         if actual.get("thread", {}).get("ephemeral") is not True or not mode or approval is None:
             raise ValueError("Codex did not expose the default permissions for this standalone workspace")
-        if mode == "external-sandbox" and not profile:
+        if mode == "external-sandbox" and not active_profile:
             raise ValueError("Cannot transfer the standalone external sandbox without a named profile")
-        return PermissionGrant(profile, mode, sandbox, approval, _reviewer(actual.get("approvalsReviewer")),
+        if profile is not None:
+            grant = PermissionGrant(profile, mode, sandbox, config.get("approval_policy") or approval,
+                                    _reviewer(config.get("approvals_reviewer") or actual.get("approvalsReviewer")),
+                                    "project_config")
+            grant.verify(actual)
+            return grant
+        return PermissionGrant(active_profile, mode, sandbox, approval, _reviewer(actual.get("approvalsReviewer")),
                                "standalone_defaults")
     if mode is not None and mode not in {"read-only", "workspace-write", "danger-full-access"}:
         raise ValueError(f"Cannot transfer the effective workspace sandbox mode {mode}")

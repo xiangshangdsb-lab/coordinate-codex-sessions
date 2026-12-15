@@ -1,6 +1,9 @@
 """Guard install writes against concurrent editors and record interrupted installs."""
 
-from contextlib import contextmanager
+from __future__ import annotations
+
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import json
 import os
@@ -8,7 +11,8 @@ from pathlib import Path
 import stat
 from uuid import uuid4
 
-from peer_files import linked
+from develop_files import _link_refused, guard_removal, move_original, remove_unleased_stage
+from peer_files import bind_workspace, linked
 if os.name == "nt":
     from peer_files import _close_handle, _windows_handle
 
@@ -78,11 +82,22 @@ def move(source, destination, src, dst):
         os.rename(source.name, destination.name, src_dir_fd=src.fd, dst_dir_fd=dst.fd)
 
 
+_publication = ContextVar("installer_publication", default=None)
+
+
 def link(source, destination, src, dst):
-    if src.fd is None:
-        os.link(source, destination)
-    else:
-        os.link(source.name, destination.name, src_dir_fd=src.fd, dst_dir_fd=dst.fd, follow_symlinks=False)
+    change = _publication.get()
+    if change is not None:
+        change.may_be_published = True
+    try:
+        if src.fd is None:
+            os.link(source, destination)
+        else:
+            os.link(source.name, destination.name, src_dir_fd=src.fd, dst_dir_fd=dst.fd, follow_symlinks=False)
+    except OSError as error:
+        if change is not None and _link_refused(src, error):
+            change.may_be_published = False
+        raise
 
 
 class Change:
@@ -103,8 +118,12 @@ class Change:
         self.stage = self.private / "new"
         self.backup = self.private / "original"
         self.undo = self.private / "unpublished"
-        record(log, path=str(path), backup=str(self.backup), stage=str(self.stage), undo=str(self.undo))
+        self.retained = log.parent / (self.private.name + ".original")
+        self.held = self.private.with_name(self.private.name + ".held")
+        record(log, path=str(path), backup=str(self.backup), stage=str(self.stage), undo=str(self.undo),
+               retained=self.retained.name, stage_anchor=str(self.stage) + ".keep", held=str(self.held))
         self.written = None
+        self.may_be_published = False
         self.backup_handle = None
         self.owned = {}
 
@@ -146,7 +165,11 @@ class Change:
                     raise ValueError(f"File changed during installation: {self.path}")
             if self.written is not None:
                 # Publish only to a vacant name. A concurrent create wins.
-                link(self.stage, self.path, private, parent)
+                token = _publication.set(self)
+                try:
+                    link(self.stage, self.path, private, parent)
+                finally:
+                    _publication.reset(token)
 
     def verify(self):
         with self.directories() as (parent, private):
@@ -156,7 +179,9 @@ class Change:
     def rollback(self):
         with self.directories() as (parent, private):
             current = snapshot(self.path, parent)
-            if self.written is not None and current == self.written:
+            if self.may_be_published:
+                if current != self.written:
+                    raise ValueError(f"Cannot verify destination during rollback: {self.path}")
                 self.owned[self.undo.name] = list(self.written.identity)
                 move(self.path, self.undo, parent, private)
                 if snapshot(self.undo, private) != self.written:
@@ -169,19 +194,60 @@ class Change:
                     raise ValueError(f"Concurrent file and original backup retained: {self.path}")
                 if self.owned.get(self.backup.name) != list(backup.identity):
                     raise ValueError(f"Unknown original file retained: {self.backup}")
-                link(self.backup, self.path, private, parent)
+                # An existing editor may still be writing to the detached inode.
+                # Restore the actual original in one exclusive rename, or keep it.
+                with guard_removal(private, self.backup.name, backup.identity, preserved=True):
+                    move_original(private, self.backup.name, parent, self.path.name, backup.identity)
+
+    @contextmanager
+    def pin_destination(self):
+        if os.name == "nt" and self.written is not None:
+            with self.workspace.directory(self.parts, expected=self.parents) as parent:
+                with guard_removal(parent, self.path.name, self.written.identity, pin_name=True):
+                    yield
+        else:
+            yield
+
+    def verify_destination(self):
+        with self.workspace.directory(self.parts, expected=self.parents) as parent:
+            if snapshot(self.path, parent) != self.written:
+                raise ValueError(f"Destination changed after commit: {self.path}")
 
     def clean(self, *, committed=False):
-        with self.directories() as (_parent, private):
+        keep_private = False
+        with self.directories() as (parent, private), ExitStack() as guards:
+            if committed and self.old is not None and self.backup_handle is None:
+                guards.enter_context(guard_removal(private, self.backup.name, self.old.identity, preserved=True))
+            writers_excluded = True
+            if self.may_be_published:
+                writers_excluded = guards.enter_context(guard_removal(
+                    private, self.stage.name, self.written.identity, preserved=committed))
+                if snapshot(self.stage, private) != self.written:
+                    raise ValueError(f"Changed installation file retained: {self.stage}")
             if committed and snapshot(self.backup, private) != self.old:
                 raise ValueError(f"Original changed after commit and was retained: {self.backup}")
+            if committed and snapshot(self.path, parent) != self.written:
+                raise ValueError(f"Destination changed after commit: {self.path}")
             for item in (self.undo, self.backup, self.stage):
                 if private.info(item.name) is not None:
                     expected = self.owned.get(item.name)
                     if expected is None:
                         raise ValueError(f"Unknown installation file retained: {item}")
-                    private.remove(item.name, expected)
+                    if item == self.backup and committed and (os.name != "nt" or self.written is None):
+                        with bind_workspace(self.retained.parent).directory(()) as archive:
+                            if expected[0] == archive.names["."][0]:
+                                move_original(private, item.name, archive, self.retained.name, expected)
+                            else:
+                                # A same-inode backup cannot move across mounts.
+                                # The receipt also records its original private name.
+                                keep_private = True
+                    elif item == self.stage and not writers_excluded:
+                        remove_unleased_stage(parent, self.path.name, private, item.name, self.held.name, expected)
+                    else:
+                        private.remove(item.name, expected)
         self.close()
+        if keep_private:
+            return
         with self.workspace.directory(self.parts, expected=self.parents) as parent:
             observed = parent.info(self.private.name)
             if observed is None or [*identity(observed)] != self.private_identity:
@@ -227,12 +293,36 @@ def commit(workspace, pending, changes):
         pending.rmdir()
         raise
     try:
-        for change in entries:
-            change.clean(committed=True)
+        with ExitStack() as guards:
+            ready, errors = [], []
+            for change in entries:
+                try:
+                    guards.enter_context(change.pin_destination())
+                    change.verify()
+                except (OSError, ValueError) as error:
+                    errors.append(str(error))
+                else:
+                    ready.append(change)
+            for change in ready:
+                try:
+                    change.clean(committed=True)
+                except (OSError, ValueError) as error:
+                    errors.append(str(error))
+            if errors:
+                raise ValueError(" | ".join(errors))
+            for change in ready:
+                change.verify_destination()
+            if any(change.old is not None and (os.name != "nt" or change.written is None) for change in entries):
+                # Keep the path map and the original inodes together. A fresh
+                # pending directory can then be used by the next installation.
+                archive = pending.with_name(pending.name + "-recovery-" + uuid4().hex)
+                with workspace.directory(pending.relative_to(workspace.path).parts[:-1]) as parent:
+                    move_original(parent, pending.name, parent, archive.name, identity(parent.info(pending.name)))
+            else:
+                log.unlink()
+                pending.rmdir()
     except (OSError, ValueError) as error:
         raise ValueError(f"Installation is committed; inspect {log} for unfinished cleanup. {error}") from error
     finally:
         for change in entries:
             change.close()
-    log.unlink()
-    pending.rmdir()

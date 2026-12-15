@@ -12,21 +12,24 @@ import sqlite3
 import sys
 import tempfile
 import time
-from auto_run import AutoRunError, MAX_ROUTES, approved_disposition, route_disposition
+from auto_run import AutoRunError, MAX_ROUTES, approved_disposition, decode_peer_json, diagnostic_text, route_disposition
 from peer_interaction import pending_requests
 from peer_rpc import MissingPeerAnswers, PeerRPCError
-from worker_models import PRESETS, V1_PRESETS, options
+from worker_models import LEGACY_V1_PRESETS, PRESETS, V1_PRESETS, options
+
+V1_PROFILE_VERSION = 2
 
 
-def write_json(path, data):
-    write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+def write_json(path, data, *, ensure_ascii=False):
+    write_text(path, json.dumps(data, ensure_ascii=ensure_ascii, indent=2) + "\n")
 
 
 def save_peer_evidence(directory, stage, number, error):
     for category, evidence in (("partial", error.completed_replies), ("unverified", error.unverified_replies)):
         if evidence:
             try:
-                write_json(directory / f"{category}-{stage}-{number}.json", evidence)
+                # Raw peer text can contain lone surrogates even when the transport failed.
+                write_json(directory / f"{category}-{stage}-{number}.json", evidence, ensure_ascii=True)
             except OSError as save_error:
                 if hasattr(error, "add_note"):
                     error.add_note(f"Could not save {category} peer evidence: {save_error}")
@@ -83,7 +86,7 @@ def list_field(row, key, validate):
 def research_presets(request):
     # Earlier team runs also saved team_members=True, with routine resolved to medium.
     if request.get("team_members") is True and request.get("v1_profiles") is True:
-        return V1_PRESETS
+        return V1_PRESETS if request.get("v1_profile_version") == V1_PROFILE_VERSION else LEGACY_V1_PRESETS
     return PRESETS
 
 
@@ -217,7 +220,7 @@ def structured_turn(rpc, root, marker, prompt, schema, validate, remaining, look
         try:
             if not isinstance(raw, str) or not raw.strip():
                 raise ValueError("Completed turn has no final answer")
-            data = json.loads(raw)
+            data = decode_peer_json(raw)
             validate_shape(data, schema)
             return validate(data)
         except (TypeError, ValueError, KeyError) as error:
@@ -483,19 +486,20 @@ def execute(request, directory, paths, deadline, remaining, *, interaction_dir=N
                 reason = result["message"]
         except (PeerRPCError, OSError, ValueError, AutoRunError, sqlite3.Error) as error:
             if terminal is not None:
-                return {**terminal, "message": f"{terminal['message']}. Sibling recovery failed: {error}"}
+                return {**terminal, "message": f"{terminal['message']}. Sibling recovery failed: {diagnostic_text(error)}"}
             if not isinstance(error, PeerRPCError):
                 raise
             save_peer_evidence(directory, "research", attempt, error)
             if error.failed_turns:
                 evidence = result or {"goal": request.get("goal") or request["plan"]["goal"]}
-                return {**evidence, "status": "peer_failed", "message": str(error)}
+                return {**evidence, "status": "peer_failed", "message": diagnostic_text(error)}
             if attempt == 2 or time.monotonic() >= deadline:
                 raise
-            reason = str(error)
-        if terminal is not None and time.monotonic() >= deadline:
+            reason = diagnostic_text(error)
+        if terminal is None:
+            remaining()
+        elif time.monotonic() >= deadline:
             return terminal
-        remaining()
         write_json(directory / "retry.json", {"attempt": attempt, "reason": reason})
         write_json(directory / "progress.json", {"status": "reconnecting", **paths})
 
@@ -550,6 +554,7 @@ def main(argv=None, *, team_members=False, interaction_dir=None, host_mode=None)
             request["team_members"] = team_members or host_mode is not None
             if team_members:
                 request["v1_profiles"] = True
+                request["v1_profile_version"] = V1_PROFILE_VERSION
             if host_mode is not None:
                 request["host_mode"] = host_mode
             codex_root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
@@ -602,7 +607,7 @@ def main(argv=None, *, team_members=False, interaction_dir=None, host_mode=None)
                 return (0 if result["status"] == "completed" else 1), summary
             except (Exception, KeyboardInterrupt) as error:
                 status = "interrupted" if isinstance(error, KeyboardInterrupt) else "error"
-                detail = {"status": status, "run_dir": str(directory), "message": str(error) or type(error).__name__}
+                detail = {"status": status, "run_dir": str(directory), "message": diagnostic_text(error) or type(error).__name__}
                 # Keep the bridge and --status pointed at the reviewed routes
                 # if synthesis stops after the per-route report was published.
                 if result_path.is_file() and report_path.is_file():

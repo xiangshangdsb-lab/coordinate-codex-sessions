@@ -1,6 +1,6 @@
 """Drive a group of independent Codex root chats through a shared task board."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -89,6 +89,20 @@ REVIEW_SCHEMA = object_schema(
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def diagnostic_text(value):
+    # Host diagnostics can contain lone surrogates even when the reply is unusable.
+    return str(value).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def decode_peer_json(text):
+    try:
+        value = json.loads(text)
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except RecursionError as exc:
+        raise ValueError("peer response JSON is nested too deeply") from exc
+    return value
 
 
 def validate(value, schema, path="response"):
@@ -212,7 +226,7 @@ class Run:
         try:
             return getattr(self.rpc, method)(*args, **kwargs)
         except Exception as exc:
-            raise TransportFault(f"{method}: {exc}") from exc
+            raise TransportFault(f"{method}: {diagnostic_text(exc)}") from exc
 
     def setup(self):
         with closing(board.connect(self.db, "rwc")) as conn, conn:
@@ -339,8 +353,11 @@ class Run:
                         item.update(findings=report["findings"], evidence=report["evidence"])
                     index.setdefault(target, []).append(item)
         # Claims and reviews may still change state within the transaction.
-        return [{**item, "review_state": board.task(conn, item["from_route"])["state"]}
-                for item in index.get(task["id"], ())]
+        items = index.get(task["id"], ())
+        if not items:
+            return []
+        states = dict(conn.execute("SELECT id, state FROM tasks"))
+        return [{**item, "review_state": states[item["from_route"]]} for item in items]
 
     @staticmethod
     def input_versions(context):
@@ -573,7 +590,7 @@ class Run:
     def decode_output(self, current, output):
         if not isinstance(output, str) or len(output) > 160_000:
             raise ValueError("peer response was not text inside the output limit")
-        parsed = json.loads(output)
+        parsed = decode_peer_json(output)
         validate(parsed, WORK_SCHEMA if current["stage"] == "work" else REVIEW_SCHEMA)
         cited = sorted(item["from_route"] for item in parsed["inputs_used"])
         if cited != sorted(json.loads(current["inputs"])):
@@ -600,7 +617,31 @@ class Run:
         conn.execute("UPDATE tasks SET state = 'ready', owner = NULL, token = NULL, lease_until = NULL "
                      "WHERE id = ?", (task["id"],))
 
-    def ensure_work_lease(self, conn, job, task, *, output=None):
+    def inputs_current(self, conn, job, task, *, match_handoffs):
+        # Only declared prerequisites need approval. A concurrent handoff may
+        # come from a route which still needs this route's evidence.
+        if not task["depends"] and not match_handoffs:
+            return True
+        index = {}
+        pending = set(task["depends"])
+        checked = set()
+        while pending:
+            source = pending.pop()
+            prerequisite = board.task(conn, source)
+            if prerequisite["state"] != "accepted" or self.unresolved_handoffs(conn, [prerequisite], index):
+                return False
+            checked.add(source)
+            pending.update(set(prerequisite["depends"]) - checked)
+
+        previous = json.loads(job["inputs"])
+        if isinstance(previous, list):
+            previous = dict.fromkeys(previous)  # Legacy names lack version information.
+        versions = self.input_versions(self.work_context(conn, task, index))
+        if match_handoffs:
+            return versions == previous
+        return all(versions[source] == previous.get(source) for source in task["depends"])
+
+    def ensure_work_lease(self, conn, job, task, *, output=None, renew=True):
         """Recover only the dispatch still owned by this actor and attempt, under BEGIN IMMEDIATE."""
         if (task["attempt"] != job["attempt"] or task["state"] != "active"
                 or task["owner"] != job["actor"] or not task["token"]):
@@ -608,77 +649,88 @@ class Run:
             return False
         now = time.time()
         expired = task["lease_until"] <= now
-        # Reviews and rechecks can reopen a prerequisite after scheduling.
-        # Handoffs from concurrent workers are handled by subsequent review.
-        if expired or task["depends"]:
-            context = self.work_context(conn, task)
-            versions = self.input_versions(context)
-            previous = json.loads(job["inputs"])
-            if isinstance(previous, list):
-                previous = dict.fromkeys(previous)  # Legacy names lack version information.
-            approved = {item["from_route"] for item in context if item["review_state"] == "accepted"}
-            if (any(key not in approved or versions[key] != previous.get(key) for key in task["depends"])
-                    or ((expired or output is None) and versions != previous)):
-                self.retire(conn, job, "The prerequisites or evidence changed before delivery", output)
-                self.release_claim(conn, task)
-                return False
-        if expired:
+        # A prompt about to be sent must include every current handoff. A
+        # concurrent handoff during a live turn can be assessed at review.
+        if not self.inputs_current(conn, job, task, match_handoffs=expired or output is None):
+            self.retire(conn, job, "The prerequisites or evidence changed before delivery", output)
+            self.release_claim(conn, task)
+            return False
+        if expired and renew:
             until = now + max(board.DEFAULT_LEASE, self.deadline - time.monotonic() + 30)
             conn.execute("UPDATE tasks SET lease_until = ? WHERE id = ?", (until, task["id"]))
             board.event(conn, "dispatch_lease_recovered", job["actor"], task["id"],
                         attempt=task["attempt"], dispatch_id=job["id"], lease_until=until)
         return True
 
-    def apply(self, dispatch, output=None, error=None):
-        with transaction(self.db) as conn:
+    def ensure_dispatch_current(self, conn, job, task, *, output=None, verdict=None, renew=True):
+        if job["stage"] == "work":
+            return self.ensure_work_lease(conn, job, task, output=output, renew=renew)
+        expected = "review" if job["stage"] == "review" else "accepted"
+        candidate = self.work_candidate(conn, task)
+        if (task["state"] != expected or task["attempt"] != job["attempt"] or task["owner"] == job["actor"]
+                or not candidate or candidate["id"] >= job["id"]):
+            self.retire(conn, job, "The submission changed before review", output)
+            return False
+        # A formal revision of the current candidate still stands when a
+        # concurrent handoff changes. Approval must cover every current input.
+        if not self.inputs_current(conn, job, task, match_handoffs=verdict != "revise"):
+            self.retire(conn, job, "The prerequisites or evidence changed before review", output)
+            return False
+        return True
+
+    def apply(self, dispatch, output=None, error=None, *, buffer=False, connection=None, live_only=False):
+        with (transaction(self.db) if connection is None else nullcontext(connection)) as conn:
             current = conn.execute("SELECT * FROM dispatches WHERE id = ?", (dispatch["id"],)).fetchone()
             if current["state"] not in ("ready", "sent", "buffered"):
                 return
-            if board.project(conn)["state"] == "paused":
+            if isinstance(output, str):
+                output = output[:160_001]
+                try:
+                    output.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    # SQLite also needs encodable text for buffered and obsolete history.
+                    output = output.encode("utf-8", "backslashreplace").decode("utf-8")[:160_001]
+                    error = str(exc)
+            else:
+                output = None
+            if error is not None:
+                error = diagnostic_text(error)
+            if buffer or board.project(conn)["state"] == "paused":
                 if not isinstance(output, str) and error is None:
                     error = "peer response was not text"
                 conn.execute("UPDATE dispatches SET state = 'buffered', output = ?, error = ? WHERE id = ?",
-                             (output[:160_001] if isinstance(output, str) else None, error, current["id"]))
+                             (output, error, current["id"]))
                 return
+            result = None
             if error is None:
                 try:
                     result = self.decode_output(current, output)
                 except ValueError as exc:
                     error = str(exc)
+            task = board.task(conn, current["task_id"], include_token=True)
+            if not self.ensure_dispatch_current(conn, current, task, output=output,
+                                                verdict=result.get("verdict") if result else None, renew=not live_only):
+                return
+            if live_only and task["lease_until"] <= time.time():
+                return  # Reorder the still-buffered replies using the expired lease.
             if error is not None:
                 conn.execute("UPDATE dispatches SET state = 'rejected', error = ? WHERE id = ?", (error[:1000], current["id"]))
                 return
-            task = board.task(conn, current["task_id"], include_token=True)
-            if task["attempt"] != current["attempt"]:
-                self.retire(conn, current, "Task attempt changed", output)
-                return
             try:
                 if current["stage"] == "work":
-                    if not self.ensure_work_lease(conn, current, task, output=output):
-                        return
                     board.submit(conn, SimpleNamespace(actor=current["actor"], task=task["id"], token=task["token"],
                                                        result=result["findings"], evidence=encode(result["evidence"])))
-                else:
-                    candidate = self.work_candidate(conn, task)
-                    if not candidate or candidate["id"] >= current["id"]:
-                        raise board.BoardError("stale_review", "The submission changed before review")
-                    if result["verdict"] == "accept":
-                        versions = self.input_versions(self.work_context(conn, task))
-                        recorded = json.loads(current["inputs"])
-                        # An empty legacy list proves an empty input set. A nonempty list has no versions.
-                        if ({} if recorded == [] else recorded) != versions:
-                            raise board.BoardError("stale_review", "The cross-route evidence changed before approval")
-                if current["stage"] == "review":
+                elif current["stage"] == "review":
                     board.review(conn, SimpleNamespace(actor=current["actor"], task=task["id"], attempt=task["attempt"],
                                                        verdict=result["verdict"], note=result["note"]))
                 elif current["stage"] == "recheck":
-                    if task["state"] != "accepted" or task["owner"] == current["actor"]:
-                        raise board.BoardError("stale_review", "Accepted route changed before its follow-up review")
                     board.event(conn, "late_handoff_review", current["actor"], task["id"],
                                 verdict=result["verdict"], note=result["note"], attempt=task["attempt"])
                     if result["verdict"] == "revise":
                         self.reopen_for_revision(conn, task["id"], current["actor"], result["note"])
             except board.BoardError as exc:
+                if exc.code == "stale_lease" and current["state"] == "buffered":
+                    return  # The lease expired between validation and board.submit.
                 if exc.code not in ("stale_lease", "stale_review", "task_not_in_review"):
                     raise
                 self.retire(conn, current, str(exc), output)
@@ -693,7 +745,7 @@ class Run:
     def mark_failed_turn(self, dispatch, diagnosis):
         with transaction(self.db) as conn:
             conn.execute("UPDATE dispatches SET state = 'peer_failed', error = ? WHERE id = ? AND state = 'sent'",
-                         (diagnosis[:1000], dispatch["id"]))
+                         (diagnostic_text(diagnosis)[:1000], dispatch["id"]))
 
     def terminal_turn_error(self):
         with transaction(self.db, write=False) as conn:
@@ -711,7 +763,15 @@ class Run:
             if grace_left <= 0:
                 raise TransportFault("A previous peer turn is still marked running and could not be safely recovered")
             lookup_timeout = min(lookup_timeout, grace_left)
-        previous = self.rpc_call("find_turn", thread, self.marker(job["id"]), timeout=lookup_timeout)
+        try:
+            previous = self.rpc_call("find_turn", thread, self.marker(job["id"]), timeout=lookup_timeout)
+        except TransportFault as exc:
+            failures = getattr(exc.__cause__, "failed_turns", {})
+            if thread not in failures:
+                raise
+            self.mark_failed_turn(job, failures[thread])
+            self.running_since.pop(job["id"], None)
+            return "peer_failed"
         if previous is None:
             self.running_since.pop(job["id"], None)
             return "missing"
@@ -719,23 +779,170 @@ class Run:
         if status == "completed":
             output = previous.get("output")
             if isinstance(output, str) and output.strip():
-                self.apply(job, output)
+                self.apply(job, output, buffer=True)
             else:
-                self.apply(job, error="Peer completed without a final answer")
+                self.apply(job, error="Peer completed without a final answer", buffer=True)
         elif status in ("failed", "interrupted"):
             self.mark_failed_turn(job, f"{status}: {previous.get('error') or 'No host diagnostic'}")
             self.running_since.pop(job["id"], None)
             return "peer_failed"
         elif status in ("inprogress", "running", "queued", "pending"):
             if previous.get("live") is False:
-                self.apply(job, error="The previous host stopped before this peer turn finished")
+                self.apply(job, error="The previous host stopped before this peer turn finished", buffer=True)
             else:
                 self.running_since.setdefault(job["id"], time.monotonic())
                 return "running"
         else:
-            self.apply(job, error=str(previous.get("error") or f"Peer turn ended with {status or 'unknown status'}"))
+            self.apply(job, error=str(previous.get("error") or f"Peer turn ended with {status or 'unknown status'}"),
+                       buffer=True)
         self.running_since.pop(job["id"], None)
         return "handled"
+
+    def apply_buffered(self, unknown=()):
+        """Recheck the board after each recovered reply or retired conflict."""
+        unknown = tuple(unknown)
+        while True:
+            with transaction(self.db) as conn:
+                if board.project(conn)["state"] != "active":
+                    return
+                jobs = conn.execute("SELECT * FROM dispatches WHERE state = 'buffered' ORDER BY id").fetchall()
+                if not jobs:
+                    return
+                if len(jobs) == 1 and not unknown:
+                    job, action = jobs[0], "apply"
+                else:
+                    selected = self.next_buffered(conn, jobs, unknown)
+                    if selected is None:
+                        return
+                    job, action = selected
+                if action == "retire":
+                    self.retire(conn, job, "Concurrent replies conflict on required inputs", job["output"])
+                    self.release_claim(conn, board.task(conn, job["task_id"]))
+                else:
+                    self.apply(job, job["output"], job["error"], connection=conn, live_only=action == "live")
+
+    def next_buffered(self, conn, jobs, unknown):
+        # Applying a handoff (or withdrawing an old one) can invalidate the
+        # approval of another reply's prerequisite anywhere up its chain.
+        dependencies = {}
+        for route, prerequisite in conn.execute("SELECT task_id, prerequisite FROM dependencies"):
+            dependencies.setdefault(route, set()).add(prerequisite)
+
+        def closure(start, edges):
+            reached = set()
+            pending = list(start)
+            while pending:
+                route = pending.pop()
+                if route not in reached:
+                    reached.add(route)
+                    pending.extend(edges.get(route, ()))
+            return reached
+
+        # A failed history lookup leaves the old work's handoff targets unknown.
+        # Keep dependent replies buffered for the next recovery.
+        unknown_routes = {job["task_id"] for job in unknown}
+        affects = {job["task_id"]: set(self.routes) if job["stage"] == "work" else {job["task_id"]}
+                   for job in unknown}
+        needs = {}
+        live_work = set()
+        eligible = []
+        for job in jobs:
+            route = job["task_id"]
+            result = None
+            if job["error"] is None:
+                try:
+                    result = self.decode_output(job, job["output"])
+                except ValueError:
+                    pass  # apply records the rejection after checking for stale inputs.
+            task = board.task(conn, route, include_token=True)
+            verdict = result.get("verdict") if result else None
+            if not self.ensure_dispatch_current(conn, job, task, output=job["output"],
+                                                verdict=verdict, renew=False):
+                continue
+            eligible.append(job)
+            needs[route] = closure(dependencies.get(route, ()), dependencies)
+            affects[route] = set()
+            if job["stage"] == "work":
+                # A lease can expire between ordering and application. Process
+                # known handoffs first even if the lease is still live here.
+                needs[route].add(route)
+                if task["lease_until"] > time.time():
+                    live_work.add(route)
+                if result:
+                    affects[route].add(route)
+                    affects[route].update(note["route_id"] for note in result["handoffs"])
+                    previous = conn.execute(
+                        "SELECT output FROM dispatches WHERE task_id = ? AND stage = 'work' "
+                        "AND state = 'applied' ORDER BY id DESC LIMIT 1", (route,)
+                    ).fetchone()
+                    if previous:
+                        affects[route].update(note["route_id"] for note in json.loads(previous[0])["handoffs"])
+            elif result and result["verdict"] == "revise":
+                affects[route].add(route)
+            else:
+                needs[route].add(route)
+
+        predecessors = {
+            route: {source for source, changes in affects.items() if source != route and changes & inputs}
+            for route, inputs in needs.items()
+        }
+        # A live worker's own incoming handoff can be assessed at review.
+        # It must not take precedence over a change to a declared prerequisite.
+        required = {}
+        for route, sources in predecessors.items():
+            inputs = needs[route] - {route} if route in live_work else needs[route]
+            required[route] = {source for source in sources if affects[source] & inputs}
+        upstream = {route: closure([route], predecessors) for route in needs}
+        # Unknown replies block only evidence required before submission.
+        # A live worker's direct handoffs can still be assessed at review.
+        pending = {job["task_id"]: job for job in eligible
+                   if not unknown_routes or closure([job["task_id"]], required).isdisjoint(unknown_routes)}
+        if not pending:
+            return None
+        ready = [route for route in pending if required[route].isdisjoint(pending)]
+        if ready:
+            route = min(ready, key=lambda item: (len(upstream[item]), item))
+            return pending[route], "live" if route in live_work else "apply"
+
+        # Only break a cycle when no reply can be applied first. Start with
+        # an upstream cycle so its evidence can still unblock downstream work.
+        path = []
+        route = min(pending, key=lambda item: (len(closure([item], required)), item))
+        while route not in path:
+            path.append(route)
+            route = min(required[route].intersection(pending))
+        cycle = path[path.index(route):]
+        work = [item for item in cycle if pending[item]["stage"] == "work"]
+        stale = [item for item in work if any(
+            affects[source] & (needs[item] - {item}) for source in cycle if source != item)]
+        return pending[max(stale or work)], "retire"
+
+    def collect_replies(self, sent, *, retry_missing):
+        states = {}
+
+        def unconfirmed(retry):
+            known = {"handled", "peer_failed"}
+            if retry:
+                known.add("missing")
+            return [job for job, _ in sent if states.get(job["id"]) not in known]
+
+        fault = None
+        for job, thread in sent:
+            try:
+                states[job["id"]] = self.reconcile_turn(job, thread)
+            except (TimeoutError, TransportFault) as error:
+                # A lookup can fail for a single root. Other replies may still
+                # be readable, but nothing in the batch may be resent.
+                if fault is None:
+                    fault = error
+                if time.monotonic() >= self.deadline:
+                    break
+        self.apply_buffered(unconfirmed(fault is None and retry_missing and "peer_failed" not in states.values()))
+        if fault:
+            if "peer_failed" in states.values():
+                raise PeerTurnFailure(f"{self.terminal_turn_error()}. History lookup: {diagnostic_text(str(fault))}") from fault
+            raise fault
+        return states
 
     def recover_terminal_siblings(self):
         """A second interruption may have separated a failed turn from a saved sibling."""
@@ -745,12 +952,11 @@ class Run:
             pending = self.pending(conn)
             peers = {row["alias"]: row["thread_id"] for row in conn.execute("SELECT alias, thread_id FROM participants")}
         errors = []
+        unknown = []
         for job in pending:
             # A terminal batch may only collect existing evidence. Never revive
             # a missing worker, resend a prompt, or start a later stage.
-            if job["state"] == "buffered":
-                self.apply(job, job["output"], job["error"])
-            elif job["state"] == "sent":
+            if job["state"] == "sent":
                 actor = job["actor"]
                 thread = peers[actor]
                 try:
@@ -758,9 +964,12 @@ class Run:
                         raise TransportFault("Resume returned a different root chat ID")
                     status = self.reconcile_turn(job, thread)
                     if status in ("running", "missing"):
+                        unknown.append(job)
                         errors.append(f"{actor}: {status}")
                 except (TimeoutError, TransportFault) as error:
+                    unknown.append(job)
                     errors.append(f"{actor}: {error}")
+        self.apply_buffered(unknown)
         return errors
 
     def dispatch(self, pending, peers):
@@ -768,16 +977,21 @@ class Run:
             raise AutoRunError("A peer already has a pending dispatch")
         # Read all prior results before sending any new work. A terminal sibling
         # must not hide a completed answer later in the same persisted batch.
-        recovered = {job["id"]: self.reconcile_turn(job, peers[job["actor"]])
-                     for job in pending if job["state"] == "sent"}
+        sent = [(job, peers[job["actor"]]) for job in pending if job["state"] == "sent"]
+        recovered = {}
+        if sent or any(job["state"] == "buffered" for job in pending):
+            recovered = self.collect_replies(sent, retry_missing=True)
         if "peer_failed" in recovered.values():
             raise PeerTurnFailure(self.terminal_turn_error())
+        if "running" in recovered.values():
+            # A live sibling can keep a completed handoff buffered. Do not
+            # resend an old prompt before that evidence has been reconciled.
+            time.sleep(min(self.poll_interval, self.remaining()))
+            return
         for stage in ("review", "recheck", "work"):
             launches = {}
-            running = []
             for job in (item for item in pending if item["stage"] == stage):
                 if job["state"] == "buffered":
-                    self.apply(job, job["output"], job["error"])
                     continue
                 thread = peers[job["actor"]]
                 state = recovered.get(job["id"], "missing")
@@ -786,21 +1000,19 @@ class Run:
                         launches[thread] = job
                     else:
                         self.apply(job, error="No persisted turn found after bounded dispatch retries")
-                elif state == "running":
-                    running.append(job)
             if launches:
                 with transaction(self.db) as conn:
                     if board.project(conn)["state"] != "active":
                         return
-                    if stage == "work":
-                        for thread, job in list(launches.items()):
-                            task = board.task(conn, job["task_id"], include_token=True)
-                            if not self.ensure_work_lease(conn, job, task):
-                                del launches[thread]
-                        if not launches:
-                            continue
+                    for thread, job in list(launches.items()):
+                        task = board.task(conn, job["task_id"], include_token=True)
+                        if not self.ensure_dispatch_current(conn, job, task):
+                            del launches[thread]
+                    if not launches:
+                        continue
                     conn.executemany("UPDATE dispatches SET state = 'sent', sends = sends + 1 WHERE id = ?",
                                      ((job["id"],) for job in launches.values()))
+                buffer_batch = len(launches) > 1
                 try:
                     prompts = {thread: job["prompt"] for thread, job in launches.items()}
                     if self.team_members:
@@ -818,12 +1030,12 @@ class Run:
                         outputs = origin.replies
                         for thread, job in launches.items():
                             if thread not in outputs:
-                                self.apply(job, error="Peer completed without a final answer")
+                                self.apply(job, error="Peer completed without a final answer", buffer=buffer_batch)
                     else:
                         completed = getattr(origin, "completed_replies", {})
                         for thread, output in completed.items():
                             if thread in launches:
-                                self.apply(launches[thread], output)
+                                self.apply(launches[thread], output, buffer=True)
                         unverified = getattr(origin, "unverified_replies", {})
                         if unverified:
                             try:
@@ -831,32 +1043,43 @@ class Run:
                                     for thread, evidence in unverified.items():
                                         if thread in launches:
                                             job = launches[thread]
-                                            board.event(conn, "unverified_peer_reply", job["actor"], job["task_id"],
-                                                        dispatch_id=job["id"], thread_id=thread, **evidence)
+                                            # Keep raw text losslessly, including lone surrogates.
+                                            detail = dict(evidence, dispatch_id=job["id"], thread_id=thread)
+                                            conn.execute(
+                                                "INSERT INTO events(at, kind, actor, task_id, detail) "
+                                                "VALUES (?, 'unverified_peer_reply', ?, ?, ?)",
+                                                (time.time(), job["actor"], job["task_id"],
+                                                 json.dumps(detail, ensure_ascii=True)),
+                                            )
                             except (OSError, sqlite3.Error) as save_error:
                                 if hasattr(origin, "add_note"):
                                     origin.add_note(f"Could not save unverified peer evidence: {save_error}")
                         failures = getattr(origin, "failed_turns", {})
+                        unknown = {thread: job for thread, job in launches.items()
+                                   if thread not in completed and thread not in failures}
                         if failures:
                             for thread, diagnosis in failures.items():
                                 if thread in launches:
                                     self.mark_failed_turn(launches[thread], diagnosis)
+                            self.apply_buffered(unknown.values())
                             raise PeerTurnFailure(str(exc)) from exc
                         try:
-                            states = [self.reconcile_turn(job, thread) for thread, job in launches.items()
-                                      if thread not in completed]
+                            states = self.collect_replies([(job, thread) for thread, job in unknown.items()],
+                                                          retry_missing=False).values()
                         except TransportFault:
                             raise exc
                         if "peer_failed" in states:
                             raise PeerTurnFailure(self.terminal_turn_error()) from exc
                         if "missing" in states:
                             raise exc
+                        if "running" in states:
+                            return
                         continue
                 for thread, output in outputs.items():
                     if thread in launches:
-                        self.apply(launches[thread], output)
-            if running and not launches:
-                time.sleep(min(self.poll_interval, self.remaining()))
+                        self.apply(launches[thread], output, buffer=buffer_batch)
+                if buffer_batch:
+                    self.apply_buffered()
 
     def finish_if_ready(self):
         with transaction(self.db) as conn:
@@ -872,7 +1095,7 @@ class Run:
                 if previous["verdict"] == "revise":
                     self.reopen_for_revision(conn, row["task_id"], row["actor"], previous["note"])
             counts = dict(conn.execute("SELECT state, count(*) FROM tasks GROUP BY state").fetchall())
-            if counts == {"accepted": len(self.routes)} and not self.unresolved_handoffs(
+            if counts == {"accepted": len(self.routes)} and not self.pending(conn) and not self.unresolved_handoffs(
                 conn, [board.task(conn, row[0]) for row in conn.execute("SELECT id FROM tasks ORDER BY rowid")]
             ):
                 board.finish(conn, SimpleNamespace(actor=self.aliases[0],

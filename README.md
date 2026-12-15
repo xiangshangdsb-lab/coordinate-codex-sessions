@@ -2,14 +2,14 @@
 
 给出一个项目目标，多个独立 Codex 会话分工推进、交叉复核，由发起方整合并在原项目测试。仓库提供两个独立安装包，分别由 Codex 主聊天和 DeepSeek Harness 发起协作。
 
-当前版本为 **Codex Team v1.5.7** 和 **DSH-Codex Task v2.2.7**。Codex Team 恢复写回前会核对原提案和复核人。中断后发现已写入文件被删除时会暂停恢复。调研路线等待上游复核，报告会标明尚未确认的结论。[更新记录与 SHA-256](CHANGELOG.md)
+当前版本为 **Codex Team v1.5.8** 和 **DSH-Codex Task v2.2.8**。如果编辑器删除了刚写入的文件，恢复和回滚都会保留现场。调研续跑会沿整条依赖链核对复核结果。Windows 上的 Codex Team 还会分别报告一次性测试的后台清理和桌面侧栏核验结果。[更新记录与 SHA-256](CHANGELOG.md)
 
 | 版本 | 在哪里给目标 | 谁负责交付 | 安装包 |
 | --- | --- | --- | --- |
-| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [下载 v1.5.7 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.5.7/codex-team.zip) · [更新说明](CHANGELOG.md) |
-| **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [下载 v2.2.7 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.7/dsh-codex-task.zip) · [更新说明](CHANGELOG.md) |
+| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [下载 v1.5.8 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.5.8/codex-team.zip) · [更新说明](CHANGELOG.md) |
+| **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [下载 v2.2.8 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.8/dsh-codex-task.zip) · [更新说明](CHANGELOG.md) |
 
-**Codex Team V1** 在派工前分别评估每项职责，包括复核和各层原生助手。常规任务默认用 `gpt-6.2-sol / ultra`，困难或重要任务默认用 `gpt-6.2-astra / ultra`，同一批可逐项选档。用户指定的模型和思考强度分别优先。**DSH-Codex Task V2** 默认用 `gpt-6.2-sol / ultra`，其 `routine` 档仍用 `gpt-6.2-sol / medium`。
+**Codex Team V1** 新建的子主会话默认使用 `gpt-6.3-astra / ultra`。可以单独指定每位组员的模型和思考强度。宿主不支持所需组合时会报错，旧调研续跑沿用原档位。**DSH-Codex Task V2** 保持 `gpt-6.2-sol / ultra`，其 `routine` 档仍用 `gpt-6.2-sol / medium`。
 
 安装第一版后，在目标项目打开新的 Codex 聊天，可以直接说出这样的业务目标。
 
@@ -25,7 +25,7 @@ Codex Team 的主聊天担任研发组长，按职责给组员命名，例如「
 
 ## 安装
 
-两版都需要 Python 和已登录、支持 App Server 动态工具的 Codex CLI。
+两版都需要 Python 和已登录、支持 App Server 动态工具的 Codex CLI。推荐使用 Python 3.11 或更新版本。Windows 桌面测试的侧栏核验还需要当前用户可访问的 Codex Desktop 和系统辅助功能接口。
 
 - **第一版**　解压 V1 安装包，在解压出的技能目录运行 `python -X utf8 scripts/install_codex.py`。安装器将运行文件放入 `$CODEX_HOME/skills/coordinate-codex-sessions`（默认 `~/.codex/skills/coordinate-codex-sessions`），并在当前生效的用户级 Codex 指引中登记自动分工规则。新开的 Codex 主聊天会读取该规则。在已有技能目录内运行安装器可恢复分工规则，要求安装清单完整且文件与基线一致。
 - **第二版**　安装并配置 DeepSeek Harness 后，解压 V2 安装包，在解压出的技能目录运行 `python -X utf8 scripts/install_dsh.py`。随后在 DSH 里选择项目，说出业务目标。
@@ -55,6 +55,8 @@ python -X utf8 $entry --workspace . --goal '把预约系统修到符合当前营
 
 这个入口支持已有 DSH 账户登录和当前 headless 配置的模型。修改模式适用于能分成互不重叠文件的工作，支持普通 UTF-8 文本，单文件上限 2 MiB，文件系统需支持硬链接。原生工具绑定到 DSH 聊天的工作目录。只读会话可发起研究。完整参数、回执位置及中断处理见 [DSH 使用说明](references/dsh.md)。
 
+安装器遇到并发修改或中断会报告恢复日志，路径含 `operations.jsonl`。请保留日志和它列出的原件，先核对本地改动。POSIX 上的升级和部分删除操作会把原件留在安装目录旁的私有恢复目录中（名称含 `-install-pending-recovery-`）。跨盘时原件可能保留在原位置。详见[写回与恢复](references/development.md#无人值守时怎样判断是否交付)。
+
 ## 分工和复核怎样进行
 
 1. **拆分目标。** 开发模式由第一版的 Codex 主聊天或第二版的 DSH 按可独立验收的职责决定每批的 2–8 位负责人，每位作者负责互不重叠的一组文件。只读调研模式默认使用两个工作会话，从共享任务板认领可执行的路线。
@@ -80,7 +82,9 @@ python -X utf8 $entry --workspace . --peers 3 --routes 10 --goal '比较十条�
 
 规划和综合阶段会复用已验证的完成记录。历史状态仍是进行中但宿主确认进程已停止时，在原总时限和尝试次数内纠正。回合仍在运行或存活状态未知时，继续等待或在预算耗尽后退出。宿主明确报告回合失败或中断时保留同批有效答复，并报告该轮失败。
 
-一次性宿主验收按本轮登记的会话及已核验的原生后代从叶节点开始清理。仅用 CLI 做验收时，`test_cleanup.py run --cli-only` 会为本轮创建独立的 Codex 目录。该目录从未观测到 Desktop catalog 时，回执可将这项检查记为不适用。会话归属、置顶、状态、父子关系、日志和写锁仍须核验。原先存在的 catalog 消失、无法读取、结构不受支持或缺少置顶状态证据时，清理保持待处理。用原回执执行 `finish` 可重试收尾，复用原测试退出码。[一次性宿主测试收尾说明](references/test-cleanup.md)
+一次性宿主验收按本轮登记的会话及已核验的原生后代从叶节点开始清理。仅用 CLI 做验收时，`test_cleanup.py run --cli-only` 会为本轮创建独立的 Codex 目录。该目录从未观测到 Desktop catalog 时，回执可将这项检查记为不适用。会话归属、置顶、状态、父子关系、日志和写锁仍须核验。原先存在的 catalog 消失、无法读取、结构不受支持或缺少置顶状态证据时，清理保持待处理。用原回执执行 `finish` 可重试收尾，复用原测试退出码。
+
+在支持的 Windows Desktop 中，一次性测试会话的标题带有本轮登记的 UUID 标记。后台清除后，工具只对已核实的测试条目调用原生归档控件，并复查当前侧栏。`cleanup.status` 表示后台结果，`recents.status` 表示侧栏结果。`unverified` 表示没有足够的界面证据。正常协作不触发这套流程。[一次性宿主测试收尾说明](references/test-cleanup.md)
 
 ## 版本验证
 

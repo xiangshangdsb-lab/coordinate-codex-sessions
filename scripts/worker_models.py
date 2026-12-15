@@ -8,7 +8,8 @@ PRESETS = {
     "standard": ("gpt-6.2-sol", "ultra"),
     "complex": ("gpt-6.2-astra", "ultra"),
 }
-V1_PRESETS = {**PRESETS, "routine": PRESETS["standard"], "important": PRESETS["complex"]}
+LEGACY_V1_PRESETS = {**PRESETS, "routine": PRESETS["standard"], "important": PRESETS["complex"]}
+V1_PRESETS = {level: ("gpt-6.3-astra", "ultra") for level in LEGACY_V1_PRESETS}
 
 
 def options(value, *, presets=PRESETS):

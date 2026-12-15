@@ -81,8 +81,8 @@ _TEAM_PEER_INSTRUCTIONS = (
     "or contact other roots. Ask your immediate parent for missing material. Check tool availability "
     "before relying on access and report only reads you performed. "
     "Respect the user's solo request and scope. Before each native dispatch, judge the difficulty and "
-    "importance of that assignment, including review work. Default to gpt-6.2-sol / ultra for ordinary "
-    "work, including routine tasks. Use gpt-6.2-astra / ultra if the assignment is difficult or important. "
+    "importance of that assignment, including review work. The model and effort defaults by difficulty "
+    "are {defaults}. "
     "Apply the child's explicit choices for model and effort first, field by field, then group choices "
     "within the user's stated scope. Fill any remaining field from the child's own assignment. "
     "Overrides for this worker apply only here unless the user extends them to descendants. Pass the "
@@ -224,6 +224,7 @@ class PeerRPC:
         self.agent_outputs = {}
         self.finished_turns = {}
         self.roots = set()
+        self._test_roots = set()
         self.working_roots = set()
         self._pending_titles = {}
         self.title_errors = {}
@@ -395,6 +396,7 @@ class PeerRPC:
         reaper.start()
         reaper.join(timeout=max(0, end - time.monotonic()))
         self.roots.clear()
+        self._test_roots.clear()
         self.working_roots.clear()
         self._pending_titles.clear()
 
@@ -414,7 +416,10 @@ class PeerRPC:
         finally:
             messages.put(_END_OF_STREAM)
 
-    def _bounded_io(self, operation, deadline, description, *, abort_on_timeout=True):
+    def _registered_test_batch(self, roots):
+        return bool(roots) and self._test_roots.issuperset(roots)
+
+    def _bounded_io(self, operation, deadline, description, *, abort_on_timeout=None):
         remaining = self._remaining(deadline - time.monotonic())
         answer = Queue(1)
 
@@ -428,6 +433,9 @@ class PeerRPC:
         try:
             error, result = answer.get(timeout=min(remaining, self._remaining(deadline - time.monotonic())))
         except (Empty, PeerRPCError) as exc:
+            if abort_on_timeout is None:
+                # A local read can time out while the transport is still usable for an interrupt.
+                abort_on_timeout = not self._registered_test_batch(self.working_roots)
             if abort_on_timeout:
                 self.close(deadline, abort=True)
             raise PeerRPCError(f"{description}: the Codex peer deadline expired") from exc
@@ -447,7 +455,7 @@ class PeerRPC:
             pipe.flush()
 
         try:
-            self._bounded_io(write, deadline, "Sending Codex RPC")
+            self._bounded_io(write, deadline, "Sending Codex RPC", abort_on_timeout=True)
         except (OSError, ValueError) as exc:
             raise PeerRPCError("Could not send a request to the Codex app-server") from exc
 
@@ -644,11 +652,9 @@ class PeerRPC:
 
     def _permissions(self, profile=None, *, worker_override=None):
         if self.team_members:
-            instructions = _TEAM_PEER_INSTRUCTIONS + _PEER_INSTRUCTIONS
-            if self.profile_presets is PRESETS:
-                instructions = instructions.replace(
-                    "work, including routine tasks.", "work. Use gpt-6.2-sol / medium when the selected difficulty is routine.",
-                )
+            defaults = ", ".join(f"{level} = {model} / {effort}"
+                                 for level, (model, effort) in self.profile_presets.items())
+            instructions = _TEAM_PEER_INSTRUCTIONS.format(defaults=defaults) + _PEER_INSTRUCTIONS
         else:
             instructions = _ISOLATED_PEER_INSTRUCTIONS + _ISOLATED_ACCESS_INSTRUCTIONS + _PEER_INSTRUCTIONS
             if os.name == "nt":
@@ -690,10 +696,12 @@ class PeerRPC:
             or (expected is not None and expected != thread_id)
         ):
             raise PeerRPCError("Codex did not return the expected independent persistent root thread")
+        title_prefix = None
         if created and self.register_v1_roots and os.environ.get("CODEX_TEAM_TEST_RUN"):
             from test_cleanup import record_created
 
-            record_created(self.cwd, thread_id)
+            title_prefix = record_created(self.cwd, thread_id)
+            self._test_roots.add(thread_id)
         grant = getattr(self, "host_permissions", None)
         if grant is not None:
             try:
@@ -724,7 +732,7 @@ class PeerRPC:
                                    f"{profile['model']} / {profile['effort']}")
             self.profiles[thread_id] = profile
         self.roots.add(thread_id)
-        return thread_id
+        return thread_id, title_prefix
 
     def _pending_title_path(self, thread_id):
         codex_root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
@@ -788,7 +796,16 @@ class PeerRPC:
             },
             timeout=_THREAD_SETUP_TIMEOUT,
         )
-        thread_id = self._register_root(result, profile=selected, created=True)
+        thread_id, prefix = self._register_root(result, profile=selected, created=True)
+        if prefix:
+            title = title or "Test root"
+            limit = 120 - len(prefix)
+            if len(title) > limit:
+                # Keep worker_title's trailing task ID when shortening the role.
+                task_id = re.search(r" \[[A-Za-z0-9][A-Za-z0-9_-]{0,63}\]\Z", title)
+                suffix = task_id.group() if task_id else ""
+                title = title[:limit - len(suffix) - 1].rstrip() + "…" + suffix
+            title = prefix + title
         if title is not None:
             try:
                 self._set_title(thread_id, title)
@@ -824,7 +841,38 @@ class PeerRPC:
         with self.workspace.directory(()):
             return self._run_turns(prompts, deadline, output_schema)
 
+    def _wait_for_test_stops(self, turns, deadline):
+        """Drain only completion events. No new tools or interactions during teardown."""
+        pending = set(turns) - self.finished_turns.keys()
+        while pending and not self.stream_closed:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            try:
+                message = self.messages.get(timeout=left)
+            except Empty:
+                break
+            if message is _END_OF_STREAM:
+                self.stream_closed = True
+                break
+            if "id" in message or message.get("method") != "turn/completed":
+                continue
+            params = message.get("params")
+            if not isinstance(params, dict) or not isinstance(params.get("turn"), dict):
+                continue
+            key = params.get("threadId"), params["turn"].get("id")
+            if all(isinstance(x, str) for x in key) and key in pending:
+                self.finished_turns[key] = params["turn"]
+                pending.remove(key)
+        return not pending and not self.stream_closed
+
     def _run_turns(self, prompts, deadline, output_schema):
+        hard_deadline = deadline
+        disposable = self._registered_test_batch(prompts)
+        # An expired request cannot send an interrupt. Keep a bounded part
+        # of the existing test budget for the host to persist terminal events.
+        reserve = min(4.0, max(0, deadline - time.monotonic()) / 10) if disposable else 0
+        deadline -= reserve
         requests = {}
         turns = {}
         permission_checks = {}
@@ -947,6 +995,8 @@ class PeerRPC:
                 exc.unverified_replies.update(unverified)
                 exc.failed_turns.update(failed_turns)
             if launched:
+                if disposable:
+                    deadline = min(hard_deadline, time.monotonic() + reserve)
                 for thread_id, turn_id in (() if self.stream_closed else turns.values()):
                     if (thread_id, turn_id) not in self.finished_turns:
                         try:
@@ -954,7 +1004,8 @@ class PeerRPC:
                                          deadline=deadline)
                         except PeerRPCError:
                             break
-                self.close(deadline, abort=True)
+                stopped = disposable and not requests and self._wait_for_test_stops(turns.values(), deadline)
+                self.close(deadline, abort=not stopped)
             raise
         finally:
             self.working_roots.clear()

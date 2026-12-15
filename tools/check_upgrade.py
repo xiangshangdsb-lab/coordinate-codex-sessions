@@ -2,6 +2,7 @@
 from hashlib import sha256
 import json
 import os
+import re
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
@@ -13,8 +14,8 @@ from build_release import V1, V2, package_files
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.5.6", V1),
-    ("dsh-codex-task", "v2.2.6", V2),
+    ("codex-team", "v1.5.7", V1),
+    ("dsh-codex-task", "v2.2.7", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
 NOTES = "\ufeff# 自定义说明  \r\n".encode()
@@ -155,6 +156,36 @@ def preserve_edit(home, source, dsh, rel, *, upgrading=False):
     path.write_bytes(original)
 
 
+def verify_routing_change(home, before, guidance, *, retain):
+    """Account for an explicit routing change separately from an idempotent install."""
+    after = files(home)
+    expected = {**before, "AGENTS.md": guidance}
+    if retain:
+        added = after.keys() - before.keys()
+        logs = [key for key in added if re.fullmatch(
+            r"\.coordinate-v1-install-pending-recovery-[0-9a-f]{32}/operations\.jsonl", key)]
+        check(len(logs) == 1, f"missing or ambiguous routing journal: {added}")
+        log = logs[0]
+        folder = PurePosixPath(log).parent
+        if os.name != "nt":
+            check((home / folder).stat().st_mode & 0o077 == 0, "routing archive is not private")
+        events = [json.loads(row) for row in after[log].splitlines()]
+        profile = str(home / "AGENTS.md")
+        check(len(events) == 3 and events[0] == {"status": "writing", "paths": [profile]}
+              and events[-1] == {"status": "committed"}, "inconsistent routing journal")
+        leaf = events[1].get("retained", "")
+        check(re.fullmatch(r"\.coordinate-install-[0-9a-f]{32}\.original", leaf), "unknown retained name")
+        private = home / leaf[:-len(".original")]
+        check(events[1] == {"path": profile, "retained": leaf, "backup": str(private / "original"),
+                            "stage": str(private / "new"), "undo": str(private / "unpublished"),
+                            "stage_anchor": str(private / "new.keep"), "held": str(home / (private.name + ".held"))},
+              "unrelated changes in routing archive")
+        expected[log] = after[log]
+        expected[str(folder / leaf)] = before["AGENTS.md"]
+    check(after == expected, "routing change affected unrelated bytes or lost the original")
+    return expected
+
+
 def test_edition(root, name, previous, current, dist):
     dsh = name == "dsh-codex-task"
     old, old_payload = release(dist / previous / (name + ".zip"), root / "旧版本 解压", False)
@@ -177,8 +208,15 @@ def test_edition(root, name, previous, current, dist):
             install(home, home / SKILL, dsh, error="Run the installer from")
         else:
             install(home, home / SKILL, dsh)
+            check(before == files(home), "self-install changed bytes")
+            active = before["AGENTS.md"]
             install(home, home / SKILL, dsh, "--remove-routing")
             check(profile.read_bytes() == NOTES, "routing removal changed notes")
+            removed = verify_routing_change(home, before, NOTES, retain=os.name != "nt")
+            install(home, home / SKILL, dsh, "--remove-routing")
+            check(removed == files(home), "repeated routing removal changed bytes")
+            install(home, home / SKILL, dsh)
+            before = verify_routing_change(home, removed, active, retain=os.name != "nt")
             install(home, home / SKILL, dsh)
         check(before == files(home), "self-install changed bytes")
         help_checks(home, dsh)

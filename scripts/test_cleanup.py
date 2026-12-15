@@ -1,7 +1,7 @@
 """Run a disposable Codex Team V1 test and clean its registered sessions."""
 
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import hashlib
 import json
 import math
@@ -15,10 +15,44 @@ import time
 from uuid import UUID
 
 from auto import load, run_lock, write_json
-from test_session_store import clean_registered
+from test_session_store import PIN_KEYS, _file, _read_db, _unique_fields, check_preference_pins, clean_registered
 
 RUN_ENV = "CODEX_TEAM_TEST_RUN"
 TOKEN_ENV = "CODEX_TEAM_TEST_TOKEN"
+SIDEBAR_SCRIPT = Path(__file__).resolve().with_name("desktop_recents.ps1")
+
+
+def _desktop_host(home, coordinator):
+    if os.name != "nt" or not coordinator:
+        return False
+    try:
+        with _read_db(home / "state_5.sqlite") as db:
+            rows = db.execute("SELECT originator FROM threads WHERE id COLLATE BINARY = ?", (coordinator,))
+            return [row[0] for row in rows] == ["Codex Desktop"]
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        return False
+
+
+def _desktop_run(run):
+    return run.get("desktop_recents") is True and "cli_home_identity" not in run
+
+
+def _sidebar(titles):
+    import ctypes
+
+    if os.name != "nt" or SIDEBAR_SCRIPT.resolve(strict=True) != SIDEBAR_SCRIPT:
+        raise OSError("Windows Desktop helper unavailable")
+    system = ctypes.create_unicode_buffer(32768)
+    if not 0 < ctypes.windll.kernel32.GetSystemDirectoryW(system, len(system)) < len(system):
+        raise OSError("Windows system directory unavailable")
+    powershell = Path(system.value) / "WindowsPowerShell/v1.0/powershell.exe"
+    process = subprocess.run(
+        [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
+         "-File", str(SIDEBAR_SCRIPT)],
+        input=json.dumps(titles, ensure_ascii=True).encode("ascii"), capture_output=True, check=True,
+        creationflags=subprocess.CREATE_NO_WINDOW, timeout=30,
+    )
+    return json.loads(process.stdout, object_pairs_hook=_unique_fields)
 
 
 def _uuid(value):
@@ -104,7 +138,7 @@ def _verify_target_paths(directory, run):
     home, workspace = Path(run["home"]), Path(run["workspace"])
     if (not home.is_absolute() or not workspace.is_absolute()
             or home.resolve() != home or workspace.resolve() != workspace
-            or directory.is_relative_to(workspace)):
+            or directory == workspace or workspace in directory.parents):
         raise ValueError("The test home or workspace no longer matches its recorded path")
     if "cli_home_identity" in run and (
             home != directory / "cli-home" or _cli_home_identity(home) != run["cli_home_identity"]):
@@ -166,6 +200,8 @@ def record_created(workspace, thread_id):
                 os.fsync(stream.fileno())
         except FileExistsError:
             _read_receipt(path, run, registered)
+    if _desktop_run(run):
+        return f"[CT:{thread_id}] "
 
 
 def _protected_threads(home, coordinator):
@@ -242,6 +278,118 @@ def _save_result(directory, result):
     return result
 
 
+def _verify_sidebar_absence(home, roots):
+    # UIA has no stable thread ID. Check every host and both state title fields.
+    catalog = home / "sqlite" / "codex.db"
+    catalog_fields = ("local_thread_catalog", "thread_id", ("display_title",))
+    sources = [(home / "state_5.sqlite", "threads", "id", ("name", "title")),
+               (catalog, *catalog_fields)]
+    dev = catalog.with_name("codex-dev.db")
+
+    def file_identities():
+        identities = {}
+        for path in (home / "state_5.sqlite", catalog, dev):
+            info = _file(path)
+            identities[path] = None if info is None else (info.st_dev, info.st_ino)
+        if identities[dev] is None and any(
+                _file(dev.with_name(dev.name + suffix)) for suffix in ("-wal", "-shm", "-journal")):
+            raise ValueError("Incomplete Desktop development catalog")
+        return identities
+
+    identities = file_identities()
+    if identities[dev] is not None:
+        sources.append((dev, *catalog_fields))
+
+    have_pin_state = False
+    with ExitStack() as stack:
+        views = {}
+        for path, table, id_field, title_fields in sources:
+            db = stack.enter_context(_read_db(path))
+            views[path] = db, db.execute("PRAGMA data_version").fetchone()[0]
+        for path, table, id_field, title_fields in sources:
+            db = views[path][0]
+            if not db.execute("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?",
+                              (table,)).fetchone():
+                raise ValueError(f"Missing sidebar identity table: {table}")
+            metadata = db.execute(f"SELECT * FROM main.{table} LIMIT 0").description
+            columns = {field[0].lower() for field in metadata}
+            fields = [field for field in title_fields if field in columns]
+            if (id_field not in columns or not fields
+                    or (table == "local_thread_catalog" and "host_id" not in columns)):
+                raise ValueError(f"Unsupported sidebar identity columns: {table}")
+            # Markers use ASCII. Fold case for collision checks across every host.
+            predicates = [f"{id_field} = ? COLLATE NOCASE", *(f"instr(lower({field}), ?)" for field in fields)]
+            query = f"SELECT 1 FROM main.{table} WHERE " + " OR ".join(predicates) + " LIMIT 1"
+            for root in roots:
+                parameters = (root,) + (f"[ct:{root}]",) * len(fields)
+                if db.execute(query, parameters).fetchone():
+                    raise ValueError(f"Thread UUID or test title marker still present: {root}")
+            if path != dev and columns.intersection(PIN_KEYS):
+                have_pin_state = True
+
+        check_preference_pins(home, roots, have_pin_state)
+        for db, version in views.values():
+            db.rollback()
+            if db.execute("PRAGMA data_version").fetchone()[0] != version:
+                raise ValueError("Sidebar identity database changed during verification")
+        if identities != file_identities():
+            raise ValueError("Sidebar identity database files changed during verification")
+
+
+def _recents_report(status, *, removed=(), remaining=(), reason=None):
+    report = {"scope": "mounted_sidebar", "status": status,
+              "removed": list(removed), "remaining": list(remaining)}
+    if reason:
+        report["reason"] = reason
+    return report
+
+
+def _check_recents(directory, run, seal, cleanup):
+    roots = seal.get("roots")
+    if cleanup["status"] != "complete" or not roots:
+        return _recents_report("unverified")
+    try:
+        path = directory / "session-store.json"
+        if path.resolve(strict=True) != path:
+            raise ValueError("Linked cleanup snapshot")
+        store = load(path)
+        binding = {key: run[key] for key in ("home", "workspace", "started")}
+        binding.update(roots=roots, ended=seal["ended"])
+        if (store["version"] != 1 or store["binding"] != binding or store["last_result"] != cleanup
+                or store["errors"] != {} or set(store["trees"]) != set(roots)
+                or any(entry["status"] != "complete" for entry in cleanup["results"].values())):
+            raise ValueError("Incomplete or mismatched cleanup snapshot")
+
+        titles = {}
+        for root in roots:
+            proof = store["trees"][root][root]
+            if (proof["parent"] is not None or proof.get("confirmed_absent") is not True
+                    or cleanup["results"][root]["parent"] is not None):
+                raise ValueError("Missing confirmation for a sealed root")
+            title = proof.get("title")
+            if isinstance(title, str) and title.startswith(f"[CT:{root}] "):
+                titles[root] = title
+        if not titles:
+            raise ValueError("No sealed root has its exact test title marker")
+
+        home = Path(run["home"])
+        if _home() != home:
+            raise ValueError("Current Codex home differs from the sealed Desktop run")
+        _verify_sidebar_absence(home, roots)
+        reply = _sidebar(titles)
+        if (not isinstance(reply, dict) or reply.keys() != {"removed", "remaining"}
+                or not all(isinstance(items, list) for items in reply.values())):
+            raise ValueError("Invalid sidebar response")
+        reported = reply["removed"] + reply["remaining"]
+        if (any(not isinstance(item, str) or item not in titles for item in reported)
+                or len(set(reported)) != len(reported)):
+            raise ValueError("Unexpected or repeated sidebar UUID")
+        status = "checked" if len(titles) == len(roots) else "unverified"
+        return _recents_report("pending" if reply["remaining"] else status, **reply)
+    except (Exception, KeyboardInterrupt) as exc:
+        return _recents_report("unverified", reason=str(exc) or type(exc).__name__)
+
+
 def _finish(directory, run):
     seal_path = directory / "seal.json"
     receipt_path = directory / "result.json"
@@ -258,6 +406,8 @@ def _finish(directory, run):
             if (isinstance(prior, dict) and prior.get("run_id") == run["run_id"]
                     and prior.get("directory") == str(directory) and _valid_test(prior.get("test"))):
                 pending = {**prior, "cleanup": {"status": "pending", "reason": f"Unverified seal: {error}"}}
+                if _desktop_run(run):
+                    pending["recents"] = _recents_report("unverified")
                 return _save_result(directory, pending)
         raise
     result = {"directory": str(directory), **seal}
@@ -283,6 +433,8 @@ def _finish(directory, run):
         cleanup = {"status": "pending", "reason": str(exc) or type(exc).__name__}
 
     result["cleanup"] = cleanup
+    if _desktop_run(run):
+        result["recents"] = _check_recents(directory, run, seal, cleanup)
     return _save_result(directory, result)
 
 
@@ -290,7 +442,7 @@ def _run(directory, workspace, command, *, cli_only=False):
     workspace = workspace.expanduser().resolve(strict=True)
     requested = directory.expanduser().absolute()
     directory = requested.parent.resolve(strict=True) / requested.name
-    if not workspace.is_dir() or directory.is_relative_to(workspace):
+    if not workspace.is_dir() or directory == workspace or workspace in directory.parents:
         raise ValueError("Use a new run directory outside the test workspace")
     home = directory / "cli-home" if cli_only else _home()
     coordinator = os.environ.get("CODEX_THREAD_ID") or None
@@ -313,6 +465,8 @@ def _run(directory, workspace, command, *, cli_only=False):
             _private_mkdir(home)
             run["cli_home_identity"] = _cli_home_identity(home)
             env.update(CODEX_HOME=str(home), CODEX_SQLITE_HOME=str(home))
+        elif _desktop_host(home, coordinator):
+            run["desktop_recents"] = True
         write_json(directory / "run.json", run)
         test = _run_command(command, workspace, env)
         ended = time.time()
@@ -329,6 +483,8 @@ def _run(directory, workspace, command, *, cli_only=False):
         except (Exception, KeyboardInterrupt) as exc:
             cleanup = {"status": "pending", "reason": f"Could not seal or verify {seal_path}: {str(exc) or type(exc).__name__}"}
             result = {"directory": str(directory), **seal, "cleanup": cleanup}
+            if _desktop_run(run):
+                result["recents"] = _recents_report("unverified")
             # Preserve the observed outcome only in the original run directory.
             try:
                 if _run_record(directory) == run:
@@ -351,6 +507,7 @@ def main(argv=None):
     finish.add_argument("--run-dir", required=True, type=Path)
     args = parser.parse_args(argv)
 
+    record = {}
     try:
         if args.action == "run":
             if len(args.command) < 2 or args.command[0] != "--":
@@ -362,9 +519,11 @@ def main(argv=None):
             with run_lock(directory):
                 result = _finish(directory, record)
     except (OSError, RuntimeError, sqlite3.Error, TypeError, KeyError, ValueError) as exc:
-        print(json.dumps({"directory": str(args.run_dir),
-                          "test": {"status": "unverified", "exit_code": None},
-                          "cleanup": {"status": "pending", "reason": str(exc)}}), file=sys.stderr)
+        result = {"directory": str(args.run_dir), "test": {"status": "unverified", "exit_code": None},
+                  "cleanup": {"status": "pending", "reason": str(exc)}}
+        if _desktop_run(record):
+            result["recents"] = _recents_report("unverified")
+        print(json.dumps(result), file=sys.stderr)
         return 1
 
     print(json.dumps(result))
@@ -372,7 +531,8 @@ def main(argv=None):
     code = test["exit_code"]
     if code:
         return 128 - code if code < 0 else code
-    return int(test["status"] != "passed" or result["cleanup"]["status"] != "complete")
+    return int(test["status"] != "passed" or result["cleanup"]["status"] != "complete"
+               or result.get("recents", {}).get("status") == "pending")
 
 
 if __name__ == "__main__":

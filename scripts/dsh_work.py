@@ -8,6 +8,7 @@ import time
 from uuid import uuid4
 
 from auto import identifier, load, nonempty, run_lock, save_peer_evidence, write_json
+from auto_run import decode_peer_json, diagnostic_text
 import dsh_work_files as files
 from dsh_work_files import as_text, decode, edited, encode, install_one, local_name, sha, snapshot
 from file_transaction import settle_reviewed
@@ -191,7 +192,7 @@ def collect_answers(rpc, prompts, deadline, schema, directory, stage, turn_numbe
 def requested_read_files(reason):
     if not reason.startswith(READ_FILES_REQUEST):
         return []
-    paths = json.loads(reason[len(READ_FILES_REQUEST):])
+    paths = decode_peer_json(reason[len(READ_FILES_REQUEST):])
     if not isinstance(paths, list) or not paths or not all(isinstance(path, str) for path in paths):
         raise ValueError('Expected read_files: ["relative/path"] with at least one path')
     return [local_name(path) for path in paths]
@@ -272,7 +273,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=Non
             for label in pending:
                 attempts[label] += 1
                 try:
-                    answer = json.loads(replies[roots[label]])
+                    answer = decode_peer_json(replies[roots[label]])
                     changes[label] = draft(tasks[label], answer, before)
                     proposals[label] = answer
                 except (ValueError, KeyError, TypeError) as error:
@@ -314,7 +315,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=Non
             missing = []
             for label in remaining:
                 try:
-                    verdict = json.loads(verdicts[reviewers[label]])
+                    verdict = decode_peer_json(verdicts[reviewers[label]])
                     if (not isinstance(verdict, dict) or verdict.keys() != REVIEW["properties"].keys()
                             or type(verdict["approved"]) is not bool):
                         raise ValueError("Invalid review decision")
@@ -491,7 +492,7 @@ def main(argv=None, *, interaction_dir=None, host_mode=None):
             try:
                 run(args, root, directory, result, interaction_dir=interaction_dir, host_mode=host_mode)
             except (ValueError, OSError, KeyError, TypeError, PeerRPCError) as exc:
-                result.update(status="failed", error=str(exc))
+                result.update(status="failed", error=diagnostic_text(exc))
             write_json(directory / "result.json", result)
         if (args.resume and result["status"] == "applied" and directory.name == "work"
                 and (directory.parent / "receipt.json").is_file()):

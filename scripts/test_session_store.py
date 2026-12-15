@@ -4,6 +4,8 @@ The caller owns the run directory and holds its finish lock. Registered roots
 come from fresh creation receipts. This module has no standalone delete entry.
 """
 
+from __future__ import annotations
+
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from datetime import datetime
@@ -28,6 +30,10 @@ class Hold(ValueError):
 
 class LingeringWriterMarker(Hold):
     """A verified terminal source still has a writer marker before dispatch."""
+
+
+class _CheckpointError(Exception):
+    """Stop the batch if recovery evidence cannot be recorded."""
 
 
 CHECK_ERRORS = (OSError, ValueError, KeyError, TypeError, OverflowError, RuntimeError, sqlite3.Error)
@@ -268,7 +274,7 @@ def _capture(state, home, workspace, root, started, ended, *, freeze_edges=None)
                 evidence = _source(home, workspace, thread_id, parent, row, paths, started, ended)
                 tree[thread_id] = {'parent': parent, 'paths': list(map(str, paths)), 'evidence': evidence}
                 if title := _title(row):
-                    tree[thread_id]['title'] = title
+                    tree[thread_id].update(title=title, title_source='state')
             except CHECK_ERRORS as error:
                 return tree, (thread_id, str(error), parent, parents)
     return tree, None
@@ -290,8 +296,16 @@ def _check_edges(db, thread_id, tree, present):
 
 
 def _catalog_columns(db, table):
-    if not db.execute("SELECT 1 FROM pragma_table_list WHERE schema='main' AND name=? AND type='table'",
-                      (table,)).fetchone():
+    if sqlite3.sqlite_version_info < (3, 37, 0):
+        # Without table_list, a virtual table's shadow tables look like ordinary tables.
+        query = """
+            SELECT 1 FROM main.sqlite_master WHERE name=? AND type='table' AND rootpage>0
+              AND NOT EXISTS (SELECT 1 FROM main.sqlite_master
+                              WHERE type='table' AND coalesce(rootpage, 0)<=0)
+        """
+    else:
+        query = "SELECT 1 FROM pragma_table_list WHERE schema='main' AND name=? AND type='table'"
+    if not db.execute(query, (table,)).fetchone():
         raise Hold(f'unsupported Desktop table: {table}')
     return {col['name']: col['pk'] for col in db.execute(f'PRAGMA main.table_info({table})')}
 
@@ -310,17 +324,22 @@ def _catalog_row(db, thread_id, workspace, proof):
     row = dict(row)
     if _absolute(row['cwd']) != workspace:
         raise Hold('Desktop local catalog cwd differs from the bound fixture')
-    if proof.get('title') and 'display_title' in row and row['display_title'] != proof['title']:
+    title = proof.get('title')
+    if not isinstance(title, str) or not title:
+        raise Hold('no sealed title for the Desktop local catalog')
+    display = row.get('display_title')
+    if display != title and not (proof.get('title_source') == 'state' and len(title) > 80
+                                 and display == title[:79] + '\u2026'):
         raise Hold('Desktop local catalog title differs from the recorded title')
     return row
 
 
 def _catalog_write_guard(db, thread_id):
-    trigger = db.execute("SELECT 1 FROM main.sqlite_schema WHERE type='trigger' "
+    trigger = db.execute("SELECT 1 FROM main.sqlite_master WHERE type='trigger' "
                          "AND tbl_name='local_thread_catalog' COLLATE NOCASE").fetchone()
     cascade = db.execute("""
-        SELECT 1 FROM pragma_table_list AS t, pragma_foreign_key_list(t.name, 'main') AS fk
-        WHERE t.schema='main' AND t.type IN ('table','shadow')
+        SELECT 1 FROM main.sqlite_master AS t, pragma_foreign_key_list(t.name, 'main') AS fk
+        WHERE t.type='table' AND t.rootpage>0
           AND fk."table"='local_thread_catalog' COLLATE NOCASE
           AND fk.on_delete NOT IN ('RESTRICT','NO ACTION') LIMIT 1
     """).fetchone()
@@ -348,24 +367,34 @@ def _check_pins(home, thread_id, state_row, catalog_row):
                     raise Hold('thread is pinned in local state')
                 if value == 0 or (key == 'pinned_at' and value is None):
                     verified = True
+    check_preference_pins(home, (thread_id,), verified)
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate JSON field in Desktop data")
+    return fields
+
+
+def check_preference_pins(home, roots, verified):
+    """Apply the same pin and ambiguity checks before deletion and UI handoff."""
     path = home / '.codex-global-state.json'
     if _file(path) is not None:
-        data = json.loads(path.read_text(encoding='utf-8'))
+        data = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_unique_fields)
         if not isinstance(data, dict):
             raise Hold('unsupported Desktop preferences')
-        atoms = data.get('electron-persisted-atom-state', {})
-        for container in (data, atoms):
-            if not isinstance(container, dict):
-                if 'pinned-thread-ids' in str(container):
-                    raise Hold('unsupported Desktop pin preferences')
+        for group in (data, data.get('electron-persisted-atom-state', {})):
+            if not isinstance(group, dict):
+                raise Hold('unsupported Desktop pin preferences')
+            if 'pinned-thread-ids' not in group:
                 continue
-            if 'pinned-thread-ids' in container:
-                ids = container['pinned-thread-ids']
-                if not isinstance(ids, list) or not all(isinstance(value, str) for value in ids):
-                    raise Hold('unsupported Desktop pin list')
-                if thread_id in ids:
-                    raise Hold('thread is pinned in Desktop preferences')
-                verified = True
+            ids = group['pinned-thread-ids']
+            if not isinstance(ids, list) or not all(isinstance(value, str) for value in ids):
+                raise Hold('unsupported Desktop pin list')
+            if not set(roots).isdisjoint(value.lower() for value in ids):
+                raise Hold('thread is pinned in Desktop preferences')
+            verified = True
     if not verified:
         raise Hold('no supported local pin state could be verified')
 
@@ -423,24 +452,58 @@ def _owners(paths):
         return {'status': 'unavailable'}
 
 
-def _absent_source(state, thread_id, tree, resources, result, intent):
+def _withdraw_intent(intent):
+    try:
+        intent.unlink(missing_ok=True)
+    except OSError:
+        # A sharing violation can leave the old grant readable on the next finish.
+        _save(intent.with_suffix('.cancelled'), True)
+        raise
+
+
+def _mark_reappearance(intent):
+    revoked = intent.with_suffix('.revoked')
+    try:
+        intent.replace(revoked)
+    except OSError:
+        # The grant may be missing or locked. Persist the observation independently.
+        _save(revoked, True)
+
+
+def _remaining_resources(resources, proof, intent, *, require_absent=False):
+    remaining = []
+    for path in resources:
+        if (require_absent or proof.get('confirmed_absent')) and str(path) in proof['paths']:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                if path.resolve() == path:
+                    continue
+            _mark_reappearance(intent)
+            raise Hold(f'rollout path reappeared or changed after verified cleanup: {path}')
+        if _file(path) is not None:
+            remaining.append(path)
+    return remaining
+
+
+def _absent_source(state, thread_id, tree, inspect_resources, result, intent):
     with _read_db(state) as db:
         if _row(db, thread_id) is not None:
-            intent.unlink(missing_ok=True)
+            _mark_reappearance(intent)
             raise Hold('source reappeared during orphan verification')
         if _check_edges(db, thread_id, tree, False):
             raise Hold('thread source or spawn edges still present')
         # An absent row cannot be pinned in a supported state pin column.
         pins = {col['name']: False for col in db.execute('PRAGMA table_info(threads)')
                 if col['name'] in PIN_KEYS}
-    remaining = [path for path in resources if _file(path) is not None]
+    remaining = inspect_resources()
     if remaining:
         result['lock_owners'] = _owners(remaining)
         raise Hold(f'state row gone but rollout or writer lock remains: {remaining}')
     return pins
 
 
-def _repair_catalog(path, state, home, workspace, thread_id, tree, resources, result, intent):
+def _repair_catalog(path, home, workspace, thread_id, proof, result, check_absent):
     info = _file(path)
     if info is None or info.st_nlink != 1:
         raise Hold('Desktop database is missing or linked')
@@ -449,54 +512,83 @@ def _repair_catalog(path, state, home, workspace, thread_id, tree, resources, re
         db.execute('PRAGMA trusted_schema=OFF')
         db.execute('PRAGMA foreign_keys=ON')
         db.execute('BEGIN IMMEDIATE')
-        row = _catalog_row(db, thread_id, workspace, tree[thread_id])
+        row = _catalog_row(db, thread_id, workspace, proof)
         if row:
             _catalog_write_guard(db, thread_id)
-            pins = _absent_source(state, thread_id, tree, resources, result, intent)
+            pins = check_absent()
             _check_pins(home, thread_id, pins, row)
             changed = db.execute("DELETE FROM main.local_thread_catalog WHERE host_id COLLATE BINARY='local' "
                                  "AND thread_id COLLATE BINARY=? AND cwd COLLATE BINARY=?", (thread_id, row['cwd']))
             if changed.rowcount != 1 or db.total_changes != 1:
                 raise Hold('Desktop catalog repair did not change exactly one row')
-            pins = _absent_source(state, thread_id, tree, resources, result, intent)
+            pins = check_absent()
             _check_pins(home, thread_id, pins, row)
         db.commit()
     with _read_db(path) as db:
-        if _catalog_row(db, thread_id, workspace, tree[thread_id]):
+        if _catalog_row(db, thread_id, workspace, proof):
             raise Hold('local Desktop catalog row present after repair')
-    _absent_source(state, thread_id, tree, resources, result, intent)
+    check_absent()
     result['catalog'].update(present=False, repaired=bool(row))
 
 
 def _verify(state, home, workspace, thread_id, tree, started, ended, result, intent, *,
-            desktop_catalog, repair=False, allow_marker_wait=False):
+            desktop_catalog, record_flag, repair=False, allow_marker_wait=False, expected_row=None, recovering=False):
     if result.pop('existing_lock_markers', None):
         result.pop('lock_owners', None)
     proof = tree[thread_id]
     paths = [Path(path) for path in proof['paths']]
-    if not paths or paths != _paths(home, paths[0], _uuid(thread_id)):
-        raise Hold('snapshot does not identify the rollout paths for this UUID')
+    try:
+        if not paths or paths != _paths(home, paths[0], _uuid(thread_id)):
+            raise Hold('snapshot does not identify the rollout paths for this UUID')
+    except Hold:
+        if proof.get('confirmed_absent') or (recovering and _file(intent) is not None):
+            _mark_reappearance(intent)
+        raise
+    if proof.get('confirmed_absent'):
+        # Observe a returning rollout even if a later catalog or edge check fails.
+        _remaining_resources(paths, proof, intent)
     locks = _locks(home, thread_id, paths)
     resources = paths + locks
     result.update(paths=list(map(str, paths)), writer_lock_paths=list(map(str, locks)))
     with _read_db(state) as db:
         row = _row(db, thread_id)
-        if row is not None:
-            # Live evidence supersedes every previous observation of the source.
-            intent.unlink(missing_ok=True)
+        if expected_row is not None:
+            # Keep the newly published intent only for this verified dispatch.
+            if row != expected_row:
+                raise Hold('source state changed before dispatch')
+        else:
+            cancelled = intent.with_suffix('.cancelled')
+            if _file(cancelled) is not None:
+                # Retire the stale grant before allowing a fresh, verified dispatch.
+                intent.unlink(missing_ok=True)
+                cancelled.unlink()
+            revoked = intent.with_suffix('.revoked')
+            if _file(revoked) is not None:
+                record_flag(proof, 'uncertain_dispatch')
+            if recovering and row is None and _file(intent) is not None:
+                # A missing first absence checkpoint cannot make a returning
+                # transcript safe to ignore. A lock alone can still be retried.
+                _remaining_resources(paths, proof, intent, require_absent=True)
+            if row is not None or proof.get('uncertain_dispatch'):
+                if recovering and row is not None and not proof.get('confirmed_absent') and _file(intent) is not None:
+                    _mark_reappearance(intent)
+                    record_flag(proof, 'uncertain_dispatch')
+                _withdraw_intent(intent)
         _check_edges(db, thread_id, tree, row is not None)
     evidence = proof['evidence']
     if row is not None:
         if proof.get('confirmed_absent'):
             raise Hold('source row reappeared after verified cleanup')
+        if proof.get('uncertain_dispatch'):
+            raise Hold('live source follows an unconfirmed deletion attempt')
         if _source(home, workspace, thread_id, proof['parent'], row, paths, started, ended,
                    frozen=True) != evidence:
             raise Hold('rollout evidence differs from the sealed snapshot')
-        title = _title(row)
-        if title and proof.get('title') and title != proof['title']:
+        if _title(row) != proof.get('title'):
             raise Hold('thread title differs from the recorded title')
-        if title:
-            proof['title'] = title
+        if proof.get('title'):
+            # A matching live source can establish title provenance for an older receipt.
+            proof['title_source'] = 'state'
     else:
         terminal = evidence['terminal']
         if (not re.fullmatch('[0-9a-f]{64}', evidence['sha256'])
@@ -522,18 +614,26 @@ def _verify(state, home, workspace, thread_id, tree, started, ended, result, int
                 # A missing row can only establish unpinned if the schema supports a pin field.
                 catalog_pins = dict.fromkeys(_catalog_columns(db, 'local_thread_catalog').keys() & set(PIN_KEYS), False)
     if row is None:
-        pins = _absent_source(state, thread_id, tree, resources, result, intent)
+        def inspect_resources():
+            rollouts = _remaining_resources(paths, proof, intent,
+                                           require_absent=recovering and _file(intent) is not None)
+            if not rollouts:
+                # A later marker or pin check cannot undo the observed disappearance.
+                record_flag(proof, 'confirmed_absent')
+            return rollouts + _remaining_resources(locks, proof, intent)
+
+        def check_absent():
+            return _absent_source(state, thread_id, tree, inspect_resources, result, intent)
+
+        pins = check_absent()
         _check_pins(home, thread_id, pins, catalog_row or catalog_pins)
-        proof['confirmed_absent'] = True
         if catalog_row:
             if _file(intent) is None or json.loads(intent.read_text(encoding='utf-8')) != evidence['sha256']:
                 raise Hold('orphan repair needs a verified deletion attempt for this transcript')
             if repair:
-                _repair_catalog(path, state, home, workspace, thread_id, tree, resources, result, intent)
+                _repair_catalog(path, home, workspace, thread_id, proof, result, check_absent)
         return None
     _check_pins(home, thread_id, row, catalog_row)
-    if not proof.get('title') and isinstance(catalog_row.get('display_title'), str):
-        proof['title'] = catalog_row['display_title']
     existing = [p for p in resources if _file(p) is not None]
     if [p for p in existing if p in paths] != [_absolute(row['rollout_path'])]:
         raise Hold('verified rollout moved or disappeared during live inspection')
@@ -555,35 +655,51 @@ def _verify(state, home, workspace, thread_id, tree, started, ended, result, int
 
 
 def _delete_cli(workspace, env):
+    def outside_workspace(path):
+        return path != workspace and workspace not in path.parents
+
     explicit = env.get('COORDINATE_CODEX_BIN')
     if explicit:
         candidates = [_absolute(explicit)]
     else:
         # Use the launching environment's absolute PATH entries, outside the fixture.
-        folders = [p.resolve() for p in map(Path, os.get_exec_path(env))
-                   if p.is_absolute() and not p.resolve().is_relative_to(workspace)]
-        candidates = [folder / name for folder in folders
+        folders = (p.resolve() for p in map(Path, os.get_exec_path(env)) if p.is_absolute())
+        candidates = [folder / name for folder in folders if outside_workspace(folder)
                       for name in (('codex.exe', 'codex.cmd', 'codex.bat') if os.name == 'nt' else ('codex',))]
     for candidate in candidates:
         executable = candidate.resolve()
-        if not executable.is_relative_to(workspace) and executable.is_file() and os.access(executable, os.X_OK):
+        if outside_workspace(executable) and executable.is_file() and os.access(executable, os.X_OK):
             return executable
     raise Hold('Codex CLI unavailable outside the fixture; check the launching PATH or COORDINATE_CODEX_BIN')
 
 
-def _delete_leaf(state, home, workspace, thread_id, tree, started, ended, results, intent, *,
-                 desktop_catalog, cli_only):
+def _delete_leaf(state, home, workspace, thread_id, tree, results, intent, *, verify, cli_only):
     result = results[thread_id]
     with _read_db(state) as db:
         present = _row(db, thread_id) is not None
         if present:
-            intent.unlink(missing_ok=True)
+            _withdraw_intent(intent)
     env = dict(os.environ, CODEX_HOME=str(home))
     if cli_only:
         env['CODEX_SQLITE_HOME'] = str(home)
     executable = _delete_cli(workspace, env) if present else None
-    row = _verify(state, home, workspace, thread_id, tree, started, ended, result, intent,
-                  desktop_catalog=desktop_catalog, repair=True, allow_marker_wait=True)
+
+    def verify_node(node, expected=None):
+        try:
+            row = verify(tree, node, repair=node == thread_id and expected is None,
+                         allow_marker_wait=True, expected_row=expected)
+            if row is None and node != thread_id:
+                raise Hold('ancestor is missing immediately before deletion')
+            return row
+        except LingeringWriterMarker:
+            raise
+        except CHECK_ERRORS as error:
+            if node == thread_id:
+                raise
+            results[node]['reason'] = str(error)
+            raise Hold(f'ancestor {node} failed verification: {error}') from error
+
+    row = verify_node(thread_id)
     if row is None:
         return
     if executable is None:
@@ -591,34 +707,25 @@ def _delete_leaf(state, home, workspace, thread_id, tree, started, ended, result
     paths = [Path(path) for path in result['paths'] + result['writer_lock_paths']]
     command = [str(executable), 'delete', '--force', thread_id]
     # Recheck each owner whose activity could invalidate this leaf's handoff.
-    ancestors = {}
+    checked = {thread_id: row}
     parent = tree[thread_id]['parent']
     while parent is not None:
-        parent_intent = intent.parent / f'delete-{parent}.json'
-        try:
-            ancestors[parent] = _verify(state, home, workspace, parent, tree, started, ended,
-                                        results[parent], parent_intent, desktop_catalog=desktop_catalog,
-                                        allow_marker_wait=True)
-        except LingeringWriterMarker:
-            raise
-        except CHECK_ERRORS as error:
-            results[parent]['reason'] = str(error)
-            raise Hold(f'ancestor {parent} failed verification: {error}') from error
-        if ancestors[parent] is None:
-            raise Hold('ancestor is missing immediately before deletion')
+        checked[parent] = verify_node(parent)
         parent = tree[parent]['parent']
-    # Flush the retry evidence before taking the final, fresh SQLite snapshot.
+    # Publishing the intent can block while the user or a writer changes the tree.
     try:
         _save(intent, tree[thread_id]['evidence']['sha256'])
+        for node, expected in reversed(checked.items()):
+            verify_node(node, expected)
         with _read_db(state) as db:
-            if _row(db, thread_id) != row or _check_edges(db, thread_id, tree, True):
-                raise Hold('state changed or thread still has children immediately before deletion')
-            for ancestor, checked in ancestors.items():
-                if _row(db, ancestor) != checked:
-                    raise Hold('ancestor state changed immediately before deletion')
-                _check_edges(db, ancestor, tree, True)
+            for node, expected in checked.items():
+                if _row(db, node) != expected:
+                    raise Hold(f'state changed immediately before deletion: {node}')
+                children = _check_edges(db, node, tree, True)
+                if node == thread_id and children:
+                    raise Hold('thread still has children immediately before deletion')
     except BaseException:
-        intent.unlink(missing_ok=True)
+        _withdraw_intent(intent)
         raise
     # Once dispatch is authorized it may have already deleted the source on interruption.
     try:
@@ -630,15 +737,32 @@ def _delete_leaf(state, home, workspace, thread_id, tree, started, ended, result
             diagnostic = (process.stderr or b'') + (process.stdout or b'')
             result['cli_reported_lock'] = bool(re.search(
                 rb'\block(?:ed|ing)?\b|sharing violation|in use|os error 32', diagnostic, re.IGNORECASE))
+    except KeyboardInterrupt:
+        # A cancelled launch alone must not authorize a later, unrelated disappearance.
+        try:
+            with _read_db(state) as db:
+                absent = _row(db, thread_id) is None
+        except CHECK_ERRORS:
+            absent = False
+        if not absent:
+            _mark_reappearance(intent)
+        raise
     except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if isinstance(error, (OSError, ValueError)):
+            # A launch or I/O error does not establish that the CLI ran.
+            _withdraw_intent(intent)
         failed = True
         result['cli_error'] = str(error)
     if failed:
         remaining = [path for path in paths if _file(path) is not None]
         result['lock_owners'] = _owners(remaining) if remaining else {'status': 'no_resource_remains'}
-    if _verify(state, home, workspace, thread_id, tree, started, ended, result, intent,
-               desktop_catalog=desktop_catalog, repair=True) is not None:
+    # An exit of zero or an interrupted process may have removed the original.
+    # A surviving grant and live row then preclude a second dispatch.
+    check_grant = not failed or 'cli_error' in result
+    if verify(tree, thread_id, repair=not failed, recovering=check_grant) is not None:
         raise Hold('CLI left the exact state row present')
+    if failed:
+        raise Hold('CLI delete failed after source removal')
 
 
 def clean_registered(home: Path, workspace: Path, roots: list[str], started: float,
@@ -733,13 +857,26 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
             nonlocal marker_deadline, marker_retries
             now = time.monotonic()
             if marker_deadline is None:
-                marker_deadline = now + 1.0
+                marker_deadline = now + 3.0
             remaining = marker_deadline - now
             if remaining <= 0 or marker_retries >= 8:
                 return False
+            time.sleep(min(0.125 * 2 ** marker_retries, 0.5, remaining))
             marker_retries += 1
-            time.sleep(min(0.125, remaining))
             return True
+
+        def record_flag(proof, key):
+            if not proof.get(key):
+                proof[key] = True
+                try:
+                    _save(store, saved)
+                except CHECK_ERRORS as error:
+                    raise _CheckpointError(f'could not checkpoint session evidence: {error}') from error
+
+        def verify(tree, thread_id, **options):
+            intent = directory / f'delete-{_uuid(thread_id)}.json'
+            return _verify(state, home, workspace, thread_id, tree, started, ended, results[thread_id],
+                           intent, desktop_catalog=desktop_catalog, record_flag=record_flag, **options)
 
         def preflight(root, tree):
             thread_id = root
@@ -749,10 +886,8 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                         raise Hold('snapshot is missing its registered root')
                     marker = None
                     for thread_id in tree:
-                        intent = directory / f'delete-{_uuid(thread_id)}.json'
                         try:
-                            _verify(state, home, workspace, thread_id, tree, started, ended, results[thread_id],
-                                    intent, desktop_catalog=desktop_catalog, allow_marker_wait=True)
+                            verify(tree, thread_id, allow_marker_wait=True, recovering=not fresh)
                         except LingeringWriterMarker as error:
                             # Check for other blockers before spending the shared wait budget.
                             marker = marker or (thread_id, error)
@@ -811,8 +946,8 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                            if tree[child]['parent'] == thread_id):
                         raise Hold('a frozen child still has pending cleanup')
                     intent = directory / f'delete-{_uuid(thread_id)}.json'
-                    _delete_leaf(state, home, workspace, thread_id, tree, started, ended, results, intent,
-                                 desktop_catalog=desktop_catalog, cli_only=cli_only)
+                    _delete_leaf(state, home, workspace, thread_id, tree, results, intent,
+                                 verify=verify, cli_only=cli_only)
                     result['status'] = 'complete'
                 except LingeringWriterMarker as error:
                     # Only the leaf and ancestor checks before dispatch can request another pass.
@@ -826,27 +961,23 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                     result.setdefault('reason', str(error))
                 remaining.pop()
 
-        # A desktop rescan can restore an earlier leaf's projection while a
-        # later leaf is being handled. Reconcile only confirmed absences, never
-        # dispatch the CLI again or retry a failed target in this pass.
-        if len(results) > 1:
-            for tree in ready.values():
-                for thread_id, proof in tree.items():
-                    result = results[thread_id]
-                    if result['status'] != 'complete':
-                        continue
-                    try:
-                        if not proof.get('confirmed_absent'):
-                            raise Hold('missing confirmation of source removal')
-                        intent = directory / f'delete-{thread_id}.json'
-                        _verify(state, home, workspace, thread_id, tree, started, ended, result, intent,
-                                desktop_catalog=desktop_catalog, repair=True)
-                    except CHECK_ERRORS as error:
-                        result.update(status='pending', reason=str(error))
+        # A rescan can race even the first confirmation checkpoint. Never
+        # launch another deletion during this last projection check.
+        for tree in ready.values():
+            for thread_id, proof in tree.items():
+                result = results[thread_id]
+                if result['status'] != 'complete':
+                    continue
+                try:
+                    if not proof.get('confirmed_absent'):
+                        raise Hold('missing confirmation of source removal')
+                    verify(tree, thread_id, repair=True)
+                except CHECK_ERRORS as error:
+                    result.update(status='pending', reason=str(error))
 
         response['status'] = 'complete' if all(r['status'] == 'complete' for r in results.values()) else 'pending'
         saved['last_result'] = response
         _save(store, saved)
-    except CHECK_ERRORS as error:
+    except CHECK_ERRORS + (_CheckpointError,) as error:
         response.update(status='pending', reason=str(error))
     return response

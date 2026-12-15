@@ -1,5 +1,15 @@
 """Shared journal transitions for Codex Team and DSH development waves."""
 
+from contextlib import ExitStack
+
+
+def publication_pending(record, *, legacy_evidence=False):
+    # Older records did not distinguish writing the stage from linking it.
+    # An editor may have removed the visible link, leaving only the stage.
+    if "publication" not in record:
+        return "stage" in record or legacy_evidence
+    return record["publication"] not in ("writing", "withdrawn")
+
 
 def settle_reviewed(root, directory, journal, *, files, install, check_approvals, write_json):
     """Resume one wave, keeping the edition's approval rules and journal names."""
@@ -15,9 +25,9 @@ def settle_reviewed(root, directory, journal, *, files, install, check_approvals
     changed = {change["path"] for change in changes}
     unchanged = {key: value for key, value in journal["baseline"].items() if key not in changed}
 
-    def verify_wave(message):
+    def verify_wave(message, **options):
         for change in changes:
-            files.verify_after(root, change)
+            files.verify_after(root, change, **options)
         check_inputs(unchanged, message)
 
     with files.transaction_scope(root, journal, save):
@@ -33,10 +43,16 @@ def settle_reviewed(root, directory, journal, *, files, install, check_approvals
             if (type(installed) is not int or not 0 <= installed <= journal["attempted"] <= len(changes)
                     or journal["attempted"] > installed + 1):
                 raise ValueError("Invalid transaction progress")
+            if installed < journal["attempted"]:
+                pending = changes[installed]
+                record = journal.get("auxiliary", {}).get(pending["nonce"], {})
+                if publication_pending(record):
+                    installed += 1
             # Verify the completed prefix before mutating anything on resume.
             # A missing visible file could be a deliberate concurrent deletion.
             for change in changes[:installed]:
                 files.verify_after(root, change)
+            journal["installed"] = installed
             try:
                 check_approvals(directory, journal)
                 check_inputs(unchanged, "Changed since dispatch")
@@ -58,9 +74,10 @@ def settle_reviewed(root, directory, journal, *, files, install, check_approvals
                 save()
         if journal["phase"] == "rolling_back":
             errors = []
-            for change in reversed(changes[:journal["attempted"]]):
+            installed = journal.get("installed", max(0, journal["attempted"] - 1))
+            for index in reversed(range(journal["attempted"])):
                 try:
-                    files.rollback_one(root, change)
+                    files.rollback_one(root, changes[index], installed=index < installed)
                 except (OSError, ValueError) as exc:
                     errors.append(str(exc))
             if errors:
@@ -72,7 +89,8 @@ def settle_reviewed(root, directory, journal, *, files, install, check_approvals
         # A cold resume may see an edit to a later path. Check the whole batch
         # before disposing of even the first preimage, and recheck after cleanup.
         check_approvals(directory, journal)
-        verify_wave("Committed file has since changed")
-        for change in changes:
-            files.cleanup_one(root, change)
-        verify_wave("Committed file has since changed")
+        with ExitStack() as pins:
+            verify_wave("Committed file has since changed", pins=pins)
+            for change in changes:
+                files.cleanup_one(root, change, receipt=directory)
+            verify_wave("Committed file has since changed")

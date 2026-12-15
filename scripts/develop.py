@@ -9,6 +9,7 @@ import time
 from uuid import uuid4
 
 from auto import identifier, load, nonempty, run_lock, save_peer_evidence, write_json
+from auto_run import decode_peer_json, diagnostic_text
 import develop_files as files
 from develop_files import as_text, decode, edited, encode, install_one, local_name, sha, snapshot
 from file_transaction import settle_reviewed
@@ -187,12 +188,9 @@ def worker_title(project, task):
 
 
 def peer_reply(raw, role):
-    reply = json.loads(raw)
+    reply = decode_peer_json(raw)
     if not isinstance(reply, dict):
         raise ValueError(f"{role} must return a JSON object")
-    # JSON permits escaped lone surrogates, but UTF-8 receipts cannot store them.
-    # Reject a malformed reply before accepting it into the shared batch.
-    json.dumps(reply, ensure_ascii=False).encode("utf-8")
     return reply
 
 
@@ -483,7 +481,7 @@ def main(argv=None):
             try:
                 run(args, root, directory, result)
             except (ValueError, OSError, KeyError, TypeError, PeerRPCError) as exc:
-                result.update(status="failed", error=str(exc))
+                result.update(status="failed", error=diagnostic_text(exc))
             write_json(directory / "result.json", result)
     except (ValueError, OSError, KeyError, TypeError) as exc:
         result.update(status="failed", error=str(exc))

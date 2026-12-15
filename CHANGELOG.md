@@ -1,5 +1,19 @@
 # 更新记录
 
+## 2026-12-15 · Codex Team v1.5.8 与 DSH-Codex Task v2.2.8
+
+| 版本 | 安装包 | SHA-256 |
+| --- | --- | --- |
+| Codex Team v1.5.8 | [codex-team.zip](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v1.5.8/codex-team.zip) | `66355ab7e4e03728e2e7d305bac919cfe696732ab2c5ba642c02820dabd69b0e` |
+| DSH-Codex Task v2.2.8 | [dsh-codex-task.zip](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v2.2.8/dsh-codex-task.zip) | `c75385694064a63f65b8835cfc8396a19eac2f983498719cbee7ed35e14355dd` |
+
+- V1 新建的子主会话统一默认使用 `gpt-6.3-astra / ultra`，个人和组级配置按字段生效。旧调研按已有配置版本恢复。缺少指定模型或强度时停止并报错。
+- 主聊天使用 `:workspace` 且包含额外工作目录时，新建、恢复和每轮请求传入运行目录及已授权的范围，继续核对实际权限和审批策略。终端等能力仍取决于宿主服务。
+- Windows 侧栏兼容分组行和聊天按钮行。归档前核对标题、列表和操作控件归属。清理时分别报告后台结果和已挂载侧栏的结果，复查过期凭据和短时写锁。
+- 写回和安装恢复会保留外部删除或修改的现场，保护未确认归属的暂存文件。进程中断回归覆盖恢复和重复执行，未验证物理断电。
+- 调研重新检查多层依赖的验收状态。单个历史查询异常时继续核实同批其他答复，保留原错误和未核验项。
+- V2 同步共享模块，沿用原有模型档位。验证两版从前一版 ZIP 升级、重装及本地改动保护。本次 DSH 验证限于离线流程。
+
 ## 2026-12-12 · Codex Team v1.5.7 与 DSH-Codex Task v2.2.7
 
 | 版本 | 安装包 | SHA-256 |
