@@ -11,6 +11,7 @@ from uuid import uuid4
 from auto import identifier, load, nonempty, run_lock, save_peer_evidence, write_json
 from auto_run import decode_peer_json, diagnostic_text
 import develop_files as files
+from develop_checkpoint import Checkpoint, load_context
 from develop_files import as_text, decode, edited, encode, install_one, local_name, sha, snapshot
 from file_transaction import settle_reviewed
 from peer_files import bind_workspace
@@ -201,18 +202,65 @@ def review_digest(plan, proposals, workers, evidence):
     return sha(json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8"))
 
 
-def collaborate(rpc, plan, before, directory, deadline, result, *, project):
+def fixed_workers(workers):
+    rows = json.loads(json.dumps(workers))
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("Expected a list of worker records")
+    for row in rows:
+        if "host_permissions" in row:
+            if not isinstance(row["host_permissions"], dict):
+                raise ValueError("Expected worker permission details")
+            row["host_permissions"].pop("last_verified_turn_id", None)
+    return rows
+
+
+def validate_dispatch(directory, root, context, progress):
+    if not isinstance(context, dict) or not isinstance(progress, dict):
+        raise ValueError("Expected dispatch context and progress objects")
+    if "review_sha256" in progress or progress.get("status") != "working":
+        raise ValueError("No reviewed transaction to recover. Cannot replay reviewed progress without its journal")
+    stored = load(directory / "plan.json")
+    plan = parse_plan(stored)
+    if (plan != context["plan"] or stored != plan
+            or progress.get("goal") != plan["goal"] or progress.get("run_dir") != str(directory)
+            or progress.get("workspace") != str(root) or context["workspace"] != str(root)):
+        raise ValueError("Dispatch plan, progress or workspace changed")
+    workers = fixed_workers(progress["workers"])
+    tasks = plan["tasks"]
+    if workers != context["workers"] or len(workers) != len(tasks):
+        raise ValueError("Dispatch worker records changed")
+    roots = [nonempty(row["thread_id"], "worker thread id") for row in workers]
+    if len(set(roots)) != len(tasks):
+        raise ValueError("Expected distinct worker roots")
+    for i, (task, row) in enumerate(zip(tasks, workers)):
+        if (row.get("task") != task["id"] or row.get("role") != task.get("role", "edit")
+                or row.get("title") != worker_title(root.name or root.anchor, task)
+                or row.get("reviewer_thread_id") != roots[(i + 1) % len(roots)]):
+            raise ValueError("Dispatch task or reviewer assignment changed")
+    return plan
+
+
+def collaborate(rpc, plan, before, directory, deadline, result, *, project, context=None, resume=False):
     rpc.review_enabled = True
     tasks = plan["tasks"]
     ids = [task["id"] for task in tasks]
     roots = {}
     scratch = {}
     result["workers"] = []
-    for task in tasks:
+    for index, task in enumerate(tasks):
         scratch[task["id"]] = directory / "drafts" / task["id"]
-        scratch[task["id"]].mkdir(mode=0o700, parents=True, exist_ok=False)
+        folder = scratch[task["id"]]
+        if resume and folder.resolve() != folder:
+            raise ValueError("Worker scratch directory was redirected")
+        folder.mkdir(mode=0o700, parents=True, exist_ok=resume)
         title = worker_title(project, task)
-        tid = rpc.start_root(profile=task.get("profile"), title=title)
+        if resume:
+            expected = context["workers"][index]["thread_id"]
+            tid = rpc.resume_root(expected, profile=task.get("profile"))
+            if tid != expected:
+                raise ValueError("Resumed a different worker root")
+        else:
+            tid = rpc.start_root(profile=task.get("profile"), title=title)
         if tid in roots.values():
             raise ValueError("Codex returned duplicate worker roots")
         roots[task["id"]] = tid
@@ -223,10 +271,27 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
         if isinstance(permissions, dict) and tid in permissions:
             worker["host_permissions"] = permissions[tid]
         result["workers"].append(worker)
-        write_json(directory / "progress.json", result)
+        if not resume:
+            write_json(directory / "progress.json", result)
     for i, worker in enumerate(result["workers"]):
         worker["reviewer_thread_id"] = roots[ids[(i + 1) % len(ids)]]
-    write_json(directory / "progress.json", result)
+    cp = None
+    if context is not None:
+        workers = fixed_workers(result["workers"])
+        if resume and workers != context["workers"]:
+            raise ValueError("Resumed worker identity, profile or host permissions changed")
+        context = dict(context, workers=workers)
+        if not resume:
+            write_json(directory / "progress.json", result)
+        cp = Checkpoint(directory, context, resume=resume)
+    if resume or context is None:
+        write_json(directory / "progress.json", result)
+
+    def dispatch(prompts, timeout, schema):
+        if cp is None:
+            return rpc.run_turns(prompts, timeout, schema)
+        return cp.run(rpc, prompts, timeout, schema)
+
     reviewers = {row["task"]: row["reviewer_thread_id"] for row in result["workers"]}
     by_id = {task["id"]: task for task in tasks}
     feedback, proposals, changes = {}, {}, {}
@@ -248,7 +313,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
                        plan, by_id[label], before, feedback.get(label, ""), scratch[label])
                    for label in pending}
         try:
-            replies = rpc.run_turns(prompts, max(0, deadline - time.monotonic()), PROPOSAL)
+            replies = dispatch(prompts, max(0, deadline - time.monotonic()), PROPOSAL)
         except MissingPeerAnswers as exc:
             replies = exc.replies
         except PeerRPCError as exc:
@@ -280,7 +345,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project):
         for _ in range(2):
             try:
                 with batch.expose(rpc):
-                    verdicts = rpc.run_turns(
+                    verdicts = dispatch(
                         {reviewers[label]: prompts[label] for label in pending_reviews},
                         max(0, deadline - time.monotonic()), REVIEW)
             except MissingPeerAnswers as exc:
@@ -385,33 +450,52 @@ def settle(root, directory, journal):
 
 def run(args, root, directory, result):
     journal_path = directory / "transaction.json"
-    if args.resume:
+    if args.resume and journal_path.is_file():
         journal = load(journal_path)
+        if not isinstance(journal, dict):
+            raise ValueError("Expected a transaction object")
         if str(root) != journal["workspace"]:
             raise ValueError("Run directory is bound to a different workspace")
         result.update(load(directory / "progress.json"))
     else:
-        if str(args.plan) == "-":
+        if args.resume:
+            saved = load_context(directory)
+            progress = load(directory / "progress.json")
+            plan = validate_dispatch(directory, root, saved, progress)
+        elif str(args.plan) == "-":
             stream = getattr(sys.stdin, "buffer", sys.stdin)
             data = stream.read()
             plan = parse_plan(json.loads(data.decode("utf-8-sig") if isinstance(data, bytes) else data))
         else:
             plan = parse_plan(load(args.plan))
-        write_json(directory / "plan.json", plan)
+        if not args.resume:
+            write_json(directory / "plan.json", plan)
         workspace = bind_workspace(root)
         bindings = {}
         before = freeze(root, directory, plan, workspace=workspace, bindings=bindings)
         result.update(status="working", goal=plan["goal"], workspace=str(root))
-        write_json(directory / "progress.json", result)
+        if args.resume:
+            profile = options(saved["profile"], presets=V1_PRESETS)
+        else:
+            write_json(directory / "progress.json", result)
+            profile = dict(plan["profile"])
+            profile.update({k: getattr(args, k) for k in ("model", "effort", "difficulty") if getattr(args, k, None) is not None})
+            profile = options(profile, presets=V1_PRESETS)
+        context = {"plan": plan, "profile": profile, "workspace": str(root),
+                   "workspace_identity": workspace.root, "bindings": bindings,
+                   "baseline": {rel: sha(data) for rel, data in before.items()}}
+        context = json.loads(json.dumps(context))
+        if args.resume:
+            context["workers"] = saved["workers"]
+            if context != saved:
+                raise ValueError("Dispatch workspace identity, file bindings, baseline or profile changed")
         deadline = time.monotonic() + args.timeout
-        profile = dict(plan["profile"])
-        profile.update({k: getattr(args, k) for k in ("model", "effort", "difficulty") if getattr(args, k, None) is not None})
-        profile = options(profile, presets=V1_PRESETS)
         with PeerRPC(root, codex=args.codex, worker_profile=profile, deadline=deadline,
                      team_members=True, workspace=workspace, inherit_permissions=True, register_v1_roots=True,
                      interaction_dir=directory / "interactions") as rpc:
             try:
-                updated = collaborate(rpc, plan, before, directory, deadline, result, project=root.name or root.anchor)
+                updated = collaborate(rpc, plan, before, directory, deadline, result, project=root.name or root.anchor,
+                                      context=context, resume=args.resume)
             finally:
                 title_errors = getattr(rpc, "title_errors", {})
                 if isinstance(title_errors, dict) and title_errors:
@@ -437,14 +521,49 @@ def run(args, root, directory, result):
     result.update(status="applied", verification="The coordinating chat must run the requested project checks")
 
 
+def attach_native_agents(directory, receipt):
+    path = directory / "native-agents.json"
+    if path.is_file():
+        rows = load(path)["agents"]
+        if not isinstance(rows, dict) or any(not isinstance(row, dict) for row in rows.values()):
+            raise ValueError("Invalid native agent receipt")
+        receipt["native_agents"] = {child: {k: v for k, v in row.items() if k not in ("seen", "turns")}
+                                    for child, row in rows.items()}
+        receipt["pending_agents"] = [child for child, row in rows.items() if row.get("status") == "pending"]
+
+
+def refresh_agents(directory, root, args):
+    from native_agents import NativeAgents
+
+    with run_lock(directory):
+        context = load_context(directory)
+        if (context["workspace"] != str(root) or context["workspace_identity"] != bind_workspace(root).root
+                or fixed_workers(load(directory / "progress.json")["workers"]) != context["workers"]):
+            raise ValueError("Native agent run binding changed")
+        roots = {worker["thread_id"] for worker in context["workers"]}
+        ledger = NativeAgents(directory / "native-agents.json", roots)
+        if any(not ledger.root(child) or child in roots for child in ledger.agents):
+            raise ValueError("Invalid native agent lineage")
+        deadline = time.monotonic() + args.timeout
+        if any(row["status"] == "pending" for row in ledger.agents.values()):
+            with PeerRPC(root, codex=args.codex, deadline=deadline, team_members=True,
+                         inherit_permissions=True, register_v1_roots=False) as rpc:
+                ledger.refresh(rpc, deadline)
+        receipt = {"run_dir": str(directory)}
+        attach_native_agents(directory, receipt)
+        receipt["status"] = "pending" if receipt.get("pending_agents") else "checked"
+        return receipt
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--run-dir", type=Path, help="Private directory for this wave; allocated automatically for a new plan")
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--plan", type=Path)
-    action.add_argument("--resume", action="store_true", help="Recover a reviewed transaction using its journal")
+    action.add_argument("--resume", action="store_true", help="Resume a checkpointed collaboration or recover a reviewed transaction")
     action.add_argument("--status", action="store_true", help="Read the latest receipt without starting or resuming work")
+    action.add_argument("--refresh-agents", action="store_true", help="Recheck pending native agents without dispatch")
     parser.add_argument("--codex", default="codex")
     parser.add_argument("--model")
     parser.add_argument("--effort")
@@ -456,10 +575,14 @@ def main(argv=None):
         root = args.workspace.resolve(strict=True)
         if not root.is_dir() or args.timeout <= 0:
             raise ValueError("Expected an existing workspace and positive timeout")
-        if (args.resume or args.status) and not args.run_dir:
+        if (args.resume or args.status or args.refresh_agents) and not args.run_dir:
             raise ValueError("Specify the existing --run-dir for status or resume")
         home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         directory = (args.run_dir or home / "coordination-runs" / "development" / uuid4().hex).resolve()
+        if args.refresh_agents:
+            receipt = refresh_agents(directory, root, args)
+            print(json.dumps(receipt, ensure_ascii=False), flush=True)
+            return int(receipt["status"] != "checked")
         if args.status:
             path = directory / "result.json"
             receipt = load(path if path.is_file() else directory / "progress.json")
@@ -478,29 +601,46 @@ def main(argv=None):
                             check_approvals(directory, journal)
                             receipt.update(status="reviewed", transaction_phase=phase)
                 receipt["requests"] = pending_requests(directory / "interactions")
+            attach_native_agents(directory, receipt)
             print(json.dumps(receipt, ensure_ascii=False), flush=True)
             return 1 if receipt.get("status") == "failed" else 0
-        if args.resume:
-            if not (directory / "transaction.json").is_file():
-                raise ValueError(
-                    "No reviewed transaction to recover. Check --status with the same --workspace "
-                    "and --run-dir. Confirm any previous run owner has exited before handoff or replacement."
-                )
-            if load(directory / "transaction.json").get("workspace") != str(root):
-                raise ValueError("Run directory is bound to a different workspace")
-        else:
+        if not args.resume:
             directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+        elif not directory.is_dir():
+            raise ValueError("No reviewed transaction to recover. Check --status with the same --workspace and --run-dir.")
         print(f"Codex development run: {directory}", file=sys.stderr, flush=True)
         result["run_dir"] = str(directory)
         result["workspace"] = str(root)
         with run_lock(directory):
+            if args.resume:
+                journal_path = directory / "transaction.json"
+                if journal_path.is_file():
+                    record = load(journal_path)
+                    if not isinstance(record, dict):
+                        raise ValueError("Expected a transaction object")
+                elif not journal_path.exists() and not journal_path.is_symlink() and (directory / "dispatch.json").is_file():
+                    record = load(directory / "progress.json")
+                    validate_dispatch(directory, root, load_context(directory), record)
+                else:
+                    raise ValueError(
+                        "No reviewed transaction to recover. Check --status with the same --workspace "
+                        "and --run-dir. Confirm any previous run owner has exited before handoff or replacement."
+                    )
+                if record.get("workspace") != str(root):
+                    raise ValueError("Run directory is bound to a different workspace")
+                previous = directory / "result.json"
+                if previous.is_file():
+                    old = load(previous)
+                    if isinstance(old, dict) and old.get("status") == "failed":
+                        previous.unlink()
             try:
                 run(args, root, directory, result)
             except (ValueError, OSError, KeyError, TypeError, PeerRPCError) as exc:
                 result.update(status="failed", error=diagnostic_text(exc))
+            attach_native_agents(directory, result)
             write_json(directory / "result.json", result)
-    except (ValueError, OSError, KeyError, TypeError) as exc:
-        result.update(status="failed", error=str(exc))
+    except (ValueError, OSError, KeyError, TypeError, PeerRPCError) as exc:
+        result.update(status="failed", error=diagnostic_text(exc))
     print(json.dumps(result, ensure_ascii=False), flush=True)
     return 0 if result["status"] == "applied" else 1
 

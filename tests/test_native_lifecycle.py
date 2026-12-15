@@ -130,6 +130,23 @@ class NativeLifecycle(unittest.TestCase):
         agents = json.loads((self.directory / "native-agents.json").read_text())["agents"]
         self.assertEqual(agents[child]["status"], "completed")
 
+    def test_late_old_turn_cannot_finish_an_active_followup_across_restart(self):
+        from native_agents import NativeAgents
+        path = self.directory / "native-agents.json"
+        child = str(uuid4())
+        ledger = NativeAgents(path, {self.root})
+        for index, kind in enumerate(("started", "completed", "started")):
+            ledger.item(self.root, "parent", {"type": "subAgentActivity", "id": str(index),
+                                              "kind": kind, "agentThreadId": child})
+        old = {"id": "old", "status": "completed"}
+        ledger.latest(child, old)
+        ledger.latest(child, {"id": "new", "status": "inProgress"})
+        ledger = NativeAgents(path, {self.root})
+        ledger.turn(child, old)
+        self.assertEqual(json.loads(path.read_text())["agents"][child]["status"], "pending")
+        ledger.turn(child, {"id": "new", "status": "completed"})
+        self.assertEqual(json.loads(path.read_text())["agents"][child]["status"], "completed")
+
     def test_successful_wait_preserves_failed_agent_state(self):
         child = str(uuid4())
         self.collab(self.root, child)

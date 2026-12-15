@@ -167,6 +167,9 @@ def _error_summary(error):
 
 
 class PeerRPC:
+    supports_dispatch_events = True
+    dispatch_event = None
+
     def __init__(
         self, cwd, codex="codex", model=None, proxy=None, deadline=None, worker_profile=None,
         *, team_members=False, team_presets=V1_PRESETS, workspace=None, interaction_dir=None,
@@ -506,7 +509,19 @@ class PeerRPC:
             return
         self._record_turn_event(method, params)
 
+    def _native_agents(self):
+        if self.team_members and self.register_v1_roots and self.interaction_dir is not None:
+            if not hasattr(self, "_native_receipt"):
+                from native_agents import NativeAgents
+                self._native_receipt = NativeAgents(self.interaction_dir.parent / "native-agents.json", self.roots)
+            return self._native_receipt
+
     def _record_turn_event(self, method, params, roots=None):
+        native = self._native_agents()
+        if native and method == "item/completed":
+            native.item(params.get("threadId"), params.get("turnId"), params.get("item"))
+        elif native and method == "turn/completed":
+            native.turn(params.get("threadId"), params.get("turn"))
         if roots is None:
             roots = self.working_roots
         thread_id = params.get("threadId")
@@ -839,7 +854,11 @@ class PeerRPC:
     def run_turns(self, prompts, timeout=120, output_schema=None):
         deadline = time.monotonic() + self._remaining(timeout)
         with self.workspace.directory(()):
-            return self._run_turns(prompts, deadline, output_schema)
+            replies = self._run_turns(prompts, deadline, output_schema)
+            native = self._native_agents()
+            if native:
+                native.settle(self, self.roots, deadline)
+            return replies
 
     def _wait_for_test_stops(self, turns, deadline):
         """Drain only completion events. No new tools or interactions during teardown."""
@@ -893,6 +912,8 @@ class PeerRPC:
                     raise PeerRPCError(f"turn/start: missing turn ID for {thread_id}")
                 turns[thread_id] = (thread_id, turn_id)
                 del requests[thread_id]
+                if self.dispatch_event and not recovering:
+                    self.dispatch_event(thread_id, "started", turn_id)
 
         def check_finished(*, recovering=False):
             if grant is None:
@@ -962,6 +983,8 @@ class PeerRPC:
                 profile = self.profiles.get(thread_id)
                 if profile:
                     params.update(model=profile["model"], effort=profile["effort"])
+                if self.dispatch_event:
+                    self.dispatch_event(thread_id, "sending", None)
                 launched = True
                 requests[thread_id] = self._submit("turn/start", params, deadline=deadline)
 
@@ -1121,6 +1144,9 @@ class PeerRPC:
                             self._verify_turn_permissions((thread_id, turn["id"]), deadline)
                         except PeerRPCError as exc:
                             raise PeerRPCError(str(exc), failed_turns={thread_id: str(exc)}) from exc
+                    native = self._native_agents()
+                    if native and thread_id in self.roots:
+                        native.turn(thread_id, turn)
                     return found
             cursor = _next_cursor(result, seen, "history")
             if not cursor:

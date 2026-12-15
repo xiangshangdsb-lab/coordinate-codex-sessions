@@ -75,7 +75,7 @@ class ResumeReviews(unittest.TestCase):
         self.assertEqual(self.dispatches, [])
         self.assertEqual(self.source.read_bytes(), b'before')
         self.lookups.clear()
-        return self.history[self.pending]
+        return self.history.get(self.pending)
 
     def resume(self, expected, dispatches):
         self.assertEqual(self.invoke('--resume'), expected)
@@ -151,6 +151,62 @@ class ResumeReviews(unittest.TestCase):
 
         self.rpc.run_turns.side_effect = revision
         self.resume(0, [(work.PROPOSAL, {author}), (work.REVIEW, set(self.roots))])
+
+    def test_damaged_checkpoint_cannot_authorize_new_dispatch(self):
+        self.interrupt()
+        path = Path(self.args[3]) / 'dispatch.json'
+        path.write_bytes(path.read_bytes().replace(b'Checked candidate', b'Forged').replace(
+            b'No change needed', b'Altered evidence'))
+        self.resume(1, [])
+        self.assertFalse(self.lookups)
+
+    def test_unsent_sibling_can_continue_after_coordinator_stops_before_send(self):
+        self.rpc.supports_dispatch_events = True
+        original = self.run_turns
+
+        def first(prompts, timeout, schema):
+            if schema == work.REVIEW:
+                self.dispatches.append((schema, set(prompts)))
+                self.done, self.pending = [(r, p.splitlines()[0]) for r, p in prompts.items()]
+                self.rpc.dispatch_event(self.done[0], 'sending', None)
+                self.rpc.dispatch_event(self.done[0], 'started', 'reviewed-turn')
+                self.history[self.done] = {'status': 'completed', 'output': self.approval,
+                                           'turn_id': 'reviewed-turn'}
+                raise KeyboardInterrupt
+            return original(prompts, timeout, schema)
+
+        self.rpc.run_turns.side_effect = first
+        self.interrupt()
+        self.rpc.run_turns.side_effect = original
+        self.resume(0, [(work.REVIEW, {self.pending[0]})])
+        self.assertNotIn(self.pending, self.lookups)
+
+    def test_recheck_pending_child_does_not_resume_use_or_overwrite_roots(self):
+        self.interrupt().update(status='completed', output=self.approval)
+        self.resume(0, [])
+        run = Path(self.args[3])
+        before = {n: (run / n).read_bytes() for n in ('progress.json', 'transaction.json', 'result.json')}
+        child = str(uuid4())
+        from native_agents import NativeAgents
+        ledger = NativeAgents(run / 'native-agents.json', set(self.roots))
+        ledger.item(self.roots[0], 'parent', {'type': 'subAgentActivity', 'kind': 'started',
+                                              'id': 'spawn', 'agentThreadId': child})
+        self.rpc.reset_mock()
+        def history(method, params, *args, **kwargs):
+            self.assertEqual(params['threadId'], child)
+            if method == 'thread/read':
+                return {'thread': {'id': child, 'parentThreadId': self.roots[0]}}
+            self.assertEqual(method, 'thread/turns/list')
+            return {'data': [{'status': 'completed', 'id': 'child-turn', 'items': []}]}
+        self.rpc._request.side_effect = history
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(work.main([*self.args, '--refresh-agents']), 0)
+        self.assertEqual(json.loads(out.getvalue())['native_agents'][child]['status'], 'completed')
+        self.assertTrue(self.rpc._request.called)
+        self.rpc.start_root.assert_not_called()
+        self.rpc.resume_root.assert_not_called()
+        self.rpc.run_turns.assert_not_called()
+        self.assertEqual(before, {n: (run / n).read_bytes() for n in before})
 
     def test_changed_read_dependency_prevents_application(self):
         pending = self.interrupt()
