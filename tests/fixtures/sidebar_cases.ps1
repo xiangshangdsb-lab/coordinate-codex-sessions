@@ -73,6 +73,17 @@ function Attach-Actions($row) {
 }
 
 $expectations = [ordered]@{
+    'heading-text-recent-absent' = 'checked/0'
+    'heading-text-recent-target' = 'removed/1'
+    'heading-text-project-absent' = 'checked/0'
+    'heading-text-project-target' = 'removed/1'
+    'heading-text-wrong-name' = 'blocked/0'
+    'heading-text-extra-child' = 'blocked/0'
+    'heading-text-disabled' = 'blocked/0'
+    'heading-text-foreign' = 'blocked/0'
+    'heading-text-wrong-id' = 'blocked/0'
+    'heading-text-collapsed' = 'blocked/0'
+    'heading-text-nested' = 'blocked/0'
     'localized-folder-absent' = 'checked/0'
     'localized-folder-target' = 'removed/1'
     'localized-folder-other' = 'blocked/0'
@@ -485,6 +496,29 @@ $results = @(foreach ($caseName in $expectations.Keys) {
         if ($caseName -notin 'localized-folder-absent','localized-folder-empty') {
             Attach-Actions (Add-Row $nested $entry.title)
         }
+    }
+    if ($caseName -like 'heading-text-*') {
+        $area = $recentSection
+        if ($caseName -like 'heading-text-project-*') {
+            $area = Add-Section $sidebarRoot 'Projects' 'Expanded' -RawSection
+            $null = Add-Row $area.list 'Project witness'
+        }
+        $null = $area.owner.Children.Remove($area.header)
+        $wrapper = [Node]::new($area.owner, 'Text', $area.header.Name, 'flex min-w-0 flex-1')
+        if ($caseName -eq 'heading-text-nested') {
+            $wrapper = [Node]::new($wrapper, 'Text', $area.header.Name, 'flex min-w-0 flex-1')
+        }
+        $wrapper.Children.Add($area.header)
+        $area.header.Parent = $wrapper
+        switch ($caseName) {
+            'heading-text-wrong-name' { $wrapper.Name = 'Different' }
+            'heading-text-extra-child' { $null = [Node]::new($wrapper, 'Button', 'More', '') }
+            'heading-text-disabled' { $wrapper.IsEnabled = $false }
+            'heading-text-foreign' { $wrapper.LabeledBy = $sidebarRoot }
+            'heading-text-wrong-id' { $wrapper.AutomationId = $foreign }
+            'heading-text-collapsed' { Add-State $wrapper 'Collapsed' }
+        }
+        if (!$caseName.EndsWith('absent')) { Attach-Actions (Add-Row $area.list $entry.title) }
     }
     $reason = ''
     try {
