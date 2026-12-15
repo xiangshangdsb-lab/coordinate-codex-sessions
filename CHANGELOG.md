@@ -4,7 +4,7 @@
 
 | 版本 | 安装包 | SHA-256 |
 | --- | --- | --- |
-| Codex Team v1.5.8 | [codex-team.zip](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v1.5.8/codex-team.zip) | `a441613ce2da67be98db45d6cd7574bc05fe212b6d5cc294dd2589093aae7192` |
+| Codex Team v1.5.8 | [codex-team.zip](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v1.5.8/codex-team.zip) | `29a63131a9bfb30a625ac7328a29c315c5fd84ab4a4e6093378695f4b8958ef3` |
 | DSH-Codex Task v2.2.8 | [dsh-codex-task.zip](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v2.2.8/dsh-codex-task.zip) | `58bfd1d5604bfe2f03e171e71a4d730f929525a7c966e0713c4d369d7298dcb3` |
 
 - V1 新建的子主会话统一默认使用 `gpt-6.3-astra / ultra`，个人和组级配置按字段生效。旧调研按已有配置版本恢复。缺少指定模型或强度时停止并报错。

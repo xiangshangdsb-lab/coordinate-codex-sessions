@@ -117,6 +117,21 @@ function Get-LinkId($link) {
     $id
 }
 
+# Desktop may wrap a section toggle in a single, identically named Text node.
+function Get-HeadingRoot($button) {
+    $parent = $walker.GetParent($button)
+    if (!$parent -or $parent.Current.ControlType -ne [ControlType]::Text) { return $button }
+    $info = $parent.Current
+    $state = $null
+    $children = $parent.FindAll([TreeScope]::Children, [Condition]::TrueCondition)
+    if (!$info.IsEnabled -or [string]::IsNullOrWhiteSpace($info.Name) -or !$info.Name.Equals($button.Current.Name) -or
+        $info.LabeledBy -or $info.AutomationId -or $info.ClassName -cmatch $rowClass -or
+        $parent.TryGetCurrentPattern([ExpandCollapsePattern]::Pattern, [ref]$state) -or
+        $children.Count -ne 1 -or ![Automation]::Compare($children[0], $button) -or
+        $walker.GetParent($parent).Current.ControlType -ne [ControlType]::Group) { throw 'ambiguous heading wrapper' }
+    $parent
+}
+
 function Get-SidebarNodes($final = $false) {
     $window = Get-Window
     $heads = @(Get-Cached $window $headingCondition | Where-Object { $_.Cached.ClassName -cmatch $toggleClass })
@@ -125,7 +140,8 @@ function Get-SidebarNodes($final = $false) {
     $expand = $null
     if ($head.TryGetCurrentPattern([ExpandCollapsePattern]::Pattern, [ref]$expand) -and
         $expand.Current.ExpandCollapseState -ne [ExpandCollapseState]::Expanded) { throw 'collapsed' }
-    $section = $walker.GetParent($head)
+    $headingRoot = Get-HeadingRoot $head
+    $section = $walker.GetParent($headingRoot)
     if (!$section -or $section.Current.ControlType -ne [ControlType]::Group -or !$section.Current.IsEnabled) { throw 'section' }
     $toggles = @(Get-Cached $section $buttonCondition | Where-Object { $_.Cached.ClassName -cmatch $toggleClass })
     # The raw parent may be a layout group omitted by UIA's control view.
@@ -142,7 +158,7 @@ function Get-SidebarNodes($final = $false) {
         !$sidebar.Current.IsEnabled) { throw 'sidebar' }
 
     $lists = $section.FindAll([TreeScope]::Descendants, $listCondition)
-    $anchors = @($window, $sidebar, $section, $head) + @($lists | ForEach-Object { $_ })
+    $anchors = @($window, $sidebar, $section, $head, $headingRoot) + @($lists | ForEach-Object { $_ })
     if ($view.anchors) {
         if ($anchors.Count -ne $view.anchors.Count) { throw 'lists changed' }
         for ($i = 0; $i -lt $anchors.Count; $i++) {
@@ -174,7 +190,8 @@ function Get-SidebarNodes($final = $false) {
     # Class and control type can change during archive. Classify the last mounted tree.
     $nodes = @(Get-Cached $sidebar ([Condition]::TrueCondition))
     if (!(Find-Node $nodes $head ([ControlType]::Button)) -or
-        ![Automation]::Compare($walker.GetParent($head), $section) -or
+        ![Automation]::Compare((Get-HeadingRoot $head), $headingRoot) -or
+        ![Automation]::Compare($walker.GetParent($headingRoot), $section) -or
         ($section.Current.IsControlElement -and !(Find-Node $nodes $section ([ControlType]::Group)))) { throw 'view changed' }
     foreach ($proof in $proofs) {
         $row = Find-Node $nodes $proof.row $proof.row.Cached.ControlType
@@ -197,7 +214,7 @@ function Get-SidebarNodes($final = $false) {
             continue
         }
         if ($node.Cached.ClassName -cnotmatch $toggleClass) { continue }
-        $rawOwner = $walker.GetParent($node)
+        $rawOwner = $walker.GetParent((Get-HeadingRoot $node))
         $owner = $rawOwner
         # UIA can project a header through header-only layout groups. A layout
         # group containing its own list is already the section boundary.
@@ -439,7 +456,8 @@ function Assert-OpenList($list, $absence = $false) {
                   ($title -ceq 'Projects' -and $name -ceq 'Project chats'))) { throw 'foreign list name' }
         }
         $content = Get-LayoutBranch $list $nearest ([bool]$label)
-        $heading = Get-LayoutBranch $nearest.header $nearest
+        $headingNode = if ($nearest.folder) { $nearest.header } else { Get-HeadingRoot $nearest.header }
+        $heading = Get-LayoutBranch $headingNode $nearest
         if (!$content -or !$heading -or [Automation]::Compare($heading, $content)) { throw 'unverified list layout' }
         if ($nearest.projected) {
             if ($absence -and !$readable -and !$label) { throw 'unbound folder list' }
