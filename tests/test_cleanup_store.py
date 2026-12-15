@@ -607,7 +607,12 @@ class CleanupStoreTests(unittest.TestCase):
         self.assertEqual(self.rows(), {("local", self.sibling, str(self.workspace), "same title")})
 
     def test_run_waits_for_unowned_writer_marker_released_after_two_seconds(self):
-        release_after = 2.0
+        self._check_marker_release(2.0)
+
+    def test_run_waits_for_unowned_writer_marker_released_after_four_and_a_half_seconds(self):
+        self._check_marker_release(4.5)
+
+    def _check_marker_release(self, release_after):
         elapsed = 0.0
 
         def advance(seconds):
@@ -628,6 +633,25 @@ class CleanupStoreTests(unittest.TestCase):
         self.assertEqual(self.invoke("finish")["status"], "complete")
         self.cli.assert_called_once()
         self.command.assert_called_once()
+
+    def test_owner_appearing_during_marker_wait_stops_cleanup(self):
+        owner = {"status": "owner_reported", "pids": [1234]}
+        elapsed = 0.0
+
+        def advance(seconds):
+            nonlocal elapsed
+            self.assertLess(elapsed, 4.5, "cleanup kept waiting after the owner appeared")
+            elapsed += seconds
+            if elapsed >= 4.5:
+                self.owners.return_value = owner
+
+        with patch.multiple(store.time, monotonic=lambda: elapsed, sleep=advance):
+            outcome = self.start(lambda: self.lock.touch())
+        self.assertEqual(outcome["status"], "pending")
+        self.assertEqual(outcome["results"][self.root]["lock_owners"], owner)
+        self.cli.assert_not_called()
+        self.assertTrue(self.lock.exists())
+        self.assertTrue(self.paths[self.root].is_file())
 
     def test_persistent_unowned_writer_marker_reaches_pending_without_deleting(self):
         # Limit successful owner probes so a runaway polling loop fails the test.
