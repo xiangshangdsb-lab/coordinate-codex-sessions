@@ -30,6 +30,7 @@ class PeerRPCError(RuntimeError):
         super().__init__(message)
         self.completed_replies = completed_replies or {}
         self.failed_turns = failed_turns or {}
+        self.interrupted_turns = set()
         self.unverified_replies = unverified_replies or {}
 
 
@@ -895,6 +896,7 @@ class PeerRPC:
         requests = {}
         turns = {}
         permission_checks = {}
+        interrupted = set()
         pending_checks = {}
         grant = self.host_permissions
 
@@ -933,6 +935,10 @@ class PeerRPC:
                         check.retry_at = time.monotonic() + _ROLLOUT_PATH_POLL
                     if path and time.monotonic() < check.cutoff and self._check_rollout_permissions(key, path, check.cutoff):
                         permission_checks[key] = None
+                        if self.dispatch_event and not recovering:
+                            text = self._turn_text(key, self.finished_turns[key])
+                            if text.strip():
+                                self.dispatch_event(root, "verified", text)
                     elif time.monotonic() >= check.cutoff or recovering:
                         permission_checks[key] = f"Peer {root} turn {turn_id}: effective permissions could not be verified"
                 except PeerRPCError as error:
@@ -949,6 +955,8 @@ class PeerRPC:
                 if turn is None:
                     continue
                 if turn.get("status") != "completed":
+                    if turn.get("status") == "interrupted":
+                        interrupted.add(thread_id)
                     failed_turns[thread_id] = f"{_error_summary(turn.get('error'))} ({turn.get('status', 'unknown')})"
                     continue
                 output = self._turn_text(key, turn)
@@ -1017,6 +1025,7 @@ class PeerRPC:
                 exc.completed_replies.update(texts)
                 exc.unverified_replies.update(unverified)
                 exc.failed_turns.update(failed_turns)
+                exc.interrupted_turns.update(interrupted)
             if launched:
                 if disposable:
                     deadline = min(hard_deadline, time.monotonic() + reserve)
@@ -1041,8 +1050,10 @@ class PeerRPC:
         if failed:
             message = "Peer turns failed: " + ", ".join(failed)
             if failed_turns:
-                raise PeerRPCError(message, completed_replies=texts, failed_turns=failed_turns,
-                                   unverified_replies=unverified)
+                error = PeerRPCError(message, completed_replies=texts, failed_turns=failed_turns,
+                                     unverified_replies=unverified)
+                error.interrupted_turns.update(interrupted)
+                raise error
             raise MissingPeerAnswers(message, texts)
         return texts
 

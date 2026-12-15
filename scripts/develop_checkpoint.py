@@ -88,10 +88,13 @@ class Checkpoint:
         markers = batch['markers']
         sent = batch['sent']
 
-        def dispatch_event(root, stage, turn_id):
+        def dispatch_event(root, stage, value):
             # Absence means no write has been attempted. Null is the ambiguous
             # send/ack window and always requires a marker lookup.
-            sent[root] = turn_id if stage == 'started' else None
+            if stage == 'verified':
+                answers[root] = value
+            else:
+                sent[root] = value if stage == 'started' else None
             self._save()
 
         def replies():
@@ -104,7 +107,10 @@ class Checkpoint:
             return left
 
         def record_error(exc):
-            failed.update(exc.failed_turns)
+            # Interruptions still fail the current invocation. A later explicit
+            # resume must confirm the original marker and turn before resending.
+            failed.update((root, reason) for root, reason in exc.failed_turns.items()
+                          if root not in exc.interrupted_turns)
             for root in exc.unverified_replies:
                 failed.setdefault(root, 'Peer permissions were not verified')
             batch['errors'].append(str(exc))
