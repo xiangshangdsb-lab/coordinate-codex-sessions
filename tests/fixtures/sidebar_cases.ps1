@@ -73,6 +73,12 @@ function Attach-Actions($row) {
 }
 
 $expectations = [ordered]@{
+    'localized-folder-absent' = 'checked/0'
+    'localized-folder-target' = 'removed/1'
+    'localized-folder-other' = 'blocked/0'
+    'localized-folder-wrong-link' = 'blocked/0'
+    'localized-folder-closed' = 'blocked/0'
+    'localized-folder-empty' = 'blocked/0'
     'named-recents' = 'removed/1'
     'named-project' = 'removed/1'
     'named-conflict' = 'blocked/0'
@@ -463,6 +469,21 @@ $results = @(foreach ($caseName in $expectations.Keys) {
             'flat-project-disabled' { $button.IsEnabled = $false }
             'flat-project-menu' { $button.ClassName = 'sidebar-item' }
             'flat-project-unknown' { $null = [Node]::new($item, 'Text', 'Unknown', '') }
+        }
+    }
+    if ($caseName -like 'localized-folder-*') {
+        $area = Add-Section $sidebarRoot 'Projects' $null -RawSection
+        $item = [Node]::new($area.list, 'ListItem', '', '')
+        $folder = [Node]::new($item, 'Group', 'Demo [1]', 'group/cwd')
+        $toggle = [Node]::new($folder, 'Button', $folder.Name, 'sidebar-item group/folder-row')
+        $state = if ($caseName -eq 'localized-folder-closed') { 'Collapsed' } else { 'Expanded' }
+        Add-State $toggle $state
+        $prefix = if ($caseName -eq 'localized-folder-other') { 'Demo [2]' } else { $toggle.Name }
+        $nested = [Node]::new($folder, 'List', ($prefix + ' ' + (-join [char[]](0x4e2d,0x7684,0x804a,0x5929))), '')
+        if ($caseName -eq 'localized-folder-wrong-link') { $nested.LabeledBy = $recentSection.header }
+        if ($caseName -ne 'localized-folder-empty') { $null = Add-Row $nested 'Folder witness' }
+        if ($caseName -notin 'localized-folder-absent','localized-folder-empty') {
+            Attach-Actions (Add-Row $nested $entry.title)
         }
     }
     $reason = ''
