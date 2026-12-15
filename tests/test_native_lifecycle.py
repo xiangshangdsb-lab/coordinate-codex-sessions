@@ -71,6 +71,38 @@ class NativeLifecycle(unittest.TestCase):
                 self.assertEqual(agents[thread]["root"], self.root)
                 self.assertEqual(agents[thread]["status"], "completed")
 
+    def activity(self, child, kind, sender=None):
+        self.rpc.messages.put({"method": "item/completed", "params": {
+            "threadId": sender or self.root, "turnId": self.turn_id(sender or self.root),
+            "item": {"type": "subAgentActivity", "id": str(uuid4()), "kind": kind,
+                     "agentThreadId": child, "agentPath": "/root/math",
+                     "model": "gpt-6.3-astra", "reasoningEffort": "low"},
+        }})
+
+    def test_desktop_activity_and_empty_wait(self):
+        child, stranger = str(uuid4()), str(uuid4())
+        self.activity(child, "started")
+        self.activity(stranger, "started", sender=str(uuid4()))
+        self.activity(child, "completed")
+        self.rpc.messages.put({"method": "item/completed", "params": {
+            "threadId": self.root, "turnId": self.turn_id(self.root),
+            "item": {"id": "call_wait", "type": "collabAgentToolCall", "tool": "wait",
+                     "status": "completed", "senderThreadId": self.root,
+                     "receiverThreadIds": [], "agentsStates": {}},
+        }})
+        agents = self.run_root()
+        self.assertEqual(set(agents), {child})
+        self.assertEqual(agents[child]["root"], self.root)
+        self.assertEqual(agents[child]["status"], "completed")
+
+    def test_activity_notification_does_not_erase_failed_turn(self):
+        child = str(uuid4())
+        self.activity(child, "started")
+        self.rpc.messages.put({"method": "turn/completed", "params": {
+            "threadId": child, "turn": {"id": "failed-turn", "status": "failed", "items": []}}})
+        self.activity(child, "completed")
+        self.assertEqual(self.run_root()[child]["status"], "failed")
+
     def test_successful_wait_preserves_failed_agent_state(self):
         child = str(uuid4())
         self.collab(self.root, child)

@@ -104,6 +104,54 @@ class ResumeReviews(unittest.TestCase):
         pending.update(status='completed', output=self.approval)
         self.resume(0, [])
 
+    def test_repeated_resume_while_live_then_finished(self):
+        pending = self.interrupt()
+        pending['live'] = True
+        self.resume(1, [])
+        self.resume(1, [])
+        pending.update(status='completed', output=self.approval)
+        self.resume(0, [])
+        self.resume(0, [])
+
+    def test_history_failure_cannot_be_reissued_as_a_missing_review(self):
+        pending = self.interrupt()
+        pending.update(status='failed', error='genuine failure')
+        self.resume(1, [])
+        self.assertIn(self.pending, self.lookups)
+        self.resume(1, [])
+
+    def test_replacement_with_identical_contents_is_still_drift(self):
+        self.interrupt()
+        other = self.input.with_suffix('.replacement')
+        other.write_bytes(self.input.read_bytes())
+        other.replace(self.input)
+        self.resume(1, [])
+        self.assertFalse(self.lookups)
+
+    def test_missing_history_cannot_authorize_resend(self):
+        self.interrupt()
+        self.rpc.find_turn.side_effect = lambda *a, **kw: None
+        self.resume(1, [])
+        self.rpc.find_turn.assert_called()
+
+    def test_interruption_after_rejection_reopens_entire_changed_set(self):
+        self.interrupt()
+        self.history[self.done]['output'] = json.dumps({'approved': False, 'reason': 'Needs revision'})
+        self.history[self.pending].update(status='completed', output=self.approval)
+        author = self.roots[0]
+        author_reply = json.dumps({'outcome': 'edit', 'summary': 'revised', 'edits': [
+            {'path': 'a.txt', 'before': 'before', 'after': 'after'}]})
+
+        def revision(prompts, timeout, schema):
+            self.dispatches.append((schema, set(prompts)))
+            if schema == work.PROPOSAL:
+                self.assertIn('Needs revision', prompts[author])
+                return {author: author_reply}
+            return dict.fromkeys(prompts, self.approval)
+
+        self.rpc.run_turns.side_effect = revision
+        self.resume(0, [(work.PROPOSAL, {author}), (work.REVIEW, set(self.roots))])
+
     def test_changed_read_dependency_prevents_application(self):
         pending = self.interrupt()
         pending.pop('live')
