@@ -12,6 +12,14 @@ LEGACY_V1_PRESETS = {**PRESETS, "routine": PRESETS["standard"], "important": PRE
 V1_PRESETS = {level: ("gpt-6.3-astra", "ultra") for level in LEGACY_V1_PRESETS}
 
 
+def reject_misplaced_profile(record, location):
+    if isinstance(record, dict):
+        for key in ("model", "effort", "difficulty", "reasoning_effort", "model_reasoning_effort"):
+            if key in record:
+                field = "effort" if key.endswith("_effort") else key
+                raise ValueError(f"{location}.{key} is misplaced. Use {location}.profile.{field}")
+
+
 def options(value, *, presets=PRESETS):
     if not isinstance(value, dict) or set(value) - {"model", "effort", "difficulty"}:
         raise ValueError("A worker profile may specify model, effort and difficulty")

@@ -163,6 +163,9 @@ class Wave(unittest.TestCase):
             with self.subTest(point=point):
                 directory, args = self.interrupt_review(point)
                 reviews = work.load(directory / "reviews-1.json")
+                status = self.resume_offline([*args[:-1], "--status"], 0)
+                self.assertEqual(status["status"], "reviewed")
+                self.assertEqual(status["evidence"], reviews)
                 with patch.object(work, "install_one", wraps=work.install_one) as install:
                     for _ in range(2):
                         result = self.resume_offline(args, 0)

@@ -83,6 +83,48 @@ class ResearchMemberTests(unittest.TestCase):
                 self.assertNotIn("Compare rail times", title)
                 self.assertNotIn("Compare bus times", title)
 
+    def test_v1_rejects_misplaced_or_empty_profile_options_before_rpc(self):
+        values = {"model": "gpt-6.3-astra", "effort": "low", "difficulty": "routine",
+                  "reasoning_effort": "low", "model_reasoning_effort": "low"}
+        cases = [(scope, key) for scope in ("plan", "peer") for key in values]
+        for scope, key in cases + [("cli", "model"), ("cli", "effort")]:
+            with self.subTest(scope=scope, key=key), tempfile.TemporaryDirectory() as tmp:
+                plan = self.make_plan(Path(tmp))
+                path = Path(tmp) / "input.json"
+                args = ["--plan", str(path), "--runs-root", tmp]
+                if scope == "cli":
+                    args.extend(["--" + key, ""])
+                else:
+                    target = plan if scope == "plan" else plan["peers"][1]
+                    target[key] = values[key]
+                auto.write_json(path, plan)
+                with patch("peer_rpc.PeerRPC", side_effect=AssertionError("unexpected RPC")) as rpc:
+                    code, result = auto.main(args, team_members=True)
+                    self.assertNotEqual(code, 0)
+                    self.assertIn(key if scope == "cli" else "profile", result["message"])
+                    rpc.assert_not_called()
+                if scope != "cli":
+                    location = "plan" if scope == "plan" else "plan.peers[1]"
+                    self.assertIn(f"{location}.{key}", result["message"])
+                    field = "effort" if key.endswith("_effort") else key
+                    self.assertIn(f"{location}.profile.{field}", result["message"])
+
+    def test_research_profile_checks_preserve_metadata_and_non_v1_plans(self):
+        for team_members in (True, False):
+            with self.subTest(team_members=team_members), tempfile.TemporaryDirectory() as tmp:
+                plan = self.make_plan(Path(tmp))
+                plan["metadata"] = {"model": "legacy"}
+                plan["peers"][0]["metadata"] = {"effort": "legacy"}
+                if not team_members:
+                    plan["model"] = "legacy"
+                    plan["peers"][0]["effort"] = "legacy"
+                path = Path(tmp) / "input.json"
+                auto.write_json(path, plan)
+                with patch.object(auto, "execute") as run:
+                    run.return_value = {"status": "blocked", "goal": plan["goal"]}
+                    auto.main(["--plan", str(path), "--runs-root", tmp], team_members=team_members)
+                    run.assert_called_once()
+
     def test_v1_goal_and_plan_accept_group_and_peer_difficulties(self):
         group = {"difficulty": "important"}
         profiles = [{"difficulty": "routine"}, {"difficulty": "important", "effort": "low"}]

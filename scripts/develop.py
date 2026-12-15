@@ -17,7 +17,7 @@ from peer_files import bind_workspace
 from peer_interaction import pending_requests
 from peer_rpc import MissingPeerAnswers, PeerRPC, PeerRPCError
 from review_context import REVIEW_INSTRUCTIONS, ReviewBatch
-from worker_models import V1_PRESETS, options
+from worker_models import V1_PRESETS, options, reject_misplaced_profile
 
 
 def obj(properties):
@@ -35,6 +35,7 @@ REVIEW = obj({"approved": {"type": "boolean"}, "reason": TEXT})
 def parse_plan(data):
     if not isinstance(data, dict):
         raise ValueError("Expected a plan JSON object")
+    reject_misplaced_profile(data, "plan")
     goal = nonempty(data.get("goal"), "goal")
     tasks = data.get("tasks")
     if not isinstance(tasks, list) or not 2 <= len(tasks) <= 8:
@@ -44,6 +45,7 @@ def parse_plan(data):
         if not isinstance(task, dict):
             raise ValueError("Each task must be a JSON object")
         label = identifier(task.get("id"), "task id")
+        reject_misplaced_profile(task, f"task {label}")
         if label.casefold() in seen_ids:
             raise ValueError(f"Duplicate task: {label}")
         seen_ids.add(label.casefold())
@@ -403,7 +405,8 @@ def run(args, root, directory, result):
         write_json(directory / "progress.json", result)
         deadline = time.monotonic() + args.timeout
         profile = dict(plan["profile"])
-        profile.update({k: getattr(args, k) for k in ("model", "effort", "difficulty") if getattr(args, k, None)})
+        profile.update({k: getattr(args, k) for k in ("model", "effort", "difficulty") if getattr(args, k, None) is not None})
+        profile = options(profile, presets=V1_PRESETS)
         with PeerRPC(root, codex=args.codex, worker_profile=profile, deadline=deadline,
                      team_members=True, workspace=workspace, inherit_permissions=True, register_v1_roots=True,
                      interaction_dir=directory / "interactions") as rpc:
@@ -416,18 +419,19 @@ def run(args, root, directory, result):
                 requests = getattr(rpc, "approval_requests", {})
                 if isinstance(requests, dict) and requests:
                     result["interactive_server_requests"] = dict(requests)
-        result["changed_files"] = [{"path": rel, "before_sha256": sha(before[rel]), "after_sha256": sha(data)}
-                                   for rel, data in updated.items()]
+            result["changed_files"] = [{"path": rel, "before_sha256": sha(before[rel]), "after_sha256": sha(data)}
+                                       for rel, data in updated.items()]
+            write_json(directory / "progress.json", result)
+            journal = {"phase": "reviewed", "attempted": 0, "workspace": str(root),
+                       "candidate_sha256": review_snapshot(before, updated)["candidate_sha256"],
+                       "review_sha256": result["review_sha256"],
+                       "workspace_identity": workspace.root, "bindings": bindings,
+                       "baseline": {rel: sha(data) for rel, data in before.items()},
+                       "changes": [{"path": rel, "before": encode(before[rel]), "after": encode(data),
+                                    "nonce": uuid4().hex} for rel, data in updated.items()]}
+            write_json(journal_path, journal)
         result["status"] = "reviewed"
         write_json(directory / "progress.json", result)
-        journal = {"phase": "reviewed", "attempted": 0, "workspace": str(root),
-                   "candidate_sha256": review_snapshot(before, updated)["candidate_sha256"],
-                   "review_sha256": result["review_sha256"],
-                   "workspace_identity": workspace.root, "bindings": bindings,
-                   "baseline": {rel: sha(data) for rel, data in before.items()},
-                   "changes": [{"path": rel, "before": encode(before[rel]), "after": encode(data),
-                                "nonce": uuid4().hex} for rel, data in updated.items()]}
-        write_json(journal_path, journal)
     settle(root, directory, journal)
     result.update(status="applied", verification="The coordinating chat must run the requested project checks")
 
@@ -461,6 +465,12 @@ def main(argv=None):
             if receipt.get("workspace") != str(root):
                 raise ValueError("Run directory is bound to a different workspace")
             if not path.is_file():
+                journal_path = directory / "transaction.json"
+                if receipt.get("status") == "working" and receipt.get("review_sha256") and journal_path.is_file():
+                    journal = load(journal_path)
+                    if journal.get("phase") == "reviewed" and journal.get("workspace") == str(root):
+                        check_approvals(directory, journal)
+                        receipt["status"] = "reviewed"
                 receipt["requests"] = pending_requests(directory / "interactions")
             print(json.dumps(receipt, ensure_ascii=False), flush=True)
             return 1 if receipt.get("status") == "failed" else 0

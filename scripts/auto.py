@@ -15,7 +15,7 @@ import time
 from auto_run import AutoRunError, MAX_ROUTES, approved_disposition, decode_peer_json, diagnostic_text, route_disposition
 from peer_interaction import pending_requests
 from peer_rpc import MissingPeerAnswers, PeerRPCError
-from worker_models import LEGACY_V1_PRESETS, PRESETS, V1_PRESETS, options
+from worker_models import LEGACY_V1_PRESETS, PRESETS, V1_PRESETS, options, reject_misplaced_profile
 
 V1_PROFILE_VERSION = 2
 
@@ -526,7 +526,8 @@ def main(argv=None, *, team_members=False, interaction_dir=None, host_mode=None)
             if host_mode is not None and request.get("team_members") is True:
                 request["host_mode"] = host_mode
         else:
-            profile = {k: getattr(args, k) for k in ("model", "effort", "difficulty") if getattr(args, k)}
+            profile = {k: getattr(args, k) for k in ("model", "effort", "difficulty")
+                       if getattr(args, k) is not None and (team_members or getattr(args, k))}
             if args.plan:
                 if args.plan == "-":
                     raw = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
@@ -534,6 +535,11 @@ def main(argv=None, *, team_members=False, interaction_dir=None, host_mode=None)
                 else:
                     path = Path(args.plan).resolve(strict=True)
                     raw, base = load(path), path.parent
+                if team_members:
+                    reject_misplaced_profile(raw, "plan")
+                    if isinstance(raw, dict) and isinstance(raw.get("peers"), list):
+                        for index, peer in enumerate(raw["peers"]):
+                            reject_misplaced_profile(peer, f"plan.peers[{index}]")
                 plan = normalize(raw, base, presets=presets)
                 profile = {**options(raw.get("profile", {}), presets=presets), **profile}
                 request = {"format": 1, "plan": plan, "cwd": plan["cwd"]}
