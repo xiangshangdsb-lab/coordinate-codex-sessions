@@ -421,6 +421,7 @@ def run(args, root, directory, result):
                     result["interactive_server_requests"] = dict(requests)
             result["changed_files"] = [{"path": rel, "before_sha256": sha(before[rel]), "after_sha256": sha(data)}
                                        for rel, data in updated.items()]
+            # Save working progress and the reviewed journal before RPC shutdown can interrupt recovery.
             write_json(directory / "progress.json", result)
             journal = {"phase": "reviewed", "attempted": 0, "workspace": str(root),
                        "candidate_sha256": review_snapshot(before, updated)["candidate_sha256"],
@@ -466,11 +467,16 @@ def main(argv=None):
                 raise ValueError("Run directory is bound to a different workspace")
             if not path.is_file():
                 journal_path = directory / "transaction.json"
-                if receipt.get("status") == "working" and receipt.get("review_sha256") and journal_path.is_file():
-                    journal = load(journal_path)
-                    if journal.get("phase") == "reviewed" and journal.get("workspace") == str(root):
-                        check_approvals(directory, journal)
-                        receipt["status"] = "reviewed"
+                if receipt.get("status") in ("working", "reviewed") and receipt.get("review_sha256"):
+                    receipt["status"] = "working"
+                    if journal_path.is_file():
+                        journal = load(journal_path)
+                        if not isinstance(journal, dict):
+                            raise ValueError("Expected a transaction object")
+                        phase = journal.get("phase")
+                        if journal.get("workspace") == str(root) and phase in ("reviewed", "applying", "committed"):
+                            check_approvals(directory, journal)
+                            receipt.update(status="reviewed", transaction_phase=phase)
                 receipt["requests"] = pending_requests(directory / "interactions")
             print(json.dumps(receipt, ensure_ascii=False), flush=True)
             return 1 if receipt.get("status") == "failed" else 0

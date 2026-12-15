@@ -158,6 +158,53 @@ class Wave(unittest.TestCase):
             self.assertEqual(work.main(args), expected, output.getvalue())
         return json.loads(output.getvalue())
 
+    def readonly_status(self, args, expected=0):
+        def snapshot():
+            return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in Path(self.tmp.name).rglob("*")
+                    if p.is_file()}
+
+        before = snapshot()
+        receipt = self.resume_offline([*args[:-1], "--status"], expected)
+        self.assertEqual(snapshot(), before)
+        return receipt
+
+    def test_resume_after_review_and_install_interrupts(self):
+        directory, args = self.interrupt_review("exit")
+        reviews = work.load(directory / "reviews-1.json")
+
+        def check_status(phase):
+            self.assertEqual(work.load(directory / "transaction.json")["phase"], phase)
+            receipt = self.readonly_status(args)
+            self.assertEqual(receipt["status"], "reviewed")
+            self.assertEqual(receipt["transaction_phase"], phase)
+            self.assertEqual(receipt["evidence"], reviews)
+
+        def interrupt(root, rel, *rest):
+            if rel == "new.txt":
+                raise KeyboardInterrupt
+            fs.install_one(root, rel, *rest)
+
+        check_status("reviewed")
+        with patch.object(work, "install_one", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.resume_offline(args, 0)
+        self.assertEqual(self.a.read_bytes(), b"approved")
+        self.assertFalse(self.b.exists())
+        check_status("applying")
+        with patch.object(work, "install_one", wraps=work.install_one) as install:
+            result = self.resume_offline(args, 0)
+            self.assertEqual([c.args[1] for c in install.call_args_list], ["new.txt"])
+        self.assertEqual(result["evidence"], reviews)
+        self.assertEqual(self.a.read_bytes(), b"approved")
+        self.assertEqual(self.b.read_bytes(), b"new")
+        self.assertEqual(self.readonly_status(args)["status"], "applied")
+
+    def test_status_rejects_non_object_transaction(self):
+        directory, args = self.interrupt_review("exit")
+        (directory / "transaction.json").write_bytes(b"[]")
+        receipt = self.readonly_status(args, 1)
+        self.assertEqual(receipt["status"], "failed")
+        self.assertTrue(receipt["error"])
+
     def test_resume_after_review_interrupt(self):
         for point in ("exit", "progress"):
             with self.subTest(point=point):
