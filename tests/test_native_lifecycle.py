@@ -103,6 +103,33 @@ class NativeLifecycle(unittest.TestCase):
         self.activity(child, "completed")
         self.assertEqual(self.run_root()[child]["status"], "failed")
 
+    def test_desktop_interruption_is_not_success(self):
+        child = str(uuid4())
+        self.activity(child, "started")
+        self.activity(child, "interrupted")
+        self.activity(child, "completed")
+        self.assertEqual(self.run_root()[child]["status"], "interrupted")
+
+    def test_followup_cannot_settle_from_a_previous_turn(self):
+        child = str(uuid4())
+        self.activity(child, "started")
+        self.activity(child, "completed")
+        self.activity(child, "interacted")
+        with patch.object(self.rpc, "_request", return_value={
+                "data": [{"status": "completed", "id": "old", "items": []}] }):
+            self.assertEqual(self.run_root()[child]["status"], "pending")
+
+    def test_late_child_turn_is_collected_after_root(self):
+        child = str(uuid4())
+        self.activity(child, "started")
+        self.finish(self.root, "root answer")
+        self.finish(child, "late answer")
+        with patch.object(self.rpc, "_send"):
+            result = self.rpc.run_turns({self.root: "Review"}, timeout=5)
+        self.assertEqual(result, {self.root: "root answer"})
+        agents = json.loads((self.directory / "native-agents.json").read_text())["agents"]
+        self.assertEqual(agents[child]["status"], "completed")
+
     def test_successful_wait_preserves_failed_agent_state(self):
         child = str(uuid4())
         self.collab(self.root, child)
