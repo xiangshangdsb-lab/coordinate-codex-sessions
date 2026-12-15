@@ -430,7 +430,11 @@ function Assert-OpenList($list, $absence = $false) {
             if (![Automation]::Compare($label, $nearest.header)) { throw 'foreign list label' }
         } elseif (![string]::IsNullOrWhiteSpace($name) -and $name -cne $nearest.header.Current.Name) {
             $title = $nearest.header.Current.Name
-            if ($nearest.projected -or $nearest.folder -or
+            if ($nearest.folder) {
+                # Desktop localizes a folder's chat list as "<project> <suffix>".
+                $suffix = ' ' + (-join [char[]](0x4e2d,0x7684,0x804a,0x5929))
+                if ([string]::IsNullOrWhiteSpace($title) -or !$name.Equals($title + $suffix)) { throw 'foreign folder name' }
+            } elseif ($nearest.projected -or
                 !(($title -ceq 'Recents' -and $name -ceq 'Recent chats') -or
                   ($title -ceq 'Projects' -and $name -ceq 'Project chats'))) { throw 'foreign list name' }
         }
