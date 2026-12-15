@@ -1,4 +1,5 @@
 """Model policy and transport checks shared by both editions."""
+from io import StringIO
 import json
 from pathlib import Path
 import sys
@@ -8,7 +9,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from auto import normalize
-from develop import parse_plan as development_plan
+from develop import main as development_main, parse_plan as development_plan
 from dsh_work import parse_plan
 from peer_rpc import PeerRPC, PeerRPCError
 from worker_models import resolve
@@ -48,6 +49,31 @@ class WorkerModels(unittest.TestCase):
         self.assertEqual(plan["tasks"][0]["profile"], important)
         with self.assertRaisesRegex(ValueError, "difficulty"):
             parse_plan(data)
+
+    def test_v1_cli_rejects_misplaced_or_empty_profile_options_before_rpc(self):
+        values = {"model": "gpt-6.3-astra", "effort": "low",
+                  "difficulty": "routine", "reasoning_effort": "low"}
+        cases = [(scope, key) for scope in ("plan", "task") for key in values]
+        for scope, key in cases + [("cli", "model"), ("cli", "effort")]:
+            with self.subTest(scope=scope, key=key), TemporaryDirectory() as tmp:
+                root = Path(tmp) / "src"
+                root.mkdir()
+                plan = {"goal": "fix", "tasks": [
+                    {"id": name, "goal": name, "files": [name + ".py"]} for name in ("a", "b")
+                ]}
+                args = ["--workspace", str(root), "--run-dir", str(Path(tmp) / "run"), "--plan", "-"]
+                if scope == "cli":
+                    args.extend(["--" + key, ""])
+                else:
+                    target = plan if scope == "plan" else plan["tasks"][0]
+                    target[key] = values[key]
+                with patch("sys.stdin", StringIO(json.dumps(plan))), patch("sys.stdout", StringIO()) as out, \
+                        patch("develop.PeerRPC", side_effect=AssertionError("unexpected RPC")) as rpc:
+                    self.assertNotEqual(development_main(args), 0)
+                rpc.assert_not_called()
+                receipt = json.loads(out.getvalue())
+                self.assertEqual(receipt["status"], "failed")
+                self.assertIn(key if scope == "cli" else "profile", receipt["error"].lower())
 
     def test_reject_unavailable_profile_before_opening_thread(self):
         rpc = PeerRPC.__new__(PeerRPC)

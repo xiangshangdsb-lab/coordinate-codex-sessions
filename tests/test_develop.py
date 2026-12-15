@@ -114,6 +114,96 @@ class Wave(unittest.TestCase):
     def settle(self, j):
         return work.settle(self.root, self.run, j)
 
+    def interrupt_review(self, point):
+        directory = self.run / point
+        args = ["--workspace", str(self.root), "--run-dir", str(directory)]
+        (self.root / "input.txt").write_bytes(b"input")
+        self.plan["tasks"][0]["read_files"] = ["input.txt"]
+        write = work.write_json
+
+        def interrupt_progress(path, data):
+            if point == "progress" and path.name == "progress.json" and data.get("status") == "reviewed":
+                raise KeyboardInterrupt
+            write(path, data)
+
+        def proposal(path, before, after):
+            return json.dumps({"outcome": "edit", "summary": path,
+                               "edits": [{"path": path, "before": before, "after": after}]})
+
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(self.plan))), \
+                patch.object(work, "write_json", side_effect=interrupt_progress), \
+                patch.object(work, "PeerRPC") as transport:
+            context = transport.return_value
+            rpc = context.__enter__.return_value
+            rpc.profiles = {}
+            rpc.start_root.side_effect = ["first", "second"]
+            rpc.run_turns.side_effect = [
+                {"first": proposal("a.txt", "before", "approved"), "second": proposal("new.txt", "", "new")},
+                dict.fromkeys(("first", "second"), '{"approved":true,"reason":"Verified"}'),
+            ]
+            if point != "progress":
+                context.__exit__.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                work.main([*args, "--plan", "-"])
+            context.__exit__.assert_called_once_with(None, None, None)
+        reviews = work.load(directory / "reviews-1.json")
+        self.assertEqual({k: v["approved"] for k, v in reviews.items()}, {"a": True, "b": True})
+        self.assertEqual(self.a.read_bytes(), b"before")
+        self.assertFalse(self.b.exists())
+        return directory, [*args, "--resume"]
+
+    def resume_offline(self, args, expected):
+        with patch.object(work, "PeerRPC", side_effect=AssertionError("unexpected RPC")), \
+                redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(work.main(args), expected, output.getvalue())
+        return json.loads(output.getvalue())
+
+    def test_resume_after_review_interrupt(self):
+        for point in ("exit", "progress"):
+            with self.subTest(point=point):
+                directory, args = self.interrupt_review(point)
+                reviews = work.load(directory / "reviews-1.json")
+                with patch.object(work, "install_one", wraps=work.install_one) as install:
+                    for _ in range(2):
+                        result = self.resume_offline(args, 0)
+                        self.assertEqual(install.call_count, 2)
+                        self.assertEqual(self.a.read_bytes(), b"approved")
+                        self.assertEqual(self.b.read_bytes(), b"new")
+                        self.assertEqual(result["evidence"], reviews)
+                        self.assertEqual({w["task"]: (w["thread_id"], w["reviewer_thread_id"])
+                                          for w in result["workers"]},
+                                         {"a": ("first", "second"), "b": ("second", "first")})
+                        self.assertCountEqual(result["changed_files"], [
+                            {"path": "a.txt", "before_sha256": fs.sha(b"before"), "after_sha256": fs.sha(b"approved")},
+                            {"path": "new.txt", "before_sha256": fs.sha(None), "after_sha256": fs.sha(b"new")},
+                        ])
+                self.a.write_bytes(b"before")
+                self.b.unlink()
+
+    def test_reject_changed_inputs_after_review_interrupt(self):
+        for point, error in (("replace", r"identity|a\.txt"), ("dependency", r"input\.txt"),
+                             ("proposal", r"proposal|review .*match|candidate .*match")):
+            with self.subTest(point=point):
+                directory, args = self.interrupt_review(point)
+                if point == "replace":
+                    self.a.rename(self.root / "saved.txt")
+                    self.a.write_bytes(b"before")
+                elif point == "dependency":
+                    (self.root / "input.txt").write_bytes(b"changed")
+                else:
+                    path = directory / "proposals-1.json"
+                    proposals = work.load(path)
+                    proposals["a"]["edits"][0]["after"] = "tampered"
+                    work.write_json(path, proposals)
+                identity = self.a.stat()
+                result = self.resume_offline(args, 1)
+                self.assertTrue(os.path.samestat(identity, self.a.stat()))
+                self.assertEqual(self.a.read_bytes(), b"before")
+                self.assertFalse(self.b.exists())
+                if point == "dependency":
+                    self.assertEqual((self.root / "input.txt").read_bytes(), b"changed")
+                self.assertRegex(result["error"].lower(), error)
+
     def reviewed_wave(self):
         directory = self.run / "reviewed"
         tasks = [*self.plan["tasks"], {"id": "check", "role": "check", "goal": "verify", "files": []}]
