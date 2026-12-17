@@ -198,3 +198,103 @@ class DesktopPinHandoff(unittest.TestCase):
         c.cli.assert_not_called()
         self.assertTrue(c.paths[c.root].is_file())
         self.assertFalse((c.run_dir / f"delete-{c.root}.json").exists())
+
+    def test_new_sqlite_pin_while_decoding_wal_snapshot_stops_dispatch(self):
+        c = self.case
+        self.make_preferences()
+        with desktop.fixtures.database(self.path) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        decode = json.loads
+        observed = []
+        armed = []
+
+        def prepare():
+            self.original_list = json.dumps([c.sibling])
+            with desktop.fixtures.database(self.path) as db:
+                db.execute("UPDATE settings SET value=?", (self.original_list,))
+
+        def arm(paths):
+            if (c.run_dir / f"delete-{c.root}.json").exists():
+                armed.append(True)
+            return {"status": "no_owner_reported", "pids": []}
+
+        def decode_at_commit(value, *args, **kwargs):
+            if armed and not observed and value == self.original_list:
+                with desktop.fixtures.database(self.path) as db:
+                    db.execute("UPDATE settings SET value=?", (json.dumps([c.root]),))
+                observed.append(True)
+            return decode(value, *args, **kwargs)
+
+        c.owners.side_effect = arm
+        with patch.object(json, "loads", side_effect=decode_at_commit):
+            code, result = self.ui.start(prepare=prepare)
+        self.assertEqual(observed, [True])
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        c.cli.assert_not_called()
+        self.assertTrue(c.paths[c.root].is_file())
+
+    def test_last_preference_read_cannot_hide_new_source_activity(self):
+        self.make_preferences()
+        c = self.case
+        store = desktop.fixtures.store
+        check = store.check_preference_pins
+        changed = []
+        armed = []
+
+        def last_owner(paths):
+            if (c.run_dir / f"delete-{c.root}.json").exists():
+                armed.append(True)
+            return {"status": "no_owner_reported", "pids": []}
+
+        def update_after_pin_check(*args, **kwargs):
+            check(*args, **kwargs)
+            if armed and not changed:
+                with desktop.fixtures.database(c.state) as db:
+                    db.execute("UPDATE threads SET name='new work' WHERE id=?", (c.root,))
+                changed.append(True)
+
+        c.owners.side_effect = last_owner
+        with patch.object(store, "check_preference_pins", side_effect=update_after_pin_check):
+            code, result = self.ui.start()
+        self.assertEqual(changed, [True])
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        c.cli.assert_not_called()
+        self.assertTrue(c.paths[c.root].is_file())
+
+    def test_missing_start_record_must_not_let_a_replacement_rebind(self):
+        self.make_preferences()
+        c = self.case
+        store = desktop.fixtures.store
+        save = store._save
+        swapped = []
+
+        def swap(path, value):
+            save(path, value)
+            if path.name == "session-store.json" and not swapped:
+                (c.run_dir / "run.json").rename(c.run_dir / "original.json")
+                self.path.rename(self.path.with_suffix(".original"))
+                self.make_preferences()
+                swapped.append(True)
+
+        with patch.object(store, "_save", side_effect=swap):
+            code, result = self.ui.start()
+        self.assertEqual(swapped, [True])
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        c.cli.assert_not_called()
+        self.assertTrue(c.paths[c.root].is_file())
+
+    def test_account_only_pin_list_is_not_global_clearance(self):
+        self.make_preferences()
+        c = self.case
+
+        def prepare():
+            with desktop.fixtures.database(c.state) as db:
+                db.execute("ALTER TABLE threads RENAME COLUMN is_pinned TO unknown_flag")
+            (c.home / ".codex-global-state.json").unlink()
+            with desktop.fixtures.database(self.path) as db:
+                db.execute("UPDATE settings SET scope='other-account'")
+
+        code, result = self.ui.start(prepare=prepare)
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        c.cli.assert_not_called()
+        self.assertTrue(c.paths[c.root].is_file())
