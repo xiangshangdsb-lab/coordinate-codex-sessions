@@ -6,8 +6,8 @@
 
 | 正式版 | Release 附件 | 仓库副本 | SHA-256 |
 | --- | --- | --- | --- |
-| [Codex Team v1.6.4](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.6.4) | [codex-team.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.4/codex-team.zip) | [28 个文件](dist/v1.6.4/codex-team.zip) | `eacafe2af8e4677679e95da4f9ca0c6140aefe6920bde0d589bcb4b9a1a73467` |
-| [DSH-Codex Task v2.2.14](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.2.14) | [dsh-codex-task.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.14/dsh-codex-task.zip) | [44 个文件](dist/v2.2.14/dsh-codex-task.zip) | `a7708aa17a0c74a613e7fe411b39041c644d69715a4c3bd86f68bd0a8fc6dd4a` |
+| [Codex Team v1.6.4](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.6.4) | [codex-team.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.4/codex-team.zip) | [28 个文件](dist/v1.6.4/codex-team.zip) | `83f50160898607f407d9c4b46ac613361648e797aa119665ae6630e1e2272aa0` |
+| [DSH-Codex Task v2.2.14](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.2.14) | [dsh-codex-task.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.14/dsh-codex-task.zip) | [44 个文件](dist/v2.2.14/dsh-codex-task.zip) | `92c469bbddd419ef63f0d127fe38e0a1840c7dc930c050bd82ae42b00d5c8fb2` |
 
 #### 修复内容
 
@@ -15,6 +15,7 @@
 - 客户端保存新值时可能把内存中的旧列表一起写回。再次收尾时，程序会核对之前已清除条目的摘要。摘要绑定客户端进程和启动时间、账号、目录、数据库文件、字段、会话 ID 及适用的描述原值。回写复查没有会话删除、归档和派工权限。
 - 实际置顶、活动源、恢复的日志、附属记录、写锁、其他账号或远端同号冲突都会阻止处理。更新前后分别复查，事务内核对旧值和变更行数，提交后重新连接。原业务退出码优先。新的 `metadata` 回执分别统计本轮移除和已验证的旧值回写。
 - 本机私有目录 `$CODEX_HOME/.codex-team-test-history` 保存不可直接还原为原文的摘要及一个空的互斥文件。程序不保存明文测试 ID、描述或账号到该目录。权限异常、凭据损坏或来源不明时停止操作。程序只在收尾时运行，最后一次检查后客户端仍可能更新缓存。[运行条件与回执](references/test-cleanup.md#历史引用和客户端回写)
+- Windows 的进程令牌可能指定管理员组为新文件的默认所有者。初次 GitHub Windows 检查发现旧判断过严。现在只在令牌默认所有者也匹配时接受这一所有者，仍要求受保护的目录权限，拒绝额外的可写账号。
 - V2 同步共用的两个模块、安装清单和文档。DSH 派工不进入 V1 桌面测试清理流程。两版的模型策略、思考强度、工具权限、独立互审及原生委派策略保持不变。
 
 #### Windows 实机验证
@@ -25,11 +26,12 @@
 | 客户端回写 | 对新建的测试聊天临时置顶，再解除测试置顶并完成归档。实际观察到客户端写回已清除的旧值。仅处理当前批次的初版方案无法覆盖这一情况，随后补充了跨批次的字段摘要与复查。 |
 | 置顶保护与续接 | 由两个独立会话实现套票计费和退款分摊并交叉复核，16,725 项核算通过。置顶时保留该会话，使用原回执继续时只补删剩余的一条。该次收尾核实本轮 4 处历史引用及旧批次写回的 22 处引用。当前置顶顺序保持不变。 |
 | 正常自动收尾 | 在正常的双组员验收中，先确认两条测试标题均出现在“最近”。安装版自动处理两条新迁移引用和 25 条旧迁移引用，连续 3 次刷新均未见目标，程序退出码为 0。 |
-| 更新后的最终候选 | 独立复验了异日恢复的日志、旧式 UUID、归档子目录和链接边界。安装版在下一组测试中移除 2 条本轮迁移引用和 27 条写回引用。重复 `finish` 时，删除、归档及两类元数据变更均为 0，原封存、业务回执和摘要文件的哈希保持不变。 |
+| 日志保护复验 | 独立复验了异日恢复的日志、旧式 UUID、归档子目录和链接边界。安装版在下一组测试中移除 2 条本轮迁移引用和 27 条写回引用。重复 `finish` 时，删除、归档及两类元数据变更均为 0，原封存、业务回执和摘要文件的哈希保持不变。 |
+| Windows 所有者兼容修复后 | 一次测试的额外界面观察脚本在同步期间退出 1，保留失败码，程序完成了该批次的后台、侧栏和历史清理。改用只读观察的新批次已先看到两个目标。16,725 项业务核算通过，安装版一次收尾自动清除本轮 2 条、写回 31 条迁移引用，连续 3 次刷新通过，退出码为 0。 |
 
-初次清理后再执行置顶和归档，可能反复触发相同回写。上表各次观察的计数有重叠，不能相加当作会话数。两轮累计复查 38 个测试 ID，在活动和归档日志、会话历史、队列、桌面目录、当前置顶和上述历史字段中均无匹配。客户端同步后又独立刷新 3 次，均未在“最近”及已加载的侧栏中发现目标。窗口切回用于触发同步并观察列表，正式收尾程序不抢焦点或重启客户端。
+初次清理后再执行置顶和归档，可能反复触发相同回写。上表各次观察的计数有重叠，不能相加当作会话数。本次与此前的实测累计复查 42 个测试 ID，在活动和归档日志、会话历史、队列、桌面目录、当前置顶和上述历史字段中均无匹配。客户端同步后又独立刷新 3 次，均未在“最近”及已加载的侧栏中发现目标。窗口切回用于触发同步并观察列表，正式收尾程序不抢焦点或重启客户端。
 
-新增 50 项离线用例，覆盖事务回滚、换账号和换库、跨批次回写、非目标内容保护、锁与恢复路径。Windows Python 3.8 和 3.11 各通过 575 项，另 5 项仅适用 Linux 或 POSIX。Ubuntu 通过 577 项，另 3 项仅适用 Windows。合并核对 580 个用例 ID，均有通过记录。两端各通过 9 项 Node 测试。独立 DSH ZIP 的 Python 子集合并覆盖 101 项，两端各通过 9 项 Node 测试。两版均检查首次安装、从 v1.6.3 或 v2.2.13 升级、重装和用户修改保护。
+新增 54 项离线用例，覆盖事务回滚、换账号和换库、跨批次回写、非目标内容保护、锁与恢复路径。Windows Python 3.8 和 3.11 各通过 579 项，另 5 项仅适用 Linux 或 POSIX。Ubuntu 通过 581 项，另 3 项仅适用 Windows。合并核对 584 个用例 ID，均有通过记录。两端各通过 9 项 Node 测试。独立 DSH ZIP 的 Python 子集合并覆盖 101 项，两端各通过 9 项 Node 测试。两版均检查首次安装、从 v1.6.3 或 v2.2.13 升级、重装和用户修改保护。
 
 实机验收用 `gpt-6.3-astra / low`。旧记录的专项处理仅覆盖有历史证据和明确授权的测试 ID。公开安装包没有按任意 UUID 清缓存的命令。未重测 DSH Desktop 登录派工及最终答复，未模拟断电。
 
