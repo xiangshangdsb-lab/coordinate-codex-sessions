@@ -1,0 +1,211 @@
+"""Scoped evidence for late Desktop metadata writeback."""
+import json
+import os
+import re
+import stat
+from contextlib import contextmanager
+from datetime import datetime
+from hashlib import sha256
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from uuid import UUID
+
+from test_session_store import _file, _read_db, _unique_fields
+
+
+def _check(ok):
+    if not ok:
+        raise ValueError("Unsafe or changed Desktop replay evidence")
+
+
+def _digest(value):
+    return sha256(json.dumps(value, separators=(',', ':')).encode('ascii')).hexdigest()
+
+
+def _private_windows(path):
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    api = c.WinDLL('advapi32', use_last_error=True)
+    kernel = c.WinDLL('kernel32', use_last_error=True)
+    size = w.DWORD()
+    token = w.HANDLE()
+    sid, sddl = w.LPWSTR(), w.LPWSTR()
+    _check(api.OpenProcessToken(w.HANDLE(-1), 8, c.byref(token)))
+    try:
+        api.GetTokenInformation(token, 1, None, 0, c.byref(size))
+        user = c.create_string_buffer(size.value)
+        _check(api.GetTokenInformation(token, 1, user, size, c.byref(size)))
+        _check(api.ConvertSidToStringSidW(c.c_void_p.from_buffer(user), c.byref(sid)))
+        # OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+        api.GetFileSecurityW(str(path), 5, None, 0, c.byref(size))
+        descriptor = c.create_string_buffer(size.value)
+        _check(api.GetFileSecurityW(str(path), 5, descriptor, size, c.byref(size)))
+        _check(api.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor, 1, 5, c.byref(sddl), None))
+        owner, sep, acl = sddl.value.partition('D:')
+        _check(sep and owner == 'O:' + sid.value)
+        flags, first, rules = acl.partition('(')
+        _check(first and re.fullmatch('(?:P|AI|AR)*', flags))
+        for rule in rules.split('('):
+            parts = rule.rstrip(')').split(';')
+            _check(len(parts) == 6 and parts[0] == 'A' and
+                   parts[5] in (sid.value, 'OW', 'SY', 'BA'))
+    finally:
+        kernel.CloseHandle(token)
+        kernel.LocalFree(sid)
+        kernel.LocalFree(sddl)
+
+
+def _stamp(path, directory=False):
+    try:
+        s = path.lstat()
+    except FileNotFoundError:
+        return None
+    _check(not getattr(s, 'st_file_attributes', 0) & 0x400 and s.st_ino)
+    if directory:
+        _check(stat.S_ISDIR(s.st_mode))
+        stamp = (s.st_dev, s.st_ino)
+    else:
+        _check(stat.S_ISREG(s.st_mode) and s.st_nlink == 1)
+        stamp = (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)
+    if os.name == 'nt':
+        _private_windows(path)
+    else:
+        _check(s.st_uid == os.getuid() and not s.st_mode & 0o077)
+    return stamp
+
+
+class _Cache:
+    def __init__(self, path, scope, guard):
+        self.path, self.scope, self.guard = path, scope, guard
+        self.entries = set()
+        self.saved = _stamp(path)
+        if self.saved:
+            data = json.loads(path.read_bytes(), object_pairs_hook=_unique_fields)
+            self.check()
+            _check(isinstance(data, dict) and set(data) == {'scope', 'entries', 'checksum'})
+            entries = data['entries']
+            _check(isinstance(entries, list) and all(isinstance(x, str) and
+                   re.fullmatch('[0-9a-f]{64}', x) for x in [data['scope'], *entries]))
+            _check(data['checksum'] == _digest([data['scope'], entries]))
+            if data['scope'] == scope:
+                self.entries.update(entries)
+
+    def check(self):
+        self.guard()
+        _check(_stamp(self.path) == self.saved)
+
+    def matches(self, kind, uid, value):
+        hit = _digest([self.scope, kind, uid, value]) in self.entries
+        if hit:
+            self.check()
+        return hit
+
+    def remember(self, entries):
+        added = set()
+        for kind, uid, value in entries:
+            _check(str(UUID(uid)) == uid)
+            _check((kind == 'descriptions' and isinstance(value, str)) or
+                   (kind in ('project_assignments', 'migrated_pins') and value is None))
+            added.add(_digest([self.scope, kind, uid, value]))
+        if not added:
+            return
+        self.check()
+        fields = sorted(self.entries | added)
+        data = dict(scope=self.scope, entries=fields, checksum=_digest([self.scope, fields]))
+        with NamedTemporaryFile(dir=self.path.parent, delete=False) as out:
+            temp = Path(out.name)
+            original = _stamp(temp)[:2]
+            try:
+                out.write(json.dumps(data).encode('ascii'))
+                out.flush()
+                os.fsync(out.fileno())
+                out.close()
+                ready = _stamp(temp)
+                _check(ready[:2] == original)
+                self.check()
+                os.replace(temp, self.path)
+                self.saved = ready
+                self.check()
+                self.entries.update(added)
+            finally:
+                out.close()
+                if (_stamp(temp) or ())[:2] == original:
+                    temp.unlink()
+
+
+@contextmanager
+def replay_cache(home, identity, owner, instance, private_mkdir):
+    _check(len(identity) == 2 and all(type(n) is int and n >= 0 for n in identity)
+           and identity[1] and re.fullmatch('[0-9a-f]{64}', owner)
+           and re.fullmatch('[1-9][0-9]*/[1-9][0-9]*', instance))
+    folder = home / '.codex-team-test-history'
+    if _stamp(folder, True) is None:
+        private_mkdir(folder)
+    root = _stamp(folder, True)
+    _check(root)
+    scope = _digest(['desktop-replay-v1', str(home.resolve(strict=True)), root, identity, owner, instance])
+    lock = folder / 'history.lock'
+    with os.fdopen(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as stream:
+        token = _stamp(lock)
+        _check(token and token[:2] == (os.fstat(stream.fileno()).st_dev, os.fstat(stream.fileno()).st_ino))
+
+        def guard():
+            _check(_stamp(folder, True) == root and _stamp(lock) == token)
+
+        try:
+            guard()
+            cache = _Cache(folder / 'history.json', scope, guard)
+            yield cache
+            cache.check()
+        finally:
+            stream.close()
+            guard()
+            lock.unlink()
+
+
+def verify_replay_sources(home, ids):
+    wanted = set(ids)
+    if not wanted:
+        return
+    live = (home / 'sessions').resolve()
+    folders = {live, (home / 'archived_sessions').resolve(), home / 'thread-writer-locks'}
+    for uid in wanted:
+        key = UUID(uid)
+        _check(str(key) == uid)
+        if key.version == 7:
+            stamp = (key.int >> 80) / 1000
+            for date in (datetime.fromtimestamp(stamp), datetime.utcfromtimestamp(stamp)):
+                folder = live
+                for part in date.strftime('%Y/%m/%d').split('/'):
+                    folder = folder / part
+                    _check(folder.resolve() == folder)
+                folders.add(folder)
+    for folder in folders:
+        try:
+            with os.scandir(folder) as files:
+                for item in files:
+                    name = item.name.lower()
+                    if name.endswith(('.jsonl', '.lock')):
+                        _check(not any(uid in name for uid in wanted))
+        except FileNotFoundError:
+            continue
+
+    for path in (home / 'state_5.sqlite', home / 'sqlite' / 'codex.db', home / 'sqlite' / 'codex-dev.db'):
+        if path.name == 'codex-dev.db' and _file(path) is None:
+            continue
+        with _read_db(path) as db:
+            tables = {row[0].lower() for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if path.name == 'state_5.sqlite':
+                _check('thread_spawn_edges' in tables)
+            for table in tables:
+                table = table.replace('"', '""')
+                columns = {row[1].lower() for row in db.execute(f'PRAGMA table_info("{table}")')}
+                fields = {name for name in columns if re.fullmatch(r'(?:\w+_)?(?:thread|session)_id', name)}
+                if table == 'thread_spawn_edges':
+                    _check({'parent_thread_id', 'child_thread_id'} <= fields)
+                if fields:
+                    where = ' OR '.join(f'"{field}" COLLATE NOCASE=?1' for field in fields)
+                    for uid in wanted:
+                        _check(not db.execute(f'SELECT 1 FROM "{table}" WHERE {where} LIMIT 1', (uid,)).fetchone())

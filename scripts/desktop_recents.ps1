@@ -24,6 +24,22 @@ function Get-Window {
         ![string]::Equals((Get-Process -Id $info.ProcessId).Path, $exe, 'OrdinalIgnoreCase')) { throw 'window' }
     $window = [AutomationElement]::FromHandle([IntPtr]$info.NativeWindowHandle)
     if (![Automation]::Compare($window, $windows[0])) { throw 'window changed' }
+    if ($RefreshOnly) {
+        $client = Get-Process -Id $info.ProcessId -ErrorAction Stop
+        $started = $client.StartTime.ToFileTimeUtc()
+        if ($started -le 0 -or $client.HasExited -or
+            ![string]::Equals($client.Path, $exe, 'OrdinalIgnoreCase') -or
+            $window.Current.ProcessId -ne $client.Id -or
+            $window.Current.NativeWindowHandle -ne $info.NativeWindowHandle) { throw 'client changed' }
+        $identity = $client.Id.ToString([Globalization.CultureInfo]::InvariantCulture) + '/' +
+            $started.ToString([Globalization.CultureInfo]::InvariantCulture)
+        if ($view.instance -and ($view.instance -cne $identity -or
+            ![Automation]::Compare($view.originalWindow, $window))) { throw 'client changed' }
+        if (!$view.instance) {
+            $view.instance = $identity
+            $view.originalWindow = $window
+        }
+    }
     $window
 }
 
@@ -737,7 +753,9 @@ try {
         if ($RefreshOnly) { $refreshed = $true }
     }
     if ($RefreshOnly) {
-        $reply = @{refreshed=$refreshed; remaining=$remaining}
+        if (!$view.instance) { throw 'missing client' }
+        $null = Get-Window
+        $reply = @{refreshed=$refreshed; remaining=$remaining; instance=$view.instance}
     } else {
         $reply = @{removed=$removed; remaining=$remaining}
         if ($retryable.Count) { $reply.retryable = $retryable }

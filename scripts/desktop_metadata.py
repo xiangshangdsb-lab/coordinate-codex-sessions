@@ -89,14 +89,13 @@ def _serialize(raw, data):
     raise MetadataHold('Unrecognized Desktop history encoding')
 
 
-def _filter(data, kind, current, local, targets):
+def _filter(data, kind, current, local, select):
     _require(isinstance(data, dict))
     if kind == 'descriptions':
         _require(all(isinstance(value, str) for value in data.values()))
         for key in data:
             _uuid(key)
-        hits = targets.intersection(data)
-        _require(current or not hits, 'Description conflicts with another account')
+        hits = [key for key, value in data.items() if select(kind, key, value, current)]
         for key in hits:
             del data[key]
         return len(hits)
@@ -112,7 +111,7 @@ def _filter(data, kind, current, local, targets):
         _require(isinstance(ids, list) and all(isinstance(item, str) for item in ids))
         for item in ids:
             _uuid(item)
-        keep = [item for item in ids if item not in targets]
+        keep = [item for item in ids if not select(kind, item, None, current and host == local)]
         if len(keep) != len(ids):
             _require(current and host == local, 'History conflicts with another host or account')
             count += len(ids) - len(keep)
@@ -120,7 +119,7 @@ def _filter(data, kind, current, local, targets):
     return count
 
 
-def _plan(db, home, owner, targets):
+def _plan(db, home, owner, targets, cache, prior):
     account, fingerprint = _account(db)
     _require(owner == fingerprint, 'Missing or changed Desktop account binding')
     if account is None:
@@ -130,7 +129,20 @@ def _plan(db, home, owner, targets):
     _require(not db.execute("SELECT 1 FROM sqlite_master AS m, pragma_foreign_key_list(m.name) AS f "
                             "WHERE m.type='table' AND lower(f.[table])='settings'").fetchone())
     updates = []
+    entries = []
+    foreign = set()
+    pins = []
     membership = False
+
+    def select(kind, uid, value, local):
+        if not local:
+            foreign.add(uid)
+            return False
+        if uid in targets or (cache is not None and cache.matches(kind, uid, value) is True):
+            entries.append((kind, uid, value))
+            return True
+        return False
+
     # Limit the read to the three supported history fields and active pins.
     query = """SELECT scope,key,value FROM main.settings
                WHERE key COLLATE NOCASE IN ('pinned-thread-ids','app-server-pinned-thread-order-v1')
@@ -139,7 +151,7 @@ def _plan(db, home, owner, targets):
     for scope, key, raw in db.execute(query, (_PROJECT + '*', _PINS + '*', _ATOMS + '*')):
         _require(all(isinstance(v, str) for v in (scope, key, raw)))
         if key.lower() in ('pinned-thread-ids', 'app-server-pinned-thread-order-v1'):
-            _check_list(_load(raw), targets)
+            pins.append(_load(raw))
             membership |= scope == 'global' and key == 'pinned-thread-ids'
             continue
         if scope == 'global' and key.startswith(_PROJECT):
@@ -152,16 +164,25 @@ def _plan(db, home, owner, targets):
             continue
         _require(re.fullmatch('[a-f0-9]{64}', suffix))
         data = _load(raw)
-        count = _filter(data, kind, suffix == account, 'local:' + str(home), targets)
+        count = _filter(data, kind, suffix == account, 'local:' + str(home), select)
         if count:
             options = _serialize(raw, _load(raw))
             updates.append((kind, count, json.dumps(data, **options), scope, key, raw))
     _require(membership, 'No verified global pin membership')
-    return updates
+    # Keep checking the original candidates even after their local fields disappear.
+    protected = targets.union(prior, (uid for _, uid, _ in entries))
+    _require(foreign.isdisjoint(protected), 'History conflicts with another host or account')
+    for ids in pins:
+        _check_list(ids, protected)
+    return updates, entries
 
 
-def prune_metadata(home, targets, *, identity, owner, verify):
+def prune_metadata(home, targets, *, identity, owner, verify, cache=None, verify_replay=None):
     removed = dict(project_assignments=0, migrated_pins=0, descriptions=0)
+    replayed = removed.copy()
+    prior = frozenset()
+    if cache is not None:
+        _require(identity is not None and owner is not None and callable(verify_replay))
     if identity is not None:
         _require(isinstance(identity, list) and len(identity) == 2
                  and all(type(part) is int for part in identity))
@@ -169,6 +190,8 @@ def prune_metadata(home, targets, *, identity, owner, verify):
 
     def guard():
         _require(verify() is not False, 'Deletion evidence changed')
+        if prior:
+            _require(verify_replay(prior) is not False, 'Desktop replay evidence changed')
         _identity(home, identity)
 
     def inspect():
@@ -179,7 +202,7 @@ def prune_metadata(home, targets, *, identity, owner, verify):
         with closing(_connect(home, identity, 'ro')) as db:
             db.execute('BEGIN')
             version = db.execute('PRAGMA data_version').fetchone()[0]
-            plan = _plan(db, home, owner, targets)
+            plan = _plan(db, home, owner, targets, cache, prior)
             db.rollback()
             _require(version == db.execute('PRAGMA data_version').fetchone()[0],
                      'Concurrent Desktop settings change')
@@ -187,7 +210,11 @@ def prune_metadata(home, targets, *, identity, owner, verify):
             return plan
 
     plan = inspect()
-    if plan:
+    if plan is not None and plan[0]:
+        updates, entries = plan
+        prior = frozenset(uid for _, uid, _ in entries if uid not in targets)
+        if prior:
+            guard()
         # A first-observed database identity alone never grants write access.
         _require(owner is not None)
         with closing(_connect(home, identity, 'rw')) as db, db:
@@ -195,13 +222,23 @@ def prune_metadata(home, targets, *, identity, owner, verify):
             db.execute('PRAGMA foreign_keys=ON')
             db.execute('BEGIN IMMEDIATE')
             guard()
-            _require(_plan(db, home, owner, targets) == plan, 'Desktop history changed before update')
-            for kind, count, new, scope, key, old in plan:
+            _require(_plan(db, home, owner, targets, cache, prior) == plan,
+                     'Desktop history changed before update')
+            for kind, count, new, scope, key, old in updates:
                 cursor = db.execute('UPDATE settings SET value=? WHERE scope=? AND key=? AND value=?',
                                     (new, scope, key, old))
                 _require(cursor.rowcount == 1, 'Concurrent Desktop history update')
-                removed[kind] += count
-            _require(db.total_changes == len(plan))
+            _require(db.total_changes == len(updates))
             guard()
-        _require(inspect() == [], 'Desktop history returned after commit')
-    return dict(status='not_applicable' if plan is None else 'checked', removed=removed)
+        _require(inspect() == ([], []), 'Desktop history returned after commit')
+        current = []
+        for kind, uid, value in entries:
+            if uid in targets:
+                removed[kind] += 1
+                current.append((kind, uid, value))
+            else:
+                replayed[kind] += 1
+        if cache is not None and current:
+            cache.remember(current)
+    return dict(status='not_applicable' if plan is None else 'checked', removed=removed,
+                replayed=replayed)

@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import subprocess
@@ -390,6 +391,14 @@ def _record_sidebar_reply(report, titles, reply, *, refresh):
     if isinstance(reply, dict) and reply.get("scope") == "recents":
         keys.add("scope")
         report["scope"] = "recents"
+    if refresh and isinstance(reply, dict) and "instance" in reply:
+        keys.add("instance")
+        value = reply["instance"]
+        if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,9}/[1-9][0-9]{0,18}", value):
+            raise ValueError("Invalid Desktop instance")
+        pid, started = map(int, value.split("/"))
+        if pid > 2147483647 or started > 2650467743999999999:
+            raise ValueError("Invalid Desktop instance")
     if not refresh and isinstance(reply, dict) and "retryable" in reply:
         keys.add("retryable")
     if (not isinstance(reply, dict) or reply.keys() != keys
@@ -509,8 +518,27 @@ def _check_recents(directory, run, seal, cleanup, result):
                 raise ValueError("Missing or revoked deletion intent")
         check_binding()
 
+    def verify_replay(ids):
+        from desktop_replay import verify_replay_sources
+
+        historical = frozenset(_uuid(uid) for uid in ids)
+        if not historical:
+            return
+        check_binding()
+        blocked = set(run["protected"]) | set(_protected_threads(home, run["coordinator"]))
+        if historical.intersection(targets) or historical.intersection(blocked):
+            raise ValueError("Protected or current thread in Desktop history")
+        # Historical conflicts must never revoke current deletion receipts or trigger repairs.
+        _verify_sidebar_absence(home, historical, identities, lambda returned: None)
+        verify_replay_sources(home, historical)
+        check_binding()
+        if historical.intersection(_protected_threads(home, run["coordinator"])):
+            raise ValueError("Protected thread in Desktop history")
+
+    instance = None
+
     def observe(batch, *, refresh):
-        nonlocal retried
+        nonlocal retried, instance
         helper = _refresh_sidebar if refresh else _sidebar
         while True:
             if refresh:
@@ -526,7 +554,13 @@ def _check_recents(directory, run, seal, cleanup, result):
                 report["stable_checks"] = 0
                 time.sleep(0.2)
                 validate(allow_repair=True)
-        return _record_sidebar_reply(report, batch, reply, refresh=refresh)
+        recorded = _record_sidebar_reply(report, batch, reply, refresh=refresh)
+        if refresh:
+            observed = reply.get("instance")
+            if report["refreshes"] > 1 and observed != instance:
+                raise ValueError("Desktop instance changed between refreshes")
+            instance = observed
+        return recorded
 
     def archive(selected):
         # A second click can race the first row's removal. Give each target
@@ -580,9 +614,19 @@ def _check_recents(directory, run, seal, cleanup, result):
                         if "desktop_pin_identity" not in run:
                             if owner is not None or identity != snapshot.get("desktop_pin_identity"):
                                 raise ValueError("Missing startup database binding")
-                        result["metadata"] = prune_metadata(
-                            home, tuple(targets), identity=identity,
-                            owner=owner, verify=verify_metadata)
+                        with ExitStack() as stack:
+                            options = {}
+                            if instance is not None and owner is not None and identity is not None:
+                                from desktop_replay import replay_cache
+
+                                check_binding()
+                                check_pin_identity(run, identity)
+                                cache = stack.enter_context(replay_cache(
+                                    home, identity, owner, instance, _private_mkdir))
+                                options = {"cache": cache, "verify_replay": verify_replay}
+                            result["metadata"] = prune_metadata(
+                                home, tuple(targets), identity=identity,
+                                owner=owner, verify=verify_metadata, **options)
                     except (Exception, KeyboardInterrupt) as exc:
                         # Never expose private settings, SQL or descriptions in the receipt.
                         reason = f"Desktop metadata verification failed ({type(exc).__name__})"
