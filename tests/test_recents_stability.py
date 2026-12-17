@@ -194,3 +194,58 @@ class RecentsStability(unittest.TestCase):
         self.check_calls(1, 2)
         self.assertEqual(report["reappeared"], [self.c.root])
         self.assertEqual(report["remaining"], [self.c.root])
+
+    def test_remote_uuid_racing_local_repair_is_detected_before_delete(self):
+        self.race_during_repair(copied=False)
+
+    def test_copied_marker_racing_local_repair_is_detected_before_delete(self):
+        self.race_during_repair(copied=True)
+
+    def race_during_repair(self, *, copied):
+        store = desktop.fixtures.store
+        real_repair = store._repair_catalog
+        other = []
+
+        def inject(*args, **kwargs):
+            # A second connection commits in the gap before BEGIN IMMEDIATE.
+            if self.ui.refresh.called and not other:
+                key = self.c.sibling if copied else self.c.root
+                self.c.add_catalog(key, host="remote", title=self.ui.title if copied else "remote")
+                other.append(key)
+            return real_repair(*args, **kwargs)
+
+        def observe(titles):
+            self.c.add_catalog(self.c.root, title=self.ui.title)
+            return {"refreshed": True, "remaining": [self.c.root]}
+
+        self.ui.refresh.side_effect = observe
+        with patch.object(store, "_repair_catalog", side_effect=inject):
+            self.rejected()
+        self.assertEqual(other, [self.c.sibling if copied else self.c.root])
+        self.assertIn(("local", self.c.root, str(self.c.workspace), self.ui.title), self.c.rows())
+        self.assertIn(("remote", other[0], str(self.c.workspace), self.ui.title if copied else "remote"),
+                      self.c.rows())
+
+    def test_catalog_reinserted_between_backend_and_first_scan(self):
+        backend = desktop.launcher.clean_registered
+
+        def reinsert(*args, **kwargs):
+            done = backend(*args, **kwargs)
+            self.c.add_catalog(self.c.root, title=self.ui.title)
+            return done
+
+        with patch.object(desktop.launcher, "clean_registered", side_effect=reinsert) as clean:
+            outcome = self.ui.start()
+        clean.assert_called_once()
+        self.check_calls(3, 1)
+        report = self.receipt(outcome, "checked", 3, 3)
+        self.assertEqual(report["catalog_repairs"], [self.c.root])
+        self.assertEqual(self.c.rows(), {("local", self.c.sibling, str(self.c.workspace), "same title")})
+
+    def test_failed_refresh_is_not_counted_as_verified(self):
+        good = {"refreshed": True, "remaining": []}
+        self.ui.refresh.side_effect = [good, desktop.launcher.subprocess.CalledProcessError(1, "helper"),
+                                       good, good, good]
+        outcome = self.ui.start()
+        self.check_calls(5, 1)
+        self.receipt(outcome, "checked", 4, 3)
