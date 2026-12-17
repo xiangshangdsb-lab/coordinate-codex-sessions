@@ -766,7 +766,7 @@ def _delete_leaf(state, home, workspace, thread_id, tree, results, intent, *, ve
 
 
 def clean_registered(home: Path, workspace: Path, roots: list[str], started: float,
-                     ended: float, directory: Path, *, cli_only=False) -> dict:
+                     ended: float, directory: Path, *, cli_only=False, desktop=False) -> dict:
     """Clean a sealed run and return exact per-target status plus an argv for retry."""
     results = {root: {'status': 'pending'} for root in roots}
     response = {'status': 'pending', 'results': results}
@@ -850,6 +850,7 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                 _save(store, saved)
         if catalog_error:
             raise catalog_error
+        marker_timeout, marker_limit = (18.0, 38) if desktop and not cli_only else (6.0, 14)
         marker_deadline = None
         marker_retries = 0
 
@@ -857,9 +858,9 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
             nonlocal marker_deadline, marker_retries
             now = time.monotonic()
             if marker_deadline is None:
-                marker_deadline = now + 6.0
+                marker_deadline = now + marker_timeout
             remaining = marker_deadline - now
-            if remaining <= 0 or marker_retries >= 14:
+            if remaining <= 0 or marker_retries >= marker_limit:
                 return False
             time.sleep(min(0.125 * 2 ** marker_retries, 0.5, remaining))
             marker_retries += 1

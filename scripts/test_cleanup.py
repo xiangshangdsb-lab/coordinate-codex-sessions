@@ -426,6 +426,8 @@ def _finish(directory, run):
             if blocked.intersection(roots):
                 raise ValueError("Protected coordinator lineage overlaps the sealed root list")
             options = {"cli_only": True} if "cli_home_identity" in run else {}
+            if _desktop_run(run):
+                options["desktop"] = True
             cleanup = clean_registered(home, workspace, roots, run["started"], seal["ended"], directory, **options)
             if not isinstance(cleanup, dict) or cleanup.get("status") not in ("complete", "pending"):
                 raise ValueError("Cleanup did not return a verification status")
