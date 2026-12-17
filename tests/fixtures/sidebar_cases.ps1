@@ -72,6 +72,7 @@ function Attach-Actions($row) {
     $archiveCounter.DetachOnInvoke = $row.Parent
 }
 
+$RefreshOnly = $false
 $expectations = [ordered]@{
     'heading-text-recent-absent' = 'checked/0'
     'heading-text-recent-target' = 'removed/1'
@@ -540,6 +541,62 @@ $results = @(foreach ($caseName in $expectations.Keys) {
     $actual = "$outcome/$($archiveCounter.Calls)"
     [pscustomobject]@{ case = $caseName; expected = $expectations[$caseName]; actual = $actual;
         pass = $actual -ceq $expectations[$caseName]; reason = $reason }
+})
+$results += @(foreach ($scenario in 'late-target','still-mounted','closed','empty','absent') {
+    $RefreshOnly = $true
+    $refreshed = $false
+    $entry = @{ id = $id; tag = "[CT:$id]"; title = "[CT:$id] Synthetic target"; short = $null }
+    $entries = @($entry)
+    $targets = @{$id = $entry}
+    $removed = @()
+    $remaining = @()
+    $archiveCounter = [FakePattern]::new()
+    $fixtureWindow = [Node]::new($null, 'Window', 'Fixture', '')
+    $sidebarRoot = [Node]::new($fixtureWindow, 'Group', '', 'sidebar-foreground')
+    $section = Add-Section $sidebarRoot 'Recents' 'Expanded'
+    $null = Add-Row $section.list 'Recent witness'
+    $toggle = $section.header.Patterns['expand']
+    $toggle.Owner = $section.owner
+    $toggle.ListNode = $section.list
+    $toggle.KeepMounted = $scenario -eq 'still-mounted'
+    if ($scenario -eq 'closed') {
+        $toggle.ExpandCollapseState = 'Collapsed'
+        $null = $section.owner.Children.Remove($section.list)
+        $section.list.Parent = $null
+    }
+    if ($scenario -in 'late-target','empty') {
+        $toggle.Replacement = [Node]::new($null, 'List', '', '')
+        if ($scenario -eq 'late-target') {
+            $null = Add-Row $toggle.Replacement 'Recent witness'
+            Attach-Actions (Add-Row $toggle.Replacement $entry.title)
+        }
+    }
+    $reason = ''
+    $status = 'returned'
+    try { . $batch } catch {
+        $reason = $_.Exception.Message
+        $status = if ($_.TargetObject -is [string] -and $_.FullyQualifiedErrorId -ceq $reason) {
+            'blocked'
+        } else { 'harness-error' }
+    }
+    $pass = $status -ne 'harness-error' -and !$archiveCounter.Calls -and !$removed.Count
+    if ($scenario -eq 'closed') {
+        $pass = $pass -and !$toggle.Collapses -and !$toggle.Expands -and
+            $toggle.ExpandCollapseState -eq 'Collapsed' -and !$section.list.Parent
+    } else {
+        $pass = $pass -and $toggle.Collapses -eq 1 -and $toggle.Expands -eq 1 -and
+            $toggle.ExpandCollapseState -eq 'Expanded' -and $toggle.ListNode.Parent -eq $section.owner -and
+            $section.owner.Children.Contains($toggle.ListNode)
+    }
+    if ($scenario -in 'late-target','absent') {
+        $pass = $pass -and $status -eq 'returned' -and $refreshed -is [bool] -and $refreshed
+        if ($scenario -eq 'late-target') {
+            $pass = $pass -and $remaining.Count -eq 1 -and $remaining[0] -ceq $id
+        } else { $pass = $pass -and !$remaining.Count }
+    } else { $pass = $pass -and !$refreshed }
+    [pscustomobject]@{ case = "refresh-$scenario"; pass = $pass; reason = $reason
+        status = $status; refreshed = $refreshed; remaining = $remaining; removed = $removed
+        collapse = $toggle.Collapses; expand = $toggle.Expands; archive = $archiveCounter.Calls }
 })
 $failures = @($results | Where-Object { !$_.pass })
 $results | ConvertTo-Json -Depth 4 -Compress

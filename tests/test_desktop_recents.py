@@ -29,6 +29,9 @@ class DesktopRecents(unittest.TestCase):
         self.sidebar = self.stack.enter_context(patch.object(launcher, "_sidebar", create=True))
         self.sidebar.return_value = {"removed": [], "remaining": []}
 
+        self.refresh = self.stack.enter_context(patch.object(launcher, "_refresh_sidebar", create=True))
+        self.refresh.return_value = {"refreshed": True, "remaining": []}
+
     def start(self, *, tagged=True, pinned=False, prepare=None):
         c = self.case
 

@@ -29,6 +29,26 @@ public class FakePattern {
     public string Value = "";
     public int Calls;
     public Node DetachOnInvoke;
+    public Node Owner, ListNode, Replacement;
+    public bool KeepMounted;
+    public int Collapses, Expands;
+    public void Collapse() {
+        Collapses++;
+        ExpandCollapseState = ExpandCollapseState.Collapsed;
+        if (!KeepMounted) {
+            Owner.Children.Remove(ListNode);
+            ListNode.Parent = null;
+        }
+    }
+    public void Expand() {
+        Expands++;
+        ExpandCollapseState = ExpandCollapseState.Expanded;
+        if (ListNode.Parent == null) {
+            ListNode = Replacement ?? ListNode;
+            ListNode.Parent = Owner;
+            Owner.Children.Add(ListNode);
+        }
+    }
     public void Invoke() {
         Calls++;
         if (DetachOnInvoke != null) {

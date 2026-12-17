@@ -1,0 +1,127 @@
+"""Offline Desktop refresh observations after sealed cleanup."""
+
+import json
+import unittest
+from unittest.mock import call, patch
+
+import test_desktop_recents as desktop
+
+
+class RecentsStability(unittest.TestCase):
+    def setUp(self):
+        self.ui = desktop.DesktopRecents()
+        self.addCleanup(self.ui.doCleanups)
+        self.ui.setUp()
+        self.c = self.ui.case
+        self.ui.stack.enter_context(patch.object(desktop.launcher.time, "sleep"))
+        self.events = []
+        self.ui.sidebar.side_effect = self.sidebar
+        self.ui.refresh.side_effect = self.refresh
+        self.visible = set()
+
+    def sidebar(self, titles):
+        self.events.append("sidebar")
+        return {"removed": [self.c.root] if self.ui.sidebar.call_count > 1 else [], "remaining": []}
+
+    def refresh(self, titles):
+        self.events.append("refresh")
+        n = self.ui.refresh.call_count
+        if n > 6:
+            raise RuntimeError("refresh limit exceeded")
+        return {"refreshed": True, "remaining": [self.c.root] if n in self.visible else []}
+
+    def check_calls(self, observations, actions):
+        expected = call({self.c.root: self.ui.title})
+        self.assertEqual(self.ui.refresh.call_args_list, [expected] * observations)
+        self.assertEqual(self.ui.sidebar.call_args_list, [expected] * actions)
+        self.c.command.assert_called_once()
+        self.c.cli.assert_called_once()
+        self.assertTrue(self.c.paths[self.c.sibling].is_file())
+
+    def receipt(self, outcome, status, observations, stable):
+        code, result = outcome
+        report = result["recents"]
+        self.assertEqual((code, result["cleanup"]["status"], report["status"]),
+                         (int(status == "pending"), "complete", status), report)
+        for key, value in (("refreshes", observations), ("stable_checks", stable)):
+            self.assertIs(type(report.get(key)), int, report)
+            self.assertEqual(report[key], value)
+        return report
+
+    def test_second_refresh_reappearance_restarts_three_clear_checks(self):
+        self.visible = {2}
+        outcome = self.ui.start()
+        self.check_calls(5, 2)
+        self.assertEqual(self.events, ["sidebar", "refresh", "refresh", "sidebar"] + ["refresh"] * 3)
+        report = self.receipt(outcome, "checked", 5, 3)
+        self.assertEqual(report["reappeared"], [self.c.root])
+        self.assertEqual(report["removed"], [self.c.root])
+        self.assertEqual(report["remaining"], [])
+        self.visible.clear()
+        for _ in range(2):
+            self.ui.refresh.reset_mock()
+            self.ui.sidebar.reset_mock()
+            self.receipt(self.ui.invoke("finish"), "checked", 3, 3)
+            self.check_calls(3, 1)
+
+    def test_persistent_reappearance_exhausts_six_refreshes(self):
+        self.visible = set(range(1, 7))
+        outcome = self.ui.start()
+        self.assertEqual(self.ui.refresh.call_count, 6)
+        self.assertIn(self.ui.sidebar.call_count, (6, 7))
+        self.check_calls(6, self.ui.sidebar.call_count)
+        self.assertEqual(self.events[:12], ["sidebar", "refresh"] * 6)
+        report = self.receipt(outcome, "pending", 6, 0)
+        self.assertEqual(report["reappeared"], [self.c.root])
+        self.assertEqual(report["removed"], [self.c.root])
+
+    def rejected(self):
+        _, result = self.ui.start()
+        self.check_calls(1, 1)
+        self.assertEqual(result["cleanup"]["status"], "complete")
+        self.assertIn(result["recents"]["status"], ("pending", "unverified"))
+
+    def test_refresh_exception(self):
+        self.ui.refresh.side_effect = OSError("offline refresh failed")
+        self.rejected()
+
+    def test_missing_refresh_proof(self):
+        self.ui.refresh.side_effect = lambda titles: {"remaining": []}
+        self.rejected()
+
+    def test_negative_refresh_proof(self):
+        self.ui.refresh.side_effect = lambda titles: {"refreshed": False, "remaining": []}
+        self.rejected()
+
+    def test_foreign_id(self):
+        self.ui.refresh.side_effect = lambda titles: {"refreshed": True, "remaining": [self.c.sibling]}
+        self.rejected()
+
+    def test_remote_copy_before_repair(self):
+        def observe(titles):
+            self.c.add_catalog(self.c.root, host="remote", title=self.ui.title)
+            return {"refreshed": True, "remaining": [self.c.root]}
+
+        self.ui.refresh.side_effect = observe
+        self.rejected()
+        self.assertIn(("remote", self.c.root, str(self.c.workspace), self.ui.title), self.c.rows())
+
+    def test_seal_changed_before_repair(self):
+        path = self.c.run_dir / "seal.json"
+
+        def observe(titles):
+            seal = json.loads(path.read_text(encoding="utf-8"))
+            seal["roots"] = [self.c.sibling]
+            path.write_text(json.dumps(seal), encoding="utf-8")
+            return {"refreshed": True, "remaining": [self.c.root]}
+
+        self.ui.refresh.side_effect = observe
+        self.rejected()
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["roots"], [self.c.sibling])
+
+    def test_initial_remaining_stays_pending_without_refresh(self):
+        self.ui.sidebar.side_effect = lambda titles: {"removed": [], "remaining": [self.c.root]}
+        report = self.receipt(self.ui.start(), "pending", 0, 0)
+        self.check_calls(0, 1)
+        self.assertEqual(report["remaining"], [self.c.root])
+        self.assertEqual(report["reappeared"], [])
