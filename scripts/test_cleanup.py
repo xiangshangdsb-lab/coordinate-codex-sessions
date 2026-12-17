@@ -348,7 +348,8 @@ def _check_recents(directory, run, seal, cleanup):
     roots = seal.get("roots")
     if cleanup["status"] != "complete" or not roots:
         return _recents_report("unverified")
-    try:
+
+    def verified_targets():
         path = directory / "session-store.json"
         if path.resolve(strict=True) != path:
             raise ValueError("Linked cleanup snapshot")
@@ -367,7 +368,8 @@ def _check_recents(directory, run, seal, cleanup):
                     or cleanup["results"][root]["parent"] is not None):
                 raise ValueError("Missing confirmation for a sealed root")
             title = proof.get("title")
-            if isinstance(title, str) and title.startswith(f"[CT:{root}] "):
+            prefix = f"[CT:{root}] "
+            if isinstance(title, str) and title.startswith(prefix) and title[len(prefix):].strip():
                 titles[root] = title
         if not titles:
             raise ValueError("No sealed root has its exact test title marker")
@@ -376,7 +378,26 @@ def _check_recents(directory, run, seal, cleanup):
         if _home() != home:
             raise ValueError("Current Codex home differs from the sealed Desktop run")
         _verify_sidebar_absence(home, roots)
-        reply = _sidebar(titles)
+        return store, titles
+
+    try:
+        snapshot, titles = verified_targets()
+        try:
+            reply = _sidebar(titles.copy())
+        except subprocess.CalledProcessError:
+            if len(titles) != len(roots):
+                raise
+            time.sleep(0.2)
+            if _run_record(directory) != run or load(directory / "seal.json") != seal:
+                raise ValueError("Desktop run or seal changed before sidebar recheck")
+            _verify_target_paths(directory, run)
+            if roots != _receipt_roots(directory, run, seal["ended"]):
+                raise ValueError("Creation receipts changed before sidebar recheck")
+            if set(roots).intersection(_protected_threads(Path(run["home"]), run["coordinator"])):
+                raise ValueError("Protected thread in sidebar recheck")
+            if verified_targets() != (snapshot, titles):
+                raise ValueError("Cleanup snapshot changed before sidebar recheck")
+            reply = _sidebar(titles)
         if (not isinstance(reply, dict) or reply.keys() != {"removed", "remaining"}
                 or not all(isinstance(items, list) for items in reply.values())):
             raise ValueError("Invalid sidebar response")

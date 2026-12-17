@@ -155,7 +155,7 @@ def _at(value):
     return stamp.timestamp()
 
 
-def _transcript(path, thread_id, parent, workspace, started, ended):
+def _transcript(path, thread_id, parent, workspace, started, ended, *, unused=None):
     digest = sha256()
     pending, finished = {}, set()
     creation = provenance = terminal = None
@@ -164,7 +164,7 @@ def _transcript(path, thread_id, parent, workspace, started, ended):
         before = os.fstat(stream.fileno())
         for index, line in enumerate(stream):
             digest.update(line)
-            event = json.loads(line)
+            event = json.loads(line, object_pairs_hook=_unique_fields if unused else None)
             timestamp = _at(event['timestamp'])
             if not started <= timestamp <= ended:
                 raise Hold('rollout contains activity outside the sealed test interval')
@@ -223,12 +223,14 @@ def _transcript(path, thread_id, parent, workspace, started, ended):
     if after is None or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
             after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
         raise Hold('rollout changed during verification')
+    if unused and creation is not None and index == 0 and provenance in ('cli', 'vscode'):
+        return {'sha256': digest.hexdigest(), 'created': creation, 'unused': unused}
     if pending or terminal is None or trailing_work:
         raise Hold('rollout has work without a verified terminal state')
     return {'sha256': digest.hexdigest(), 'created': creation, 'terminal': terminal}
 
 
-def _source(home, workspace, thread_id, parent, row, paths, started, ended, *, frozen=False):
+def _source(home, workspace, thread_id, parent, row, paths, started, ended, *, frozen=False, allow_unused=False):
     if _absolute(row['cwd']) != workspace:
         raise Hold('state cwd differs from the bound fixture')
     if not math.floor(started) <= row['created_at'] <= math.floor(ended):
@@ -243,14 +245,26 @@ def _source(home, workspace, thread_id, parent, row, paths, started, ended, *, f
     present = [candidate for candidate in paths if _file(candidate) is not None]
     if present != [path]:
         raise Hold('state does not point to the sole verified active or archived rollout')
-    return _transcript(path, thread_id, parent, workspace, started, ended)
+    title = _title(row)
+    unused = (allow_unused and parent is None and path == paths[0]
+              and (home / 'sessions').resolve() in path.parents
+              and _tagged(thread_id, title) and row.get('first_user_message') == ''
+              and all(type(row.get(k)) is int and row[k] == 0
+                      for k in ('archived', 'has_user_event', 'tokens_used')))
+    return _transcript(path, thread_id, parent, workspace, started, ended,
+                       unused=title if unused else None)
+
+
+def _tagged(thread_id, title):
+    prefix = f'[CT:{thread_id}] '
+    return isinstance(title, str) and title.startswith(prefix) and bool(title[len(prefix):].strip())
 
 
 def _title(row):
     return next((row[k] for k in ('name', 'title') if isinstance(row.get(k), str) and row[k]), None)
 
 
-def _capture(state, home, workspace, root, started, ended, *, freeze_edges=None):
+def _capture(state, home, workspace, root, started, ended, *, freeze_edges=None, desktop=False):
     tree, parents, waiting = {}, {}, [(root, None)]
     with _read_db(state) as db:
         protected = _protected(db)
@@ -271,7 +285,8 @@ def _capture(state, home, workspace, root, started, ended, *, freeze_edges=None)
                 if row is None:
                     raise Hold('no state row for the fresh creation')
                 paths = _paths(home, row['rollout_path'], thread_id)
-                evidence = _source(home, workspace, thread_id, parent, row, paths, started, ended)
+                evidence = _source(home, workspace, thread_id, parent, row, paths, started, ended,
+                                   allow_unused=desktop and len(parents) == 1)
                 tree[thread_id] = {'parent': parent, 'paths': list(map(str, paths)), 'evidence': evidence}
                 if title := _title(row):
                     tree[thread_id].update(title=title, title_source='state')
@@ -532,7 +547,7 @@ def _repair_catalog(path, home, workspace, thread_id, proof, result, check_absen
 
 
 def _verify(state, home, workspace, thread_id, tree, started, ended, result, intent, *,
-            desktop_catalog, record_flag, repair=False, allow_marker_wait=False, expected_row=None, recovering=False):
+            desktop_catalog, record_flag, allow_unused=False, repair=False, allow_marker_wait=False, expected_row=None, recovering=False):
     if result.pop('existing_lock_markers', None):
         result.pop('lock_owners', None)
     proof = tree[thread_id]
@@ -576,13 +591,18 @@ def _verify(state, home, workspace, thread_id, tree, started, ended, result, int
                 _withdraw_intent(intent)
         _check_edges(db, thread_id, tree, row is not None)
     evidence = proof['evidence']
+    unused = 'unused' in evidence
+    if unused and (not allow_unused or proof['parent'] is not None or len(tree) != 1
+                   or 'terminal' in evidence or proof.get('title_source') != 'state'
+                   or not _tagged(thread_id, evidence['unused']) or evidence['unused'] != proof.get('title')):
+        raise Hold('invalid unused Desktop root evidence')
     if row is not None:
         if proof.get('confirmed_absent'):
             raise Hold('source row reappeared after verified cleanup')
         if proof.get('uncertain_dispatch'):
             raise Hold('live source follows an unconfirmed deletion attempt')
         if _source(home, workspace, thread_id, proof['parent'], row, paths, started, ended,
-                   frozen=True) != evidence:
+                   frozen=True, allow_unused=unused) != evidence:
             raise Hold('rollout evidence differs from the sealed snapshot')
         if _title(row) != proof.get('title'):
             raise Hold('thread title differs from the recorded title')
@@ -590,10 +610,16 @@ def _verify(state, home, workspace, thread_id, tree, started, ended, result, int
             # A matching live source can establish title provenance for an older receipt.
             proof['title_source'] = 'state'
     else:
-        terminal = evidence['terminal']
+        if unused:
+            if _file(intent) is None or json.loads(intent.read_text(encoding='utf-8')) != evidence['sha256']:
+                raise Hold('unused root disappeared without a matching deletion attempt')
+        else:
+            terminal = evidence['terminal']
+            if (terminal['event'] not in ('task_complete', 'turn_aborted') or not terminal['turn_id']
+                    or not started <= terminal['at'] <= ended):
+                raise Hold('missing sealed ownership evidence for the absent source')
         if (not re.fullmatch('[0-9a-f]{64}', evidence['sha256'])
-                or terminal['event'] not in ('task_complete', 'turn_aborted') or not terminal['turn_id']
-                or not started <= evidence['created'] <= ended or not started <= terminal['at'] <= ended):
+                or not started <= evidence['created'] <= ended):
             raise Hold('missing sealed ownership evidence for the absent source')
     path = desktop_catalog()
     catalog_row = {}
@@ -652,6 +678,24 @@ def _verify(state, home, workspace, thread_id, tree, started, ended, result, int
             raise LingeringWriterMarker(f'writer lock marker remains for {thread_id}')
         raise Hold('writer lock remains after the deletion attempt')
     return row
+
+
+def _confirm_unused(executable, workspace, thread_id, title):
+    try:
+        from peer_rpc import PeerRPC
+
+        with PeerRPC(workspace, codex=executable, team_members=True, inherit_permissions=True,
+                     register_v1_roots=False, deadline=time.monotonic() + 15) as rpc:
+            thread = rpc._request('thread/read', {'threadId': thread_id, 'includeTurns': True})['thread']
+            page = rpc._request('thread/turns/list', {'threadId': thread_id, 'limit': 1})
+        if (thread['id'] == thread_id and _absolute(thread['cwd']) == workspace
+                and thread['name'] == title and _tagged(thread_id, title)
+                and thread['parentThreadId'] is None and thread['status']['type'] == 'notLoaded'
+                and thread['turns'] == [] and page['data'] == [] and page['nextCursor'] is None):
+            return
+    except Exception as error:
+        raise Hold(f'cannot confirm unused Desktop root: {error}') from error
+    raise Hold('host does not confirm an unused Desktop root')
 
 
 def _delete_cli(workspace, env):
@@ -714,7 +758,12 @@ def _delete_leaf(state, home, workspace, thread_id, tree, results, intent, *, ve
         parent = tree[parent]['parent']
     # Publishing the intent can block while the user or a writer changes the tree.
     try:
-        _save(intent, tree[thread_id]['evidence']['sha256'])
+        evidence = tree[thread_id]['evidence']
+        if 'unused' in evidence:
+            if _absolute(os.environ.get('CODEX_HOME') or Path.home() / '.codex') != home:
+                raise Hold('peer home differs from the bound Desktop home')
+            _confirm_unused(executable, workspace, thread_id, evidence['unused'])
+        _save(intent, evidence['sha256'])
         for node, expected in reversed(checked.items()):
             verify_node(node, expected)
         with _read_db(state) as db:
@@ -783,6 +832,7 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
         sqlite_home = os.environ.get('CODEX_SQLITE_HOME')
         if not cli_only and sqlite_home and _absolute(sqlite_home) != home:
             raise Hold('CLI SQLite home differs from the bound home')
+        allow_unused = desktop is True and cli_only is False
         state = home / 'state_5.sqlite'
         store = directory / 'session-store.json'
         binding = {'home': str(home), 'workspace': str(workspace), 'roots': roots,
@@ -838,7 +888,8 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                     _save(store, saved)
 
                 try:
-                    tree, error = _capture(state, home, workspace, root, started, ended, freeze_edges=freeze_edges)
+                    tree, error = _capture(state, home, workspace, root, started, ended,
+                                           freeze_edges=freeze_edges, desktop=allow_unused)
                 except CHECK_ERRORS as exc:
                     tree = {}
                     error = (root, str(exc), None, saved['errors'][root][3])
@@ -877,7 +928,8 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
         def verify(tree, thread_id, **options):
             intent = directory / f'delete-{_uuid(thread_id)}.json'
             return _verify(state, home, workspace, thread_id, tree, started, ended, results[thread_id],
-                           intent, desktop_catalog=desktop_catalog, record_flag=record_flag, **options)
+                           intent, desktop_catalog=desktop_catalog, record_flag=record_flag,
+                           allow_unused=allow_unused and thread_id in roots, **options)
 
         def preflight(root, tree):
             thread_id = root
@@ -918,7 +970,8 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                 # never proves that the root had no siblings/descendants at handoff.
                 expected = details[1] if len(details) == 2 else None
                 if isinstance(expected, dict) and failed_id in expected:
-                    recovered, failure = _capture(state, home, workspace, root, started, ended)
+                    recovered, failure = _capture(state, home, workspace, root, started, ended,
+                                                  desktop=allow_unused)
                     parents = {node: proof['parent'] for node, proof in recovered.items()}
                     if failure is None and parents == expected:
                         tree = saved['trees'][root] = {**recovered, **tree}
