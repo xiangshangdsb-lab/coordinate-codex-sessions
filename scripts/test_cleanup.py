@@ -571,9 +571,9 @@ def _check_recents(directory, run, seal, cleanup, result):
                 report["stable_checks"] += 1
                 if report["stable_checks"] == STABLE_REFRESHES:
                     report["status"] = "checked"
-                    try:
-                        from desktop_metadata import prune_metadata
+                    from desktop_metadata import MetadataHold, prune_metadata
 
+                    try:
                         identity = identities[home / ".codex-global-state.sqlite"]
                         # A database first seen during cleanup can only be classified.
                         owner = run.get("desktop_metadata_owner")
@@ -583,8 +583,12 @@ def _check_recents(directory, run, seal, cleanup, result):
                         result["metadata"] = prune_metadata(
                             home, tuple(targets), identity=identity,
                             owner=owner, verify=verify_metadata)
-                    except (Exception, KeyboardInterrupt):
-                        result["metadata"] = {"status": "pending"}
+                    except (Exception, KeyboardInterrupt) as exc:
+                        # Never expose private settings, SQL or descriptions in the receipt.
+                        reason = f"Desktop metadata verification failed ({type(exc).__name__})"
+                        if isinstance(exc, MetadataHold):
+                            reason = str(exc)
+                        result["metadata"] = {"status": "pending", "reason": reason}
                     return report
         report["status"] = "pending"
         report["reason"] = "Recents did not stay clear within the refresh budget"

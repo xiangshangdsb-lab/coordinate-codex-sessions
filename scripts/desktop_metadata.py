@@ -18,13 +18,17 @@ _SCHEMA = ('createtablesettings(scopetextnotnull,keytextnotnull,'
            'valuetextnotnull,primarykey(scope,key))withoutrowid')
 
 
-def _require(condition):
+class MetadataHold(Hold):
+    """Use fixed diagnostics only. Preference keys and values stay private."""
+
+
+def _require(condition, reason='Unsupported Desktop metadata format'):
     if not condition:
-        raise Hold('Desktop metadata could not be verified')
+        raise MetadataHold(reason)
 
 
 def _invalid_number(value):
-    raise Hold('Unsupported Desktop metadata number')
+    raise MetadataHold('Unsupported Desktop metadata number')
 
 
 def _load(raw):
@@ -34,7 +38,7 @@ def _load(raw):
 
 
 def _identity(home, expected):
-    _require(desktop_pin_identity(home) == expected)
+    _require(desktop_pin_identity(home) == expected, 'Desktop settings identity changed')
 
 
 def _connect(home, identity, mode):
@@ -74,12 +78,25 @@ def capture_owner(home, identity):
     return None
 
 
+def _serialize(raw, data):
+    # Round-trip the source style before editing. Retained members must not
+    # silently acquire new whitespace, ordering, numeric spelling or escapes.
+    for separators in ((',', ':'), (', ', ': ')):
+        for ascii_only in (False, True):
+            options = dict(ensure_ascii=ascii_only, separators=separators, allow_nan=False)
+            if json.dumps(data, **options) == raw:
+                return options
+    raise MetadataHold('Unrecognized Desktop history encoding')
+
+
 def _filter(data, kind, current, local, targets):
     _require(isinstance(data, dict))
     if kind == 'descriptions':
         _require(all(isinstance(value, str) for value in data.values()))
+        for key in data:
+            _uuid(key)
         hits = targets.intersection(data)
-        _require(current or not hits)
+        _require(current or not hits, 'Description conflicts with another account')
         for key in hits:
             del data[key]
         return len(hits)
@@ -93,12 +110,11 @@ def _filter(data, kind, current, local, targets):
                      and entry.get('threadAssignmentsMigrated') is False)
             ids = entry.get('pendingThreadAssignmentIds')
         _require(isinstance(ids, list) and all(isinstance(item, str) for item in ids))
-        if kind == 'migrated_pins':
-            for item in ids:
-                _uuid(item)
+        for item in ids:
+            _uuid(item)
         keep = [item for item in ids if item not in targets]
         if len(keep) != len(ids):
-            _require(current and host == local)
+            _require(current and host == local, 'History conflicts with another host or account')
             count += len(ids) - len(keep)
             ids[:] = keep
     return count
@@ -106,7 +122,7 @@ def _filter(data, kind, current, local, targets):
 
 def _plan(db, home, owner, targets):
     account, fingerprint = _account(db)
-    _require(owner == fingerprint)
+    _require(owner == fingerprint, 'Missing or changed Desktop account binding')
     if account is None:
         return None
     _require(not db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' "
@@ -115,7 +131,12 @@ def _plan(db, home, owner, targets):
                             "WHERE m.type='table' AND lower(f.[table])='settings'").fetchone())
     updates = []
     membership = False
-    for scope, key, raw in db.execute('SELECT scope,key,value FROM settings'):
+    # Limit the read to the three supported history fields and active pins.
+    query = """SELECT scope,key,value FROM main.settings
+               WHERE key COLLATE NOCASE IN ('pinned-thread-ids','app-server-pinned-thread-order-v1')
+                  OR (scope='global' AND (key GLOB ? OR key GLOB ?))
+                  OR (scope GLOB ? AND key='thread-descriptions-v1')"""
+    for scope, key, raw in db.execute(query, (_PROJECT + '*', _PINS + '*', _ATOMS + '*')):
         _require(all(isinstance(v, str) for v in (scope, key, raw)))
         if key.lower() in ('pinned-thread-ids', 'app-server-pinned-thread-order-v1'):
             _check_list(_load(raw), targets)
@@ -133,8 +154,9 @@ def _plan(db, home, owner, targets):
         data = _load(raw)
         count = _filter(data, kind, suffix == account, 'local:' + str(home), targets)
         if count:
-            updates.append((kind, count, json.dumps(data, ensure_ascii=False), scope, key, raw))
-    _require(membership)
+            options = _serialize(raw, _load(raw))
+            updates.append((kind, count, json.dumps(data, **options), scope, key, raw))
+    _require(membership, 'No verified global pin membership')
     return updates
 
 
@@ -146,7 +168,7 @@ def prune_metadata(home, targets, *, identity, owner, verify):
     targets = {_uuid(item) for item in targets}
 
     def guard():
-        _require(verify() is not False)
+        _require(verify() is not False, 'Deletion evidence changed')
         _identity(home, identity)
 
     def inspect():
@@ -156,7 +178,11 @@ def prune_metadata(home, targets, *, identity, owner, verify):
             return None
         with closing(_connect(home, identity, 'ro')) as db:
             db.execute('BEGIN')
+            version = db.execute('PRAGMA data_version').fetchone()[0]
             plan = _plan(db, home, owner, targets)
+            db.rollback()
+            _require(version == db.execute('PRAGMA data_version').fetchone()[0],
+                     'Concurrent Desktop settings change')
             _identity(home, identity)
             return plan
 
@@ -165,15 +191,17 @@ def prune_metadata(home, targets, *, identity, owner, verify):
         # A first-observed database identity alone never grants write access.
         _require(owner is not None)
         with closing(_connect(home, identity, 'rw')) as db, db:
+            db.execute('PRAGMA trusted_schema=OFF')
+            db.execute('PRAGMA foreign_keys=ON')
             db.execute('BEGIN IMMEDIATE')
             guard()
-            _require(_plan(db, home, owner, targets) == plan)
+            _require(_plan(db, home, owner, targets) == plan, 'Desktop history changed before update')
             for kind, count, new, scope, key, old in plan:
                 cursor = db.execute('UPDATE settings SET value=? WHERE scope=? AND key=? AND value=?',
                                     (new, scope, key, old))
-                _require(cursor.rowcount == 1)
+                _require(cursor.rowcount == 1, 'Concurrent Desktop history update')
                 removed[kind] += count
             _require(db.total_changes == len(plan))
             guard()
-        _require(inspect() == [])
+        _require(inspect() == [], 'Desktop history returned after commit')
     return dict(status='not_applicable' if plan is None else 'checked', removed=removed)
