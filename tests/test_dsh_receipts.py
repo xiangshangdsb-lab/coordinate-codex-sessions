@@ -33,8 +33,19 @@ class HeadlessDeadlineTests(unittest.TestCase):
         def command(executable, install, account, env):
             return [sys.executable, "-u", "-c", account_source if account else source]
 
+        # The command may return at its deadline while Windows still holds its
+        # working directory. Reap only this fixture's processes before removing
+        # their directory, outside the measured deadline and its assertions.
+        popen = subprocess.Popen
+
+        def launch(*args, **kwargs):
+            process = popen(*args, **kwargs)
+            self.addCleanup(process.wait, timeout=1)
+            return process
+
         started = time.monotonic()
-        with patch.object(sys, "argv", argv), patch.object(sys, "stdin", stdin), \
+        with patch.object(dsh_headless.subprocess, "Popen", launch), \
+             patch.object(sys, "argv", argv), patch.object(sys, "stdin", stdin), \
              patch.object(sys, "stdout", output), patch.object(sys, "stderr", io.StringIO()), \
              patch.object(dsh_headless.shutil, "which", return_value=sys.executable), \
              patch.object(dsh_headless, "command", side_effect=command):
