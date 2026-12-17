@@ -27,11 +27,12 @@ class AssignmentBriefs(unittest.TestCase):
         tasks = {k: dict(id=k, title="Task " + k, goal="Goal " + k,
                          files=[k + ".txt"], deliverables=["Output " + k],
                          acceptance=["Test " + k]) for k in ("api", "ui", "docs", "audit")}
+        tasks["api"]["read_files"] = ["Rules.md"]
         tasks["ui"]["read_files"] = ["api.txt"]
-        tasks["audit"].update(role="check", files=[], read_files=["ui.txt"])
-        related = {"api": {"ui"}, "ui": {"api", "audit"}, "docs": set(), "audit": {"ui"}}
+        tasks["audit"].update(role="check", files=[], read_files=["ui.txt", "rules.md"])
+        related = {"api": {"ui", "audit"}, "ui": {"api", "audit"}, "docs": set(), "audit": {"ui", "api"}}
         plan = dict(common, tasks=list(tasks.values()), profile={})
-        before = {p: b"old" for task in tasks.values() for p in task["files"]}
+        before = {p: b"old" for task in tasks.values() for p in (*task["files"], *task.get("read_files", ()))}
         proposals = {k: dict(outcome="satisfied", summary="Verified " + k, edits=[])
                      for k in tasks}
         proposals["api"] = dict(outcome="edit", summary="Changed API",
@@ -95,9 +96,10 @@ class AssignmentBriefs(unittest.TestCase):
                         self.assertEqual(row.get("read_files", []), task.get("read_files", []))
                         if reviewing or label in related[key]:
                             self.assertEqual(row["goal"], task["goal"])
+                            self.assertEqual(row["deliverables"], task["deliverables"])
                             self.assertEqual(row["acceptance"], task["acceptance"])
                         else:
-                            for marker in (task["goal"], *task["acceptance"]):
+                            for marker in (task["goal"], *task["deliverables"], *task["acceptance"]):
                                 self.assertNotIn(marker, encoded)
 
 

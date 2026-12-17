@@ -1,0 +1,65 @@
+"""Freeze dispatch signatures from dist/v1.6.0/codex-team.zip."""
+import json
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import develop
+
+
+class PromptUpgrade(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name).resolve()
+        self.plan = dict(goal="Upgrade", tasks=[
+            dict(id="a", goal="Edit", files=["a.txt"]),
+            dict(id="b", goal="Check", role="check", files=[], read_files=["a.txt"]),
+        ])
+        self.context = dict(workers=[
+            dict(task="a", role="edit", thread_id="A", title="Demo · Edit [a]", reviewer_thread_id="B"),
+            dict(task="b", role="check", thread_id="B", title="Demo · Check [b]", reviewer_thread_id="A"),
+        ])
+        self.rpc = Mock(profiles={}, permissions={})
+        self.rpc.resume_root.side_effect = lambda root, profile: root
+
+    def resume(self):
+        develop.Checkpoint(self.directory, self.context)
+        develop.collaborate(self.rpc, self.plan, {"a.txt": b"old"}, self.directory,
+                            time.monotonic() + 10, {}, project="Demo", context=self.context, resume=True)
+
+    def test_unmarked_dispatch_matches_v160(self):
+        self.rpc.run_turns.side_effect = [
+            {"A": json.dumps(dict(outcome="edit", summary="Updated", edits=[
+                dict(path="a.txt", before="old", after="new")])),
+             "B": json.dumps(dict(outcome="satisfied", summary="Checked", edits=[]))},
+            dict.fromkeys("AB", json.dumps(dict(approved=True, reason="Verified"))),
+        ]
+        # Replace only JSON-escaped scratch paths before the real checkpoint hashes the batch.
+        paths = {json.dumps(str(self.directory / "drafts" / key), ensure_ascii=False):
+                 json.dumps("drafts/" + key) for key in "ab"}
+
+        class StableCheckpoint(develop.Checkpoint):
+            def run(self, rpc, prompts, timeout, schema):
+                for path, fixed in paths.items():
+                    prompts = {k: v.replace(path, fixed) for k, v in prompts.items()}
+                return super().run(rpc, prompts, timeout, schema)
+
+        with patch.object(develop, "Checkpoint", StableCheckpoint):
+            self.resume()
+        batches = json.loads((self.directory / "dispatch.json").read_bytes())["data"]["batches"]
+        self.assertEqual([batch["signature"] for batch in batches], [
+            "f1435872fdab7111b93ed45dfb90d281f93c311163c4a9b23dfd89be08550002",
+            "ce3a5f11b9d363f9f713b353a987a0ed2ad267fc2805d96e8621c5a11b35c87d",
+        ])
+
+    def test_unknown_version_stops_before_dispatch(self):
+        self.context["prompt_version"] = 999
+        with self.assertRaisesRegex(ValueError, "prompt_version"):
+            self.resume()
+        self.rpc.resume_root.assert_not_called()
+        self.rpc.run_turns.assert_not_called()
