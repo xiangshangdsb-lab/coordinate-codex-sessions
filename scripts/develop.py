@@ -33,6 +33,17 @@ PROPOSAL = obj({"outcome": {"type": "string", "enum": ["edit", "satisfied", "blo
 REVIEW = obj({"approved": {"type": "boolean"}, "reason": TEXT})
 
 
+def outcomes(record, scope):
+    result = {}
+    for key in ("deliverables", "acceptance"):
+        if key in record:
+            items = record[key]
+            if not isinstance(items, list) or not items:
+                raise ValueError(f"{scope}.{key} must be a non-empty list")
+            result[key] = [nonempty(item, f"{scope}.{key}") for item in items]
+    return result
+
+
 def parse_plan(data):
     if not isinstance(data, dict):
         raise ValueError("Expected a plan JSON object")
@@ -79,10 +90,12 @@ def parse_plan(data):
             row["role"] = role
         if "profile" in task:
             row["profile"] = options(task["profile"], presets=V1_PRESETS)
+        row.update(outcomes(task, label))
         parsed.append(row)
     if not seen_files:
         raise ValueError("An edit wave needs an implementation owner; use research for a read-only goal")
-    return {"goal": goal, "tasks": parsed, "profile": options(data.get("profile", {}), presets=V1_PRESETS)}
+    return {"goal": goal, "tasks": parsed, "profile": options(data.get("profile", {}), presets=V1_PRESETS),
+            **outcomes(data, "plan")}
 
 
 def freeze(root, directory, plan, *, workspace=None, bindings=None):
@@ -132,13 +145,49 @@ def draft(task, proposal, before):
     return changes
 
 
-def author_prompt(plan, task, before, feedback, scratch):
+def prompt_version(context):
+    # Unmarked dispatches signed the original full-plan prompts.
+    if "prompt_version" not in context:
+        return 1
+    version = context["prompt_version"]
+    if type(version) is not int or version != 2:
+        raise ValueError("Unsupported dispatch prompt_version")
+    return version
+
+
+def brief(plan, task, *, review=False):
+    def paths(row):
+        return {p.casefold() for p in (*row["files"], *row.get("read_files", ()))}
+
+    own = paths(task)
+    rows = []
+    for other in plan["tasks"]:
+        if other["id"] == task["id"]:
+            continue
+        if review or own & paths(other):
+            rows.append(other)
+        else:
+            rows.append({key: other[key] for key in ("id", "title", "role", "files", "read_files")
+                         if key in other})
+    return dict(plan, tasks=rows)
+
+
+def author_prompt(plan, task, before, feedback, scratch, *, version=2):
     inputs = {rel: sha(before[rel]) for rel in (*task["files"], *task.get("read_files", ()))}
     contract = (
         "Return only outcome, summary and edits. Use outcome=blocked for critical gaps. "
         "In summary, briefly record any actual assistant roles and observed handles, what you verified, "
         "and what remains unresolved. Include only confirmed links and distinguish tests run from pending checks.\n"
     )
+    if version == 2:
+        plan = brief(plan, task)
+        contract = (
+            "Verify team and task deliverables against acceptance criteria. Correct errors in your own "
+            "work from evidence and recheck within scope. Distinguish static inspection from tests run. "
+            + contract
+        )
+        if task.get("role") == "check":
+            contract = "Keep the project read-only and write only in your scratch directory. " + contract
     if task.get("role") == "check":
         return ("Inspect the actual rules and existing checks for your independent verification assignment. "
                 "Supply a concrete test oracle and boundary cases for the implementation owner, citing project "
@@ -162,8 +211,16 @@ def author_prompt(plan, task, before, feedback, scratch):
                       "review_feedback": feedback, "scratch_directory": str(scratch)}, ensure_ascii=False))
 
 
-def review_prompt(plan, task, proposal, adjacent, snapshot, scratch):
+def review_prompt(plan, task, proposal, adjacent, snapshot, scratch, *, version=2):
+    guidance = ""
+    if version == 2:
+        plan = brief(plan, task, review=True)
+        guidance = (
+            "Independently judge team and task deliverables against acceptance criteria. "
+            "Resolve conflicting evidence before deciding. Distinguish static review from tests run. "
+        )
     return (
+        guidance +
         "As a different independent root, verify the worker's proposal and own the verdict. "
         "Read relevant source, declared read_files and tests using your host tools. "
         "Use your private scratch directory for any written files or tests that modify files. "
@@ -217,6 +274,7 @@ def fixed_workers(workers):
 def validate_dispatch(directory, root, context, progress):
     if not isinstance(context, dict) or not isinstance(progress, dict):
         raise ValueError("Expected dispatch context and progress objects")
+    prompt_version(context)
     if "review_sha256" in progress or progress.get("status") != "working":
         raise ValueError("No reviewed transaction to recover. Cannot replay reviewed progress without its journal")
     stored = load(directory / "plan.json")
@@ -241,6 +299,9 @@ def validate_dispatch(directory, root, context, progress):
 
 
 def collaborate(rpc, plan, before, directory, deadline, result, *, project, context=None, resume=False):
+    if context is not None and not resume:
+        context = {"prompt_version": 2, **context}
+    version = prompt_version(context) if context is not None else 2
     rpc.review_enabled = True
     tasks = plan["tasks"]
     ids = [task["id"] for task in tasks]
@@ -310,7 +371,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
         for label in pending:
             attempts[label] += 1
         prompts = {roots[label]: worker_title(project, by_id[label]) + "\n" + author_prompt(
-                       plan, by_id[label], before, feedback.get(label, ""), scratch[label])
+                       plan, by_id[label], before, feedback.get(label, ""), scratch[label], version=version)
                    for label in pending}
         try:
             replies = dispatch(prompts, max(0, deadline - time.monotonic()), PROPOSAL)
@@ -338,7 +399,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
         batch = ReviewBatch(proposals)
         prompts = {label: review_prompt(plan, by_id[label], proposals[label],
                                         batch.neighbors(label, by_id[label].get("read_files", ())), snapshot,
-                                        scratch[ids[(i + 1) % len(ids)]])
+                                        scratch[ids[(i + 1) % len(ids)]], version=version)
                    for i, label in enumerate(ids)}
         evidence, verified = {}, {}
         pending_reviews = ids
@@ -484,6 +545,8 @@ def run(args, root, directory, result):
         context = {"plan": plan, "profile": profile, "workspace": str(root),
                    "workspace_identity": workspace.root, "bindings": bindings,
                    "baseline": {rel: sha(data) for rel, data in before.items()}}
+        if not args.resume or prompt_version(saved) == 2:
+            context["prompt_version"] = 2
         context = json.loads(json.dumps(context))
         if args.resume:
             context["workers"] = saved["workers"]
