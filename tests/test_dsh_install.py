@@ -1,6 +1,7 @@
 """Regression checks for non-destructive installation into an existing DSH profile."""
 
 import shutil
+import subprocess
 import tempfile
 import hashlib
 import json
@@ -21,6 +22,42 @@ def install(directory, **kwargs):
 
 
 class DshInstallTests(unittest.TestCase):
+    def test_installed_peer_receipt_is_lazy_and_disabled_for_dsh(self):
+        probe = """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+root = Path.cwd()
+sys.path.insert(0, str(root / "scripts"))
+import dsh_work
+from peer_rpc import PeerRPC
+
+args = SimpleNamespace(resume=False, plan=None, timeout=10, codex=sys.executable)
+with patch.object(dsh_work, "load", return_value={}), patch.object(
+    dsh_work, "parse_plan", return_value={"goal": "probe", "profile": {}}
+), patch.object(dsh_work, "freeze"), patch.object(dsh_work, "PeerRPC") as factory:
+    factory.side_effect = StopIteration
+    try:
+        dsh_work.run(args, root, root, {})
+    except StopIteration:
+        pass
+    factory.assert_called_once()
+    options = factory.call_args.kwargs
+    assert options["register_v1_roots"] is False
+    assert PeerRPC(root, **options)._native_agents() is None
+    assert "native_agents" not in sys.modules
+    options["register_v1_roots"] = True
+    receipt = PeerRPC(root, **options)._native_agents()
+    assert receipt.path == root / "native-agents.json"
+    assert Path(sys.modules["native_agents"].__file__).resolve() == root / "scripts/native_agents.py"
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            skill = Path(install(directory)["skill"])
+            subprocess.run([sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", probe],
+                           cwd=skill, check=True, timeout=30)
+
     def test_managed_desktop_config_edit_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as directory:
             result = install(directory)
@@ -108,7 +145,7 @@ class DshInstallTests(unittest.TestCase):
                 shutil.copytree(install_dsh.ROOT / item, source / item)
             install_dsh_source = install_dsh.ROOT
             required = ["scripts/" + module + ".py" for module in
-                        ("file_transaction", "review_context", "auto_run", "dsh_headless", "peer_rpc")]
+                        ("file_transaction", "review_context", "auto_run", "dsh_headless", "peer_rpc", "native_agents")]
             for rel in [*required, "references/dsh.md"]:
                 with self.subTest(file=rel), patch.object(install_dsh, "ROOT", source):
                     home = root / Path(rel).stem

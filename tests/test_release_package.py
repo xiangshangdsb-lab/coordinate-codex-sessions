@@ -1,6 +1,8 @@
 """The release ZIP includes precisely the intended runtime, docs and tests."""
 from pathlib import Path
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -14,6 +16,86 @@ import publish_releases
 
 
 class ReleasePackageTests(unittest.TestCase):
+    def test_routing_hash_strips_only_one_trailing_crlf(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            skill = home / check_upgrade.SKILL
+            skill.mkdir(parents=True)
+            block = b"<!-- BEGIN -->\r\nrouter\r\n<!-- END -->"
+            digest = check_upgrade.digest(block.replace(b"\r\n", b"\n"))
+            (skill / ".codex-v1-install.json").write_text(
+                json.dumps({"files": {}, "routing": digest}), encoding="utf-8")
+            profile = home / "AGENTS.md"
+            for ending in (b"", b"\r\n", b"\r\n\r\n"):
+                with self.subTest(ending=ending):
+                    profile.write_bytes(check_upgrade.NOTES + b"\r\n\r\n" + block + ending)
+                    if ending == b"\r\n\r\n":
+                        with self.assertRaisesRegex(AssertionError, "wrong routing hash"):
+                            check_upgrade.verify(home, {}, False)
+                    else:
+                        self.assertEqual(check_upgrade.verify(home, {}, False), 0)
+
+    def test_bundled_tests_use_extracted_tree_and_propagate_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "unpacked"
+            (source / "tests").mkdir(parents=True)
+            for rel in build_release.DSH_TESTS:
+                (source / rel).touch()
+            case = source / "tests/test_peer_answers.py"
+            run = subprocess.run
+            evidence = root / "outputs"
+            node_exit = 9
+
+            def execute(command, **kwargs):
+                self.assertEqual(kwargs["cwd"], source)
+                self.assertEqual(kwargs["env"].get("PATHEXT"), ".COM;.EXE")
+                for key in ("PYTHONPATH", "NODE_PATH", "NODE_OPTIONS"):
+                    self.assertNotIn(key, kwargs["env"])
+                self.assertNotEqual(kwargs["env"].get("GITHUB_OUTPUT"), str(evidence))
+                if command[0] == "node":
+                    return subprocess.CompletedProcess(command, node_exit, "# pass 1", "node failed")
+                return run(command, **kwargs)
+
+            with patch.dict(os.environ, GITHUB_OUTPUT=str(evidence), PYTHONPATH=str(ROOT / "scripts"),
+                            NODE_PATH=str(ROOT), PATHEXT=".COM;.EXE"), \
+                    patch.object(subprocess, "run", side_effect=execute) as calls:
+                with self.assertRaisesRegex(AssertionError, "Ran 0 tests"):
+                    check_upgrade.bundled_tests(source, root)
+                case.write_text("import peer_rpc\n", encoding="utf-8")
+                with self.assertRaisesRegex(AssertionError, "No module named 'peer_rpc'"):
+                    check_upgrade.bundled_tests(source, root)
+                self.assertEqual(calls.call_count, 2)
+                case.write_text("import unittest\nclass Case(unittest.TestCase):\n"
+                                "    def test_only(self): self.skipTest('no evidence')\n", encoding="utf-8")
+                with self.assertRaisesRegex(AssertionError, "no passing Python tests"):
+                    check_upgrade.bundled_tests(source, root)
+                self.assertEqual(calls.call_count, 3)
+                case.write_text("import unittest\nclass Case(unittest.TestCase):\n"
+                                "    def test_ok(self): pass\n", encoding="utf-8")
+                with self.assertRaisesRegex(AssertionError, "node failed"):
+                    check_upgrade.bundled_tests(source, root)
+                self.assertEqual(calls.call_count, 5)
+                self.assertFalse(evidence.exists())
+                node_exit = 0
+                case.write_text("import unittest\nclass Case(unittest.TestCase):\n"
+                                "    def test_ok(self): pass\n"
+                                "    def test_skipped(self): self.skipTest('other OS')\n", encoding="utf-8")
+                check_upgrade.bundled_tests(source, root)
+                import json
+                line, = evidence.read_text(encoding="utf-8").splitlines()
+                platform, raw = line.split("=", 1)
+                self.assertEqual(platform, "windows" if sys.platform == "win32" else sys.platform)
+                self.assertEqual(json.loads(raw), {
+                    "platform": platform, "passed": ["test_peer_answers.Case.test_ok"],
+                    "skipped": ["test_peer_answers.Case.test_skipped"],
+                })
+                case.unlink()
+                with self.assertRaisesRegex(AssertionError, "test_peer_answers"):
+                    check_upgrade.bundled_tests(source, root)
+
     def test_local_files_are_not_part_of_a_dsh_build(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory)
