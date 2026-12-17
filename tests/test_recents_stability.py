@@ -360,3 +360,24 @@ class RecentsStability(unittest.TestCase):
         with desktop.fixtures.database(self.c.state) as db:
             self.assertEqual(db.execute("SELECT * FROM thread_spawn_edges").fetchall(),
                              [(self.c.sibling, self.c.root, "running")])
+
+    def test_source_observed_during_refresh_revokes_later_catalog_repair(self):
+        c = self.c
+
+        def observe(titles):
+            with desktop.fixtures.database(c.state) as db:
+                db.execute("INSERT INTO threads VALUES(?,?,?,?,?,1)",
+                           (c.root, str(c.workspace), str(c.paths[c.root]), self.ui.title, 0))
+            c.add_catalog(c.root, title=self.ui.title)
+            return {"refreshed": True, "remaining": [c.root]}
+
+        self.ui.refresh.side_effect = observe
+        self.rejected()
+        with desktop.fixtures.database(c.state) as db:
+            self.assertEqual(db.execute("DELETE FROM threads WHERE id=?", (c.root,)).rowcount, 1)
+        self.ui.refresh.side_effect = None
+        for _ in range(2):
+            code, result = self.ui.invoke("finish")
+            self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+            self.assertIn(("local", c.root, str(c.workspace), self.ui.title), c.rows())
+            self.check_calls(1, 1)
