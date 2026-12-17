@@ -11,7 +11,7 @@ from uuid import uuid4
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from desktop_replay import replay_cache
+from desktop_replay import _check_windows_acl, replay_cache
 from test_cleanup import _private_mkdir
 
 
@@ -66,3 +66,32 @@ with replay_cache(Path(sys.argv[2]), [11, 12], "d" * 64, "44/55", _private_mkdir
                 self.assertTrue(cache.matches(*item))
                 self.assertFalse(cache.matches(item[0], item[1], "new text"))
                 self.assertFalse(cache.matches("migrated_pins", item[1], None))
+
+
+class PrivateWindowsAclTests(unittest.TestCase):
+    user = "S-1-5-21-1-2-3-1001"
+    admins = "S-1-5-32-544"
+    folder = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    file = "D:AI(A;ID;FA;;;OW)(A;ID;FA;;;SY)(A;ID;FA;;;BA)"
+
+    def test_default_admin_owner_of_private_directory_and_inherited_file(self):
+        for name in ("BA", self.admins):
+            with self.subTest(owner=name):
+                _check_windows_acl("O:" + name + self.folder, self.user, self.admins, True)
+                _check_windows_acl("O:" + name + self.file, self.user, self.admins, False)
+
+    def test_admin_group_cannot_stand_in_for_a_different_token_default(self):
+        with self.assertRaises(ValueError):
+            _check_windows_acl("O:BA" + self.folder, self.user, self.user, True)
+        _check_windows_acl("O:" + self.user + self.folder, self.user, self.admins, True)
+
+    def test_no_other_default_group_or_user_can_own_the_cache(self):
+        for foreign in ("S-1-5-21-1-2-3-9999", "S-1-5-32-545", "S-1-5-11", "WD"):
+            with self.subTest(foreign=foreign), self.assertRaises(ValueError):
+                _check_windows_acl("O:" + foreign + self.folder, self.user, foreign, True)
+
+    def test_allowing_default_owner_keeps_parent_and_access_checks(self):
+        for acl in (self.folder + "(A;OICI;FA;;;BU)", self.file, "D:NO_ACCESS_CONTROL",
+                    self.folder + "(A;OICI;FA;;;WD)", self.folder + "(A;;FA;;;S-1-5-21-1-2-3-3333)"):
+            with self.subTest(acl=acl), self.assertRaises(ValueError):
+                _check_windows_acl("O:BA" + acl, self.user, self.admins, True)

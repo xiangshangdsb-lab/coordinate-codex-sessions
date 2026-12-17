@@ -21,6 +21,19 @@ def _digest(value):
     return sha256(json.dumps(value, separators=(',', ':')).encode('ascii')).hexdigest()
 
 
+def _check_windows_acl(sddl, user_sid, default_owner, directory):
+    owner, sep, acl = sddl.partition('D:')
+    _check(sep and owner == 'O:' + user_sid)
+    flags, first, rules = acl.partition('(')
+    _check(first and re.fullmatch('(?:P|AI|AR)*', flags))
+    # A shared parent must not be able to grant access by inheritance.
+    _check(not directory or 'P' in flags)
+    for rule in rules.split('('):
+        parts = rule.rstrip(')').split(';')
+        _check(len(parts) == 6 and parts[0] == 'A' and
+               parts[5] in (user_sid, 'OW', 'SY', 'BA'))
+
+
 def _private_windows(path, directory):
     import ctypes as c
     from ctypes import wintypes as w
@@ -42,16 +55,7 @@ def _private_windows(path, directory):
         _check(api.GetFileSecurityW(str(path), 5, descriptor, size, c.byref(size)))
         _check(api.ConvertSecurityDescriptorToStringSecurityDescriptorW(
             descriptor, 1, 5, c.byref(sddl), None))
-        owner, sep, acl = sddl.value.partition('D:')
-        _check(sep and owner == 'O:' + sid.value)
-        flags, first, rules = acl.partition('(')
-        _check(first and re.fullmatch('(?:P|AI|AR)*', flags))
-        # A shared parent must not be able to grant access by inheritance.
-        _check(not directory or 'P' in flags)
-        for rule in rules.split('('):
-            parts = rule.rstrip(')').split(';')
-            _check(len(parts) == 6 and parts[0] == 'A' and
-                   parts[5] in (sid.value, 'OW', 'SY', 'BA'))
+        _check_windows_acl(sddl.value, sid.value, sid.value, directory)
     finally:
         kernel.CloseHandle(token)
         kernel.LocalFree(sid)
