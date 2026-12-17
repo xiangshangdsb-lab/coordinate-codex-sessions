@@ -12,6 +12,11 @@ jobs:
   test:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
+    outputs:
+      windows: ${{ steps.python_tests.outputs.windows }}
+      linux: ${{ steps.python_tests.outputs.linux }}
+      bundled_windows: ${{ steps.bundled_tests.outputs.windows }}
+      bundled_linux: ${{ steps.bundled_tests.outputs.linux }}
     strategy:
       fail-fast: false
       matrix:
@@ -31,16 +36,40 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - name: Run offline Python tests
-        run: python -B -m unittest discover -s tests -v
+        id: python_tests
+        run: python -B tools/verify_matrix.py run
       - name: Run native integration tests
         run: node --test tests/test_dsh_native.cjs tests/test_abort.cjs
-      - name: Test installation and upgrades from published ZIPs
-        if: runner.os == 'Linux'
-        run: python -B tools/check_upgrade.py
+      - name: Check installations, upgrades and the isolated DSH ZIP
+        id: bundled_tests
+        run: python -B tools/check_upgrade.py --bundled-tests
+
+  check:
+    name: Verify cross-platform test coverage
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Compare Windows and Linux results
+        env:
+          WINDOWS_RESULTS: ${{ needs.test.outputs.windows }}
+          LINUX_RESULTS: ${{ needs.test.outputs.linux }}
+        run: python -B tools/verify_matrix.py check
+      - name: Compare Windows and Linux results from the DSH ZIP
+        env:
+          WINDOWS_RESULTS: ${{ needs.test.outputs.bundled_windows }}
+          LINUX_RESULTS: ${{ needs.test.outputs.bundled_linux }}
+        run: python -B tools/verify_matrix.py check --bundled
 
   publish:
     name: Publish declared packages
-    needs: test
+    needs: check
     if: >-
       github.event_name == 'push' &&
       github.repository == 'xiangshangdsb-lab/coordinate-codex-sessions' &&

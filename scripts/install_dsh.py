@@ -32,9 +32,9 @@ RUNTIME_FILES = (
     "scripts/auto.py", "scripts/auto_run.py", "scripts/board.py", "scripts/develop_files.py",
     "scripts/dsh_bridge.py", "scripts/dsh_check.py", "scripts/dsh_headless.py", "scripts/dsh_work.py",
     "scripts/dsh_work_files.py", "scripts/file_transaction.py", "scripts/install_dsh.py", "scripts/install_files.py",
-    "scripts/notify.py", "scripts/peer_files.py", "scripts/peer_interaction.py", "scripts/peer_permissions.py",
-    "scripts/peer_rpc.py", "scripts/review_context.py", "scripts/test_cleanup.py", "scripts/test_session_store.py",
-    "scripts/worker_models.py",
+    "scripts/native_agents.py", "scripts/notify.py", "scripts/peer_files.py", "scripts/peer_interaction.py",
+    "scripts/peer_permissions.py", "scripts/peer_rpc.py", "scripts/review_context.py", "scripts/test_cleanup.py",
+    "scripts/test_session_store.py", "scripts/worker_models.py",
 )
 
 

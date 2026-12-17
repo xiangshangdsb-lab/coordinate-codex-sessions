@@ -1,4 +1,5 @@
 """Offline smoke test of release ZIPs. Does not start Codex, DSH or cleanup."""
+import argparse
 from hashlib import sha256
 import json
 import os
@@ -9,7 +10,7 @@ import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from build_release import V1, V2, package_files
+from build_release import DSH_TESTS, V1, V2, package_files
 
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
@@ -68,11 +69,48 @@ def release(path, directory, current):
     return source, payload
 
 
-def invoke(home, script, *args, code=0):
-    environment = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "LANG") if key in os.environ}
+def isolated_environment(home):
+    # PowerShell needs PATHEXT to resolve commands such as cmd in the pipeline fixture.
+    keys = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "LANG")
+    environment = {key: os.environ[key] for key in keys if key in os.environ}
     environment.update(HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(home / "Codex 临时"),
                        DSH_HOME=str(home / "DSH 临时"), TMPDIR=str(home), TEMP=str(home), TMP=str(home),
                        PYTHONNOUSERSITE="1", PYTHONUTF8="1")
+    return environment
+
+
+def bundled_tests(source, home):
+    for rel in DSH_TESTS:
+        check((source / rel).is_file(), f"missing bundled test: {rel}")
+
+    def execute(command, **extra):
+        result = subprocess.run(command, cwd=source, env={**isolated_environment(home), **extra},
+                                stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+                                errors="replace", timeout=240)
+        check(result.returncode == 0, f"Bundled {command} failed (exit {result.returncode})\n"
+              f"{result.stdout[-2000:]}\n{result.stderr[-5000:]}")
+        return result.stdout
+
+    # -I -S excludes the runner's directory, user paths and installed packages.
+    # Publish the ID list only after both test processes have succeeded.
+    with TemporaryDirectory(dir=home) as staging:
+        report = Path(staging) / "python-results"
+        execute([sys.executable, "-I", "-S", "-B", "-X", "utf8", HERE / "verify_matrix.py", "run"],
+                GITHUB_OUTPUT=str(report))
+        line, = report.read_text(encoding="utf-8").splitlines()
+    results = json.loads(line.split("=", 1)[1])
+    print(f"  Bundled Python passed {len(results['passed'])} tests and skipped {len(results['skipped'])}")
+    node = execute(["node", "--test", "--test-reporter=tap", "tests/test_dsh_native.cjs", "tests/test_abort.cjs"])
+    summary = re.search(r"^# pass ([1-9]\d*)\s*$", node, re.MULTILINE)
+    check(summary, f"Bundled Node tests had no passing results\n{node[-2000:]}")
+    print(f"  Bundled Node passed {summary.group(1)} tests")
+    if "GITHUB_OUTPUT" in os.environ:
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+            print(line, file=stream)
+
+
+def invoke(home, script, *args, code=0):
+    environment = isolated_environment(home)
     process = subprocess.run([sys.executable, "-B", script, *args], env=environment, cwd=home,
                              stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=30)
     check(process.returncode == code,
@@ -118,7 +156,10 @@ def verify(home, payload, dsh):
         record = manifest["files"]
         guidance = (home / "AGENTS.md").read_bytes()
         check(guidance.startswith(NOTES + b"\r\n\r\n"), "lost V1 guidance")
-        block = guidance[len(NOTES) + 4:].removesuffix(b"\r\n").replace(b"\r\n", b"\n")
+        block = guidance[len(NOTES) + 4:]
+        if block.endswith(b"\r\n"):
+            block = block[:-2]
+        block = block.replace(b"\r\n", b"\n")
         check(block.count(b"<!-- BEGIN") == block.count(b"<!-- END") == 1, "duplicate routing")
         check(digest(block) == manifest["routing"], "wrong routing hash")
     check(installed.keys() == expected.keys(), f"extra / missing files {installed.keys() ^ expected.keys()}")
@@ -186,10 +227,12 @@ def verify_routing_change(home, before, guidance, *, retain):
     return expected
 
 
-def test_edition(root, name, previous, current, dist):
+def test_edition(root, name, previous, current, dist, *, bundled=False):
     dsh = name == "dsh-codex-task"
     old, old_payload = release(dist / previous / (name + ".zip"), root / "旧版本 解压", False)
     new, payload = release(dist / current / (name + ".zip"), root / "新版本 解压", True)
+    if bundled and dsh:
+        bundled_tests(new, root)
     for upgrade in (False, True):
         home = root / name / ("升级 安装" if upgrade else "首次 安装")
         profile = home / ("profiles/desktop/cordis.patch.yml" if dsh else "AGENTS.md")
@@ -225,11 +268,13 @@ def test_edition(root, name, previous, current, dist):
         print(f"  {home.name}: {count} installed hashes, routing, reinstall and edit protection passed")
 
 
-def run(dist):
+def run(dist, *, bundled=False):
     with TemporaryDirectory(prefix="升级 验证 ") as temp:
         for info in EDITIONS:
-            test_edition(Path(temp).resolve(strict=True), *info, dist)
+            test_edition(Path(temp).resolve(strict=True), *info, dist, bundled=bundled)
 
 
 if __name__ == "__main__":
-    run(MAIN / "dist")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bundled-tests", action="store_true", help="run current DSH ZIP tests (requires Node)")
+    run(MAIN / "dist", bundled=parser.parse_args().bundled_tests)
