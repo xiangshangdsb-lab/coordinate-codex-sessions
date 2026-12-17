@@ -145,3 +145,56 @@ class DesktopPinHandoff(unittest.TestCase):
         self.assertEqual(self.ui.invoke("finish")[1]["recents"]["status"], "checked")
         c.command.assert_called_once()
         c.cli.assert_called_once()
+
+    def test_database_swap_during_first_checkpoint_cannot_reset_initial_identity(self):
+        self.make_preferences()
+        saved = self.path.with_suffix(".original")
+        c = self.case
+        store = desktop.fixtures.store
+        save = store._save
+        changed = []
+
+        def swap(path, value):
+            save(path, value)
+            if path.name == "session-store.json" and not changed:
+                self.path.rename(saved)
+                self.make_preferences()
+                changed.append(True)
+
+        with patch.object(store, "_save", side_effect=swap):
+            code, result = self.ui.start()
+        self.assertEqual(changed, [True])
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        c.cli.assert_not_called()
+        self.assertTrue(c.paths[c.root].is_file())
+        self.path.unlink()
+        saved.rename(self.path)
+        self.assertEqual(self.ui.invoke("finish")[1]["recents"]["status"], "checked")
+        c.command.assert_called_once()
+        c.cli.assert_called_once()
+
+    def test_order_alone_cannot_authorize_after_loss_of_the_last_pin_source(self):
+        self.make_preferences()
+        c = self.case
+        legacy = c.home / ".codex-global-state.json"
+        changed = []
+
+        def prepare():
+            with desktop.fixtures.database(c.state) as db:
+                db.execute("ALTER TABLE threads RENAME COLUMN is_pinned TO unknown_flag")
+            with desktop.fixtures.database(self.path) as db:
+                db.execute("UPDATE settings SET key='app-server-pinned-thread-order-v1'")
+
+        def drop_at_last_owner_check(paths):
+            if not changed and (c.run_dir / f"delete-{c.root}.json").exists():
+                legacy.unlink()
+                changed.append(True)
+            return {"status": "no_owner_reported", "pids": []}
+
+        c.owners.side_effect = drop_at_last_owner_check
+        code, result = self.ui.start(prepare=prepare)
+        self.assertEqual(changed, [True])
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        c.cli.assert_not_called()
+        self.assertTrue(c.paths[c.root].is_file())
+        self.assertFalse((c.run_dir / f"delete-{c.root}.json").exists())
