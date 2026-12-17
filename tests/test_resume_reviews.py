@@ -88,6 +88,43 @@ class ResumeReviews(unittest.TestCase):
         self.resume(0, [(work.REVIEW, {self.pending[0]})])
         self.assertTrue({self.done, self.pending}.issubset(self.lookups))
 
+    def interrupt_with_constraints(self):
+        self.plan.update(deliverables=['Updated document', 'Review evidence'],
+                         acceptance=['Both reviews approved', 'Keep input unchanged'])
+        self.plan['tasks'][0].update(deliverables=['Revised a.txt'],
+                                     acceptance=['Replace before with after', 'Preserve input.txt'])
+        self.interrupt()
+        path = Path(self.args[3]) / 'plan.json'
+        stored = json.loads(path.read_text(encoding='utf-8'))
+        for field in ('deliverables', 'acceptance'):
+            self.assertEqual(stored.get(field), self.plan[field])
+            self.assertEqual(stored['tasks'][0].get(field), self.plan['tasks'][0][field])
+        return path, stored
+
+    def test_resume_preserves_constraints_and_completes_missing_review(self):
+        path, stored = self.interrupt_with_constraints()
+        self.resume(0, [(work.REVIEW, {self.pending[0]})])
+        self.assertTrue({self.done, self.pending}.issubset(self.lookups))
+        self.assertEqual(json.loads(path.read_text(encoding='utf-8')), stored)
+        self.assertEqual(self.input.read_bytes(), b'original')
+        result = json.loads((path.parent / 'result.json').read_text(encoding='utf-8'))
+        self.assertEqual(result['status'], 'applied')
+        self.assertEqual([row['path'] for row in result['changed_files']], ['a.txt'])
+
+    def test_changed_plan_acceptance_blocks_resume(self):
+        path, stored = self.interrupt_with_constraints()
+        stored['acceptance'][1] = 'Allow input changes'
+        path.write_text(json.dumps(stored), encoding='utf-8')
+        self.resume(1, [])
+        self.assertEqual(self.input.read_bytes(), b'original')
+
+    def test_changed_task_acceptance_blocks_resume(self):
+        path, stored = self.interrupt_with_constraints()
+        stored['tasks'][0]['acceptance'][0] = 'Keep the old text'
+        path.write_text(json.dumps(stored), encoding='utf-8')
+        self.resume(1, [])
+        self.assertEqual(self.input.read_bytes(), b'original')
+
     def test_live_review_is_not_resent(self):
         self.interrupt()['live'] = True
         self.resume(1, [])

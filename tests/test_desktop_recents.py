@@ -59,6 +59,158 @@ class DesktopRecents(unittest.TestCase):
         self.assertEqual(outcome["test"], {"status": "passed", "exit_code": 0})
         return code, outcome
 
+    def _run_with_writer_marker(self, event=None, *, desktop=True):
+        c = self.case
+        add_thread = c.add_thread
+        elapsed = 0.0
+        sleeps = []
+        markers = []
+
+        def create(*args, **kwargs):
+            thread = add_thread(*args, **kwargs)
+            if not markers:
+                marker = c.home / "thread-writer-locks" / f"{thread}.lock"
+                marker.touch()
+                markers.append(marker)
+            return thread
+
+        def advance(seconds):
+            nonlocal elapsed
+            sleeps.append(seconds)
+            self.assertLessEqual(len(sleeps), 128, "writer polling did not terminate")
+            self.assertGreater(seconds, 0)
+            previous = elapsed
+            elapsed += seconds
+            if event is not None:
+                event(previous, elapsed, markers[0])
+
+        c.owners.return_value = {"status": "no_owner_reported", "pids": []}
+        with patch.object(c, "add_thread", side_effect=create), \
+                patch.object(launcher, "_desktop_host", return_value=desktop), \
+                patch.multiple(fixtures.store.time, monotonic=lambda: elapsed, sleep=advance):
+            code, result = self.start()
+        # The launcher converts exceptions during cleanup to pending receipts.
+        self.assertLessEqual(len(sleeps), 128)
+        self.assertTrue(all(seconds > 0 for seconds in sleeps))
+        self.assertEqual(markers[0].name, f"{c.root}.lock")
+        return code, result, elapsed, markers[0]
+
+    def test_desktop_run_recovers_writer_released_at_nine_seconds_once(self):
+        c = self.case
+
+        def release(previous, now, marker):
+            if previous < 9 <= now:
+                c.cli.assert_not_called()
+                marker.unlink()
+
+        self.sidebar.side_effect = lambda titles: {"removed": [c.root], "remaining": []}
+        code, result, elapsed, marker = self._run_with_writer_marker(release)
+        self.assertGreaterEqual(elapsed, 9)
+        self.assertLessEqual(elapsed, 18)
+        self.assertFalse(marker.exists())
+        self.assertEqual((code, result["cleanup"]["status"]), (0, "complete"), result)
+        self.assertEqual(result["recents"]["status"], "checked")
+        self.assertEqual(result["recents"]["removed"], [c.root])
+        self.sidebar.assert_called_once_with({c.root: self.title})
+        self.assertFalse(c.paths[c.root].exists())
+        self.assertTrue(c.paths[c.sibling].is_file())
+        self.assertEqual(c.rows(), {("local", c.sibling, str(c.workspace), "same title")})
+        self.sidebar.side_effect = None
+        for _ in range(2):
+            code, result = self.invoke("finish")
+            self.assertEqual((code, result["cleanup"]["status"]), (0, "complete"))
+            self.assertEqual(result["recents"]["status"], "checked")
+        c.command.assert_called_once()
+        c.cli.assert_called_once()
+        self.assertEqual(c.cli.call_args.args[0][1:], ["delete", "--force", c.root])
+
+    def test_desktop_new_pin_after_six_seconds_blocks_writer_cleanup(self):
+        c = self.case
+
+        def pin(previous, now, marker):
+            if previous < 7 <= now:
+                with fixtures.database(c.state) as db:
+                    db.execute("UPDATE threads SET is_pinned=1 WHERE id=?", (c.root,))
+                marker.unlink()
+
+        code, result, elapsed, marker = self._run_with_writer_marker(pin)
+        self.assertGreaterEqual(elapsed, 7)
+        self.assertFalse(marker.exists())
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        self.assertIn("pinned", result["cleanup"]["results"][c.root]["reason"])
+        self.assertTrue(c.paths[c.root].is_file())
+        c.cli.assert_not_called()
+        self.sidebar.assert_not_called()
+
+    def test_desktop_new_owner_after_six_seconds_stops_writer_wait(self):
+        c = self.case
+        owner = {"status": "owner_reported", "pids": [1234]}
+        observed = []
+
+        def acquire(previous, now, marker):
+            if previous < 7 <= now:
+                observed.append(now)
+                c.owners.return_value = owner
+
+        code, result, elapsed, marker = self._run_with_writer_marker(acquire)
+        self.assertEqual(observed, [elapsed], "cleanup must stop waiting when the owner appears")
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        self.assertEqual(result["cleanup"]["results"][c.root]["lock_owners"], owner)
+        self.assertTrue(marker.is_file())
+        self.assertTrue(c.paths[c.root].is_file())
+        c.cli.assert_not_called()
+        self.sidebar.assert_not_called()
+
+    def test_desktop_persistent_markers_share_one_eighteen_second_budget(self):
+        c = self.case
+        elapsed = 0.0
+        sleeps = []
+        markers = {}
+
+        def launch(command, workspace, env):
+            with patch.dict(os.environ, env):
+                for _ in range(2):
+                    root = c.add_thread()
+                    launcher.record_created(workspace, root)
+                    markers[root] = c.home / "thread-writer-locks" / f"{root}.lock"
+                    markers[root].touch()
+            return {"status": "passed", "exit_code": 0}
+
+        def advance(seconds):
+            nonlocal elapsed
+            sleeps.append(seconds)
+            elapsed += seconds
+            self.assertLessEqual(len(sleeps), 128, "writer polling did not terminate")
+            self.assertGreater(seconds, 0)
+            self.assertLessEqual(elapsed, 18, "each root received a separate wait budget")
+
+        c.command.side_effect = launch
+        c.owners.return_value = {"status": "no_owner_reported", "pids": []}
+        with patch.multiple(fixtures.store.time, monotonic=lambda: elapsed, sleep=advance):
+            code, result = self.invoke("run", "--workspace", str(c.workspace), "--", "fixture-test")
+        self.assertLessEqual(len(sleeps), 128)
+        self.assertTrue(all(seconds > 0 for seconds in sleeps))
+        self.assertAlmostEqual(elapsed, 18.0)
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        self.assertEqual(set(result["cleanup"]["results"]), set(markers))
+        for root, marker in markers.items():
+            target = result["cleanup"]["results"][root]
+            self.assertEqual(target["status"], "pending")
+            self.assertEqual(target["lock_owners"], c.owners.return_value)
+            self.assertTrue(marker.is_file())
+            self.assertTrue(c.paths[root].is_file())
+        c.cli.assert_not_called()
+        self.sidebar.assert_not_called()
+
+    def test_non_desktop_run_keeps_six_second_writer_budget(self):
+        code, result, elapsed, marker = self._run_with_writer_marker(desktop=False)
+        self.assertAlmostEqual(elapsed, 6.0)
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        self.assertTrue(marker.is_file())
+        self.assertTrue(self.case.paths[self.case.root].is_file())
+        self.case.cli.assert_not_called()
+        self.sidebar.assert_not_called()
+
     def test_only_tagged_registered_roots_after_confirmed_deletion(self):
         c = self.case
 
