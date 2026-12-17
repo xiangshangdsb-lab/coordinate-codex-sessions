@@ -248,4 +248,115 @@ class RecentsStability(unittest.TestCase):
                                        good, good, good]
         outcome = self.ui.start()
         self.check_calls(5, 1)
-        self.receipt(outcome, "checked", 4, 3)
+        report = self.receipt(outcome, "checked", 4, 3)
+        self.assertEqual(report["refresh_attempts"], 5)
+
+    def test_invalid_final_refresh_cannot_return_a_successful_exit(self):
+        good = {"refreshed": True, "remaining": []}
+        self.ui.refresh.side_effect = [good, good, {"refreshed": 1, "remaining": []}]
+        code, result = self.ui.start()
+        self.check_calls(3, 1)
+        self.assertEqual((code, result["test"]["exit_code"], result["cleanup"]["status"]),
+                         (1, 0, "complete"))
+        report = result["recents"]
+        self.assertEqual(report["status"], "unverified")
+        self.assertEqual((report["refresh_attempts"], report["refreshes"], report["stable_checks"]),
+                         (3, 2, 0))
+
+    def test_repeated_residual_after_last_refresh_is_pending(self):
+        self.visible = {3, 6}
+        outcome = self.ui.start()
+        self.check_calls(6, 3)
+        report = self.receipt(outcome, "pending", 6, 0)
+        self.assertTrue(report["reason"])
+        self.assertEqual(report["removed"], [self.c.root])
+        self.assertEqual(report["reappeared"], [self.c.root])
+        self.assertEqual(report["remaining"], [])
+
+    def exercise_concurrent_write(self, mode):
+        # Use a separate real WAL writer after the first snapshot read. The writer
+        # must not block on the process that is about to hand off to Desktop.
+        c = self.c
+        with desktop.fixtures.database(c.state) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        pin_check = desktop.launcher.check_preference_pins
+        changes = []
+
+        def write_and_check(home, targets, verified):
+            pin_check(home, targets, verified)
+            if self.ui.refresh.call_count != 1 or (changes and mode != "busy"):
+                return
+            if len(changes) > 6:
+                raise AssertionError("retry must be bounded")
+            with desktop.fixtures.database(c.state) as db:
+                name = self.ui.title if mode == "conflict" else f"working {len(changes)}"
+                db.execute("UPDATE threads SET name=? WHERE id=?", (name, c.sibling))
+            changes.append(name)
+
+        self.visible = {1}
+        with patch.object(desktop.launcher, "check_preference_pins", side_effect=write_and_check):
+            outcome = self.ui.start()
+        self.assertTrue(changes)
+        self.assertLessEqual(len(changes), 6)
+        with desktop.fixtures.database(c.state) as db:
+            self.assertEqual(db.execute("SELECT name FROM threads WHERE id=?", (c.sibling,)).fetchone(),
+                             (changes[-1],))
+        return outcome
+
+    def test_unrelated_wal_commit_gets_a_fresh_snapshot(self):
+        result = self.exercise_concurrent_write("unrelated")
+        self.check_calls(4, 2)
+        self.receipt(result, "checked", 4, 3)
+
+    def test_changed_identity_in_new_snapshot_blocks_repair(self):
+        _, result = self.exercise_concurrent_write("conflict")
+        self.check_calls(1, 1)
+        self.assertIn("marker", result["recents"]["reason"])
+        self.assertEqual(result["recents"]["status"], "pending")
+
+    def test_continuously_changing_database_stops_without_archive(self):
+        _, result = self.exercise_concurrent_write("busy")
+        self.check_calls(1, 1)
+        self.assertEqual(result["recents"]["status"], "pending")
+        self.assertIn("database changed", result["recents"]["reason"])
+
+    def test_folded_project_limits_claim_to_recents_across_all_observations(self):
+        good = {"refreshed": True, "remaining": []}
+        self.ui.refresh.side_effect = [good, dict(good, scope="recents"), good]
+        report = self.receipt(self.ui.start(), "checked", 3, 3)
+        self.check_calls(3, 1)
+        self.assertEqual(report["scope"], "recents")
+
+    def test_initial_limited_view_cannot_be_promoted_to_a_full_sidebar(self):
+        self.ui.sidebar.side_effect = lambda titles: {"removed": [], "remaining": [], "scope": "recents"}
+        result = self.ui.start()
+        self.check_calls(3, 1)
+        self.assertEqual(self.receipt(result, "checked", 3, 3)["scope"], "recents")
+
+    def test_unrecognized_refresh_scope_is_not_evidence(self):
+        self.ui.refresh.side_effect = lambda titles: {"refreshed": True, "remaining": [], "scope": "unknown"}
+        self.rejected()
+
+    def test_replacing_catalog_with_same_contents_during_refresh_stops_action(self):
+        def observe(titles):
+            path = self.c.catalog
+            original = path.with_suffix(".old")
+            path.rename(original)
+            path.write_bytes(original.read_bytes())
+            return {"refreshed": True, "remaining": [self.c.root]}
+
+        self.ui.refresh.side_effect = observe
+        self.rejected()
+        self.assertTrue(self.c.catalog.with_suffix(".old").is_file())
+        self.assertTrue(self.c.catalog.is_file())
+
+    def test_during_refresh_changed_ancestor_never_receives_archive(self):
+        def observe(titles):
+            self.c.link(self.c.root, parent=self.c.sibling)
+            return {"refreshed": True, "remaining": [self.c.root]}
+
+        self.ui.refresh.side_effect = observe
+        self.rejected()
+        with desktop.fixtures.database(self.c.state) as db:
+            self.assertEqual(db.execute("SELECT * FROM thread_spawn_edges").fetchall(),
+                             [(self.c.sibling, self.c.root, "running")])

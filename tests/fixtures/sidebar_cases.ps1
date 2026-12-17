@@ -73,6 +73,7 @@ function Attach-Actions($row) {
 }
 
 $RefreshOnly = $false
+$RecentsScope = $false
 $expectations = [ordered]@{
     'heading-text-recent-absent' = 'checked/0'
     'heading-text-recent-target' = 'removed/1'
@@ -542,8 +543,13 @@ $results = @(foreach ($caseName in $expectations.Keys) {
     [pscustomobject]@{ case = $caseName; expected = $expectations[$caseName]; actual = $actual;
         pass = $actual -ceq $expectations[$caseName]; reason = $reason }
 })
-$results += @(foreach ($scenario in 'late-target','still-mounted','closed','empty','absent') {
+$results += @(foreach ($scenario in 'late-target','still-mounted','closed','empty','absent',
+        'other-folded','other-loading','other-folded-with-list','other-folded-disabled',
+        'other-folded-no-refresh','seen-before','other-folded-target') {
     $RefreshOnly = $true
+    $RecentsScope = $scenario -like 'other-*'
+    $recentsOnly = $false
+    if ($scenario -eq 'other-folded-no-refresh') { $RefreshOnly = $false }
     $refreshed = $false
     $entry = @{ id = $id; tag = "[CT:$id]"; title = "[CT:$id] Synthetic target"; short = $null }
     $entries = @($entry)
@@ -555,6 +561,20 @@ $results += @(foreach ($scenario in 'late-target','still-mounted','closed','empt
     $sidebarRoot = [Node]::new($fixtureWindow, 'Group', '', 'sidebar-foreground')
     $section = Add-Section $sidebarRoot 'Recents' 'Expanded'
     $null = Add-Row $section.list 'Recent witness'
+    if ($RecentsScope) {
+        $projects = Add-Section $sidebarRoot 'Projects' 'Expanded'
+        $projectItem = [Node]::new($projects.list, 'ListItem', '', '')
+        $folder = [Node]::new($projectItem, 'Group', 'Other project', 'group/cwd')
+        $folderButton = [Node]::new($folder, 'Button', 'Other project', 'sidebar-item group/folder-row')
+        $folderState = if ($scenario -eq 'other-loading') { 'Expanded' } else { 'Collapsed' }
+        Add-State $folderButton $folderState
+        if ($scenario -eq 'other-folded-disabled') { $folderButton.IsEnabled = $false }
+        if ($scenario -eq 'other-folded-with-list') {
+            $nested = [Node]::new($folder, 'List', '', '')
+            $null = Add-Row $nested 'Hidden'
+        }
+        $foreignToggle = $folderButton.Patterns['expand']
+    }
     $toggle = $section.header.Patterns['expand']
     $toggle.Owner = $section.owner
     $toggle.ListNode = $section.list
@@ -564,11 +584,15 @@ $results += @(foreach ($scenario in 'late-target','still-mounted','closed','empt
         $null = $section.owner.Children.Remove($section.list)
         $section.list.Parent = $null
     }
-    if ($scenario -in 'late-target','empty') {
+    if ($scenario -in 'late-target','empty','seen-before','other-folded-target') {
         $toggle.Replacement = [Node]::new($null, 'List', '', '')
-        if ($scenario -eq 'late-target') {
+        if ($scenario -in 'late-target','other-folded-target') {
             $null = Add-Row $toggle.Replacement 'Recent witness'
             Attach-Actions (Add-Row $toggle.Replacement $entry.title)
+        }
+        if ($scenario -eq 'seen-before') {
+            Attach-Actions (Add-Row $section.list $entry.title)
+            $null = Add-Row $toggle.Replacement 'Recent witness'
         }
     }
     $reason = ''
@@ -580,7 +604,14 @@ $results += @(foreach ($scenario in 'late-target','still-mounted','closed','empt
         } else { 'harness-error' }
     }
     $pass = $status -ne 'harness-error' -and !$archiveCounter.Calls -and !$removed.Count
-    if ($scenario -eq 'closed') {
+    if ($RecentsScope) {
+        $pass = $pass -and !$foreignToggle.Collapses -and !$foreignToggle.Expands -and
+            $foreignToggle.ExpandCollapseState.ToString() -eq $folderState
+    }
+    if (!$RefreshOnly) {
+        $pass = $pass -and !$toggle.Collapses -and !$toggle.Expands -and
+            $status -eq 'returned' -and !$remaining.Count -and $recentsOnly
+    } elseif ($scenario -eq 'closed') {
         $pass = $pass -and !$toggle.Collapses -and !$toggle.Expands -and
             $toggle.ExpandCollapseState -eq 'Collapsed' -and !$section.list.Parent
     } else {
@@ -588,9 +619,10 @@ $results += @(foreach ($scenario in 'late-target','still-mounted','closed','empt
             $toggle.ExpandCollapseState -eq 'Expanded' -and $toggle.ListNode.Parent -eq $section.owner -and
             $section.owner.Children.Contains($toggle.ListNode)
     }
-    if ($scenario -in 'late-target','absent') {
+    if ($scenario -in 'late-target','absent','other-folded','seen-before','other-folded-target') {
         $pass = $pass -and $status -eq 'returned' -and $refreshed -is [bool] -and $refreshed
-        if ($scenario -eq 'late-target') {
+        if ($scenario -eq 'other-folded') { $pass = $pass -and $recentsOnly }
+        if ($scenario -in 'late-target','seen-before','other-folded-target') {
             $pass = $pass -and $remaining.Count -eq 1 -and $remaining[0] -ceq $id
         } else { $pass = $pass -and !$remaining.Count }
     } else { $pass = $pass -and !$refreshed }
