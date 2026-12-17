@@ -1,27 +1,27 @@
 # 更新记录
 
-## 2026-12-17 · Codex Team v1.6.2 与 DSH-Codex Task v2.2.12 仓库候选包
+## 2026-12-17 · Codex Team v1.6.2 与 DSH-Codex Task v2.2.12
 
 ### 收尾验收
 
-| 主分支下载 | 仓库副本 | SHA-256 |
-| --- | --- | --- |
-| [Codex Team v1.6.2](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v1.6.2/codex-team.zip) | [26 个文件](dist/v1.6.2/codex-team.zip) | `b2ccaafc402514df9fe2c51856a14af9bd937e689db9b488cd31adbe0ecae4af` |
-| [DSH-Codex Task v2.2.12](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v2.2.12/dsh-codex-task.zip) | [42 个文件](dist/v2.2.12/dsh-codex-task.zip) | `c3534b4d3d46a02c0e05f4bdaeafe1a8827d2013b4d878fb2312d78160e24322` |
+| 正式版 | Release 附件 | 仓库副本 | SHA-256 |
+| --- | --- | --- | --- |
+| [Codex Team v1.6.2](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.6.2) | [codex-team.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.2/codex-team.zip) | [26 个文件](dist/v1.6.2/codex-team.zip) | `b2ccaafc402514df9fe2c51856a14af9bd937e689db9b488cd31adbe0ecae4af` |
+| [DSH-Codex Task v2.2.12](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.2.12) | [dsh-codex-task.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.12/dsh-codex-task.zip) | [42 个文件](dist/v2.2.12/dsh-codex-task.zip) | `c3534b4d3d46a02c0e05f4bdaeafe1a8827d2013b4d878fb2312d78160e24322` |
 
 #### 修复内容
 
 - V1 一次性桌面测试收尾会逐条核对原回执并调用原生归档。首次空列表不计入通过次数。工具在同一窗口收起并重新展开“最近”，确认列表确实卸载又恢复，最多尝试 6 次。只有连续 3 次有效刷新无残留才返回 `checked`。已折叠的其他项目保持原状，回执注明核验范围。
 - 每次刷新前后复查源会话、关联、日志、锁、置顶、数据库文件身份和全宿主标记。桌面目录回写时，只有已确认删除的本地目标可在原凭据约束下做精确修复。事务内再次排除同号或标题标记冲突。无关写入使读快照过期时重新读取。观察到源 UUID 重现时持久撤销旧凭据。
 - `finish` 保留原测试结果，已删除目标只做复查。用 `refresh_attempts`、`refreshes`、`stable_checks` 区分尝试、有效刷新和连续通过。重新显示的标题、已移除条目和仍需处理的目标分别记在 `reappeared`、`removed` 和 `remaining`。[收尾操作和边界](references/test-cleanup.md#刷新后复查)
-- 保留模型策略、独立互审和递归委派。V2 候选包仅同步共享收尾文件、说明和版本号。DSH 工作者不登记 V1 测试根，不调用 Windows 侧栏助手。
+- 保留模型策略、独立互审和递归委派。V2 仅同步共享收尾文件、说明和版本号。DSH 工作者不登记 V1 测试根，不调用 Windows 侧栏助手。
 
 #### 验证记录
 
 | 场景 | 观察结果 |
 | --- | --- |
 | Windows 桌面正常入口 | 从 Codex Desktop 主聊天启动已安装的 V1，装箱项目由两个独立根完成并交叉复核，18,611 组核算通过。先实测两个 UUID 标题都显示在“最近”。一次自动收尾逐条移除两条，3 次刷新均无残留，启动器退出码为 0。 |
-| 首屏漏报 | 只对首次检查注入空结果。真实桌面刷新重新找到标记条目，原生归档后又连续 3 次刷新均为空。注入用于复现时间差，不能据此推断真实客户端的延迟分布。 |
+| 首屏漏报 | 只对首次检查注入空结果。真实桌面刷新重新找到标记条目，原生归档后又连续 3 次刷新均未发现该条目。注入用于复现时间差，不能据此推断真实客户端的延迟分布。 |
 | 跨批次复查 | 在客户端目录再次同步后，合并本轮 8 批共 13 个 ID，另行刷新 3 次。每次都用独立的界面读取核对“最近”和已挂载的侧栏，均未匹配到目标。后台没有这些 ID 的状态行、关联边、目录项、日志、索引或写锁。原有未归档会话仍在。 |
 | 开发中的失败与恢复 | 测试脚本曾误判 Windows 路径写法，改为比较实际目录身份。另一次会议项目的 756 组业务核算通过，但 155 秒内未观察到两条标题，按失败保留退出码，未计入成功样本。两次均完成后台清理。另一次归档后仍有一条，改成逐条处理后用同一回执清除，未重跑任务或再次删除源会话。 |
 | 离线回归 | 仓库 Python 在 Windows 通过 498 项，另 5 项为 Linux/POSIX 专用。Ubuntu 通过 500 项，另 3 项为 Windows 专用。两端合并按 ID 核验 503 项。Windows 内存控件夹具覆盖 117 个场景。两端各通过 9 项 Node 测试。 |

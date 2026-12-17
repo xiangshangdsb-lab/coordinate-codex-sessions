@@ -6,12 +6,10 @@
 
 两个版本可以独立使用。按你平时从哪里发起工作来选。
 
-**需要修复测试会话刷新后重新出现的问题时，请下载 [Codex Team v1.6.2 仓库候选包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v1.6.2/codex-team.zip)。** 解压到已安装目录以外，按[第一版安装步骤](#安装)升级。此修复只在 V1 的一次性桌面测试收尾时启用。下表保留正式 Release 的下载入口。
-
 | 在哪里给目标 | 正式版 | 谁负责交付 | 直接下载 |
 | --- | --- | --- | --- |
-| Codex 主聊天 | [Codex Team v1.6.1](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.6.1) | Codex 主聊天组织独立组员、交叉复核和项目验收 | [codex-team.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.1/codex-team.zip) |
-| DeepSeek Harness 项目聊天 | [DSH-Codex Task v2.2.11](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.2.11) | DSH 选择人数并派工，跟进互审、写回和项目测试 | [dsh-codex-task.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.11/dsh-codex-task.zip) |
+| Codex 主聊天 | [Codex Team v1.6.2](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.6.2) | Codex 主聊天组织独立组员、交叉复核和项目验收 | [codex-team.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.2/codex-team.zip) |
+| DeepSeek Harness 项目聊天 | [DSH-Codex Task v2.2.12](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.2.12) | DSH 选择人数并派工，跟进互审、写回和项目测试 | [dsh-codex-task.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.12/dsh-codex-task.zip) |
 
 [安装与升级](#安装) · [版本验证](#版本验证) · [变更与 SHA-256](CHANGELOG.md) · [GitHub Actions](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/actions/workflows/verify.yml)
 
@@ -29,15 +27,17 @@
 
 ## 本次更新
 
-主分支的 Codex Team v1.6.2 修复了桌面列表暂时为空就通过验收的问题。每条归档前单独复查本轮授权。程序实际收起并重新展开“最近”，连续 3 次刷新均无残留才确认通过。重新出现时先查归属，再处理并重新计数。DSH-Codex Task v2.2.12 仅同步共享文件，保留原有派工、权限和模型配置。[验收记录与两个候选包](CHANGELOG.md#收尾验收)
+**Codex Team v1.6.2** 修复了 Windows 桌面测试会话在“最近”刷新后重新出现的问题。一次性测试结束后，程序逐条核对本轮登记的会话，再调用桌面归档。收起并重新展开“最近”后，连续 3 次确认没有本轮残留才通过。若条目再次出现，程序会重新核对归属，处理后从头计数。正常工作会话不参与这套清理。
 
-### 正式版已有功能
+**DSH-Codex Task v2.2.12** 同步共享收尾组件和说明。DSH 派工、权限和模型配置保持不变，DSH 会话不会触发上述桌面清理。[本次验证记录与安装包校验值](CHANGELOG.md#收尾验收)
+
+### 协作与恢复
 
 - **明确交付要求。** V1 的团队计划和单项任务可分别填写 `deliverables`、`acceptance`。作者看到共同要求、自己的任务和必要依赖。复核人能核对完整要求与候选组合。原有只写 `goal` 的计划仍然可用。[计划示例](references/development.md)
 - **中断后只补缺项。** V1 组长用 `--status` 查看原回执，确认原执行者退出后，在原工作区和运行目录用 `--resume` 接续。已核实的有效答复继续复用。候选改变后重新互审，状态不明时不重派。v1.6.0 的旧记录仍按原提示和签名校验。[恢复方法](references/development.md#启动与恢复)
 - **核查原生助手。** 回执记录可观测的父子关系和回合状态。有 `pending_agents` 时，原进程退出后可用 `--refresh-agents` 查询最新状态，复查过程不派工。`checked` 表示已记录的助手没有待定项，失败和中断会单独列出。
 - **一次性测试收尾。** 仅收尾本轮登记且归属明确的测试会话。Desktop 只剩无主写锁标记时，整批最多等待 18 秒。后台清理和 Recents 复查分别出具结果。[收尾与重查](references/test-cleanup.md)
-- **独立安装包。** V2 补齐共享模块 `native_agents.py`。如果下载过同版本候选 ZIP，请用上表的正式附件升级。DSH 保留自己的派工、模型和恢复流程。
+- **独立安装包。** V2 包含所需的共享模块和随包测试，可以单独解压安装。
 
 **模型与强度。** V1 新建组员默认 `gpt-6.3-astra / ultra`，按任务或整组指定的模型和强度逐字段生效。临时低强度测试可传 `--effort low` 或在计划顶层写 `{"profile":{"effort":"low"}}`。不支持的组合会报错，续跑沿用原设置。V2 默认 `gpt-6.2-sol / ultra`，`routine` 用 `gpt-6.2-sol / medium`，`complex` 用 `gpt-6.2-astra / ultra`。
 
@@ -106,7 +106,7 @@ python -X utf8 $entry --workspace . --peers 3 --routes 10 --goal '比较十条�
 
 ## 版本验证
 
-主分支候选包在 Windows 和 Ubuntu 分别运行完整测试，再按用例 ID 核对结果。两个系统都跳过某项、清单不一致、证据缺失或有失败时，[发布工作流](.github/workflows/verify.yml) 会阻止发布。GitHub Actions 中的 **Verify cross-platform test coverage** 会列出只在一个系统通过的用例。
+发布前在 Windows 和 Ubuntu 分别运行完整测试，再按用例 ID 核对结果。两个系统都跳过某项、清单不一致、证据缺失或有失败时，[发布工作流](.github/workflows/verify.yml) 会阻止发布。GitHub Actions 中的 **Verify cross-platform test coverage** 会列出只在一个系统通过的用例。
 
 | 检查 | Windows | Ubuntu | 合并核验 |
 | --- | --- | --- | --- |
@@ -129,11 +129,11 @@ python -B tools/publish_releases.py
 
 ### Codex Team v1.6.2 桌面实测
 
-从 Windows Codex Desktop 主聊天运行安装版，用装箱项目验证正常入口。两条测试会话分别完成装箱和面单计算，交叉复核后，组长验证了 18,611 组输入。先确认两条标题都已显示在“最近”，随后自动逐条移除，连续 3 次刷新均为空。另在真实窗口中模拟首屏漏报，验证刷新能找到本轮条目并重新核验归档。完整过程和限制见[收尾验收](CHANGELOG.md#收尾验收)。
+从 Windows Codex Desktop 主聊天运行安装版，用装箱项目验证正常入口。两条测试会话分别完成装箱和面单计算，交叉复核后，组长验证了 18,611 组输入。先确认两条标题都已显示在“最近”，随后自动逐条移除，连续 3 次刷新均未再看到这两条会话。另在真实窗口中模拟首屏漏报，验证刷新能找到本轮条目并重新核验归档。客户端再次同步后，合并检查 8 批共 13 个测试 ID，连续 3 次刷新均未发现残留。完整过程和限制见[收尾验收](CHANGELOG.md#收尾验收)。
 
 ### Codex Team v1.6.1 桌面实测
 
-下列 Windows 记录来自 Codex Desktop 和本机 App Server。DSH-Codex Task v2.2.11 本次验证了随包程序、原生工具的离线测试和安装升级，未重新执行 DSH Desktop 账号派工。未模拟操作系统崩溃或断电。
+下列 Windows 记录来自 Codex Desktop 和本机 App Server。DSH-Codex Task v2.2.11 当时验证了随包程序、原生工具的离线测试和安装升级，未重新执行 DSH Desktop 账号派工。未模拟操作系统崩溃或断电。
 
 | 场景 | Windows 本机实测 |
 | --- | --- |
