@@ -23,7 +23,12 @@ def _digest(value):
 
 def _check_windows_acl(sddl, user_sid, default_owner, directory):
     owner, sep, acl = sddl.partition('D:')
-    _check(sep and owner == 'O:' + user_sid)
+    # SDDL uses short aliases. Elevated tokens can assign new objects to
+    # Administrators, but membership alone must never authorize that owner.
+    admins = 'S-1-5-32-544'
+    principal = {'BA': admins, 'SY': 'S-1-5-18'}.get(owner[2:], owner[2:])
+    _check(sep and owner.startswith('O:') and
+           (principal == user_sid or principal == default_owner == admins))
     flags, first, rules = acl.partition('(')
     _check(first and re.fullmatch('(?:P|AI|AR)*', flags))
     # A shared parent must not be able to grant access by inheritance.
@@ -42,23 +47,34 @@ def _private_windows(path, directory):
     kernel = c.WinDLL('kernel32', use_last_error=True)
     size = w.DWORD()
     token = w.HANDLE()
-    sid, sddl = w.LPWSTR(), w.LPWSTR()
+    sddl = w.LPWSTR()
+
+    def token_sid(info_class):
+        # TOKEN_USER and TOKEN_OWNER both start with a PSID.
+        length, sid = w.DWORD(), w.LPWSTR()
+        api.GetTokenInformation(token, info_class, None, 0, c.byref(length))
+        _check(length.value >= c.sizeof(c.c_void_p))
+        buf = c.create_string_buffer(length.value)
+        _check(api.GetTokenInformation(token, info_class, buf, length, c.byref(length)))
+        _check(api.ConvertSidToStringSidW(c.c_void_p.from_buffer(buf), c.byref(sid)))
+        try:
+            return sid.value
+        finally:
+            kernel.LocalFree(sid)
+
     _check(api.OpenProcessToken(w.HANDLE(-1), 8, c.byref(token)))
     try:
-        api.GetTokenInformation(token, 1, None, 0, c.byref(size))
-        user = c.create_string_buffer(size.value)
-        _check(api.GetTokenInformation(token, 1, user, size, c.byref(size)))
-        _check(api.ConvertSidToStringSidW(c.c_void_p.from_buffer(user), c.byref(sid)))
+        user = token_sid(1)   # TokenUser
+        owner = token_sid(4)  # TokenOwner
         # OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
         api.GetFileSecurityW(str(path), 5, None, 0, c.byref(size))
         descriptor = c.create_string_buffer(size.value)
         _check(api.GetFileSecurityW(str(path), 5, descriptor, size, c.byref(size)))
         _check(api.ConvertSecurityDescriptorToStringSecurityDescriptorW(
             descriptor, 1, 5, c.byref(sddl), None))
-        _check_windows_acl(sddl.value, sid.value, sid.value, directory)
+        _check_windows_acl(sddl.value, user, owner, directory)
     finally:
         kernel.CloseHandle(token)
-        kernel.LocalFree(sid)
         kernel.LocalFree(sddl)
 
 
