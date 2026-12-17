@@ -25,7 +25,7 @@ description: Codex Team 在 Codex 中用中文关键词「子主会话」调用�
 
 仅在可信专用工作区用 [test_cleanup.py](scripts/test_cleanup.py) 包住 V1 一次性宿主测试、验收和存证。等待能派工的参与者退出，有并发风险时隔离 `CODEX_HOME` 或暂缓。纯 CLI 或 stdio 测试加 `--cli-only`。成败均按本轮创建回执的真实 ID 清理新会话和归属已核实的原生后代，保留正常及复用聊天。
 
-分别核对测试退出码、后台 `cleanup` 和适用时的 Desktop Recents 侧栏 `recents`。归属或活动存疑时保留 `pending`，界面证据不足时如实报告 `unverified`。组长按[测试收尾说明](references/test-cleanup.md)自主排查占用和重复显示，包括已结束的原生助手遗留写锁。证据齐全后用已封存的原目录执行 `finish --run-dir DIR` 复查。
+分别核对测试退出码、后台 `cleanup` 和适用时的 Desktop 侧栏 `recents`。收尾程序自动刷新“最近”，发现本轮条目再现时重新核验身份并处理。仅在 `checked` 且连续 3 次刷新无残留时报告侧栏通过。遇到 `pending` 或 `unverified`，组长按[测试收尾说明](references/test-cleanup.md)排查占用、重复显示和证据缺口，条件恢复后对原封存目录执行 `finish --run-dir DIR`。保护正常聊天，不重跑原测试。
 
 ## 只读调查
 

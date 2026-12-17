@@ -518,7 +518,7 @@ def _absent_source(state, thread_id, tree, inspect_resources, result, intent):
     return pins
 
 
-def _repair_catalog(path, home, workspace, thread_id, proof, result, check_absent):
+def _repair_catalog(path, home, workspace, thread_id, proof, result, check_absent, sidebar_targets=()):
     info = _file(path)
     if info is None or info.st_nlink != 1:
         raise Hold('Desktop database is missing or linked')
@@ -527,6 +527,14 @@ def _repair_catalog(path, home, workspace, thread_id, proof, result, check_absen
         db.execute('PRAGMA trusted_schema=OFF')
         db.execute('PRAGMA foreign_keys=ON')
         db.execute('BEGIN IMMEDIATE')
+        # Keep the all-host collision check and deletion under the same writer lock.
+        for uid in sidebar_targets:
+            matches = db.execute(
+                "SELECT host_id, thread_id FROM main.local_thread_catalog "
+                "WHERE thread_id = ? COLLATE NOCASE OR instr(lower(display_title), ?)",
+                (uid, f'[ct:{uid}]'))
+            if any(tuple(match) != ('local', uid) for match in matches):
+                raise Hold('conflicting Desktop catalog identity during sidebar repair')
         row = _catalog_row(db, thread_id, workspace, proof)
         if row:
             _catalog_write_guard(db, thread_id)
@@ -547,7 +555,8 @@ def _repair_catalog(path, home, workspace, thread_id, proof, result, check_absen
 
 
 def _verify(state, home, workspace, thread_id, tree, started, ended, result, intent, *,
-            desktop_catalog, record_flag, allow_unused=False, repair=False, allow_marker_wait=False, expected_row=None, recovering=False):
+            desktop_catalog, record_flag, allow_unused=False, repair=False, allow_marker_wait=False, expected_row=None, recovering=False,
+            sidebar_targets=()):
     if result.pop('existing_lock_markers', None):
         result.pop('lock_owners', None)
     proof = tree[thread_id]
@@ -657,7 +666,7 @@ def _verify(state, home, workspace, thread_id, tree, started, ended, result, int
             if _file(intent) is None or json.loads(intent.read_text(encoding='utf-8')) != evidence['sha256']:
                 raise Hold('orphan repair needs a verified deletion attempt for this transcript')
             if repair:
-                _repair_catalog(path, home, workspace, thread_id, proof, result, check_absent)
+                _repair_catalog(path, home, workspace, thread_id, proof, result, check_absent, sidebar_targets)
         return None
     _check_pins(home, thread_id, row, catalog_row)
     existing = [p for p in resources if _file(p) is not None]
@@ -678,6 +687,34 @@ def _verify(state, home, workspace, thread_id, tree, started, ended, result, int
             raise LingeringWriterMarker(f'writer lock marker remains for {thread_id}')
         raise Hold('writer lock remains after the deletion attempt')
     return row
+
+
+def revoke_returned_sources(directory, thread_ids):
+    """Invalidate old deletion intents when a sidebar snapshot sees live state."""
+    for thread_id in thread_ids:
+        _mark_reappearance(directory / f'delete-{_uuid(thread_id)}.json')
+
+
+def recheck_deleted_target(directory, binding, targets, thread_id, *, repair=False):
+    """Revalidate a confirmed deletion without a dispatch path during UI handoff."""
+    home = Path(binding['home'])
+    tree = targets[thread_id]
+    proof = tree[thread_id]
+    intent = directory / f'delete-{_uuid(thread_id)}.json'
+    if (proof.get('confirmed_absent') is not True or proof.get('uncertain_dispatch')
+            or _file(intent.with_suffix('.cancelled')) or _file(intent.with_suffix('.revoked'))):
+        raise Hold('invalid deletion evidence for sidebar verification')
+
+    def confirm_only(existing, key):
+        if key != 'confirmed_absent' or existing.get(key) is not True:
+            raise Hold('unconfirmed deletion evidence for sidebar verification')
+
+    result = {}
+    _verify(home / 'state_5.sqlite', home, Path(binding['workspace']), thread_id, tree,
+            binding['started'], binding['ended'], result, intent,
+            desktop_catalog=lambda: home / 'sqlite' / 'codex.db', record_flag=confirm_only,
+            allow_unused=thread_id in binding['roots'], repair=repair, sidebar_targets=targets)
+    return result['catalog']
 
 
 def _confirm_unused(executable, workspace, thread_id, title):

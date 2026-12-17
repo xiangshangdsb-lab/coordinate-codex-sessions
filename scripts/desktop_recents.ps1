@@ -1,4 +1,5 @@
 using namespace System.Windows.Automation
+param([switch]$RefreshOnly, [switch]$RecentsScope)
 $ErrorActionPreference = 'Stop'
 $WarningPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'
@@ -286,7 +287,7 @@ function Find-Target($nodes, $entry) {
             $value = $node.GetCachedPropertyValue([ValuePattern]::ValueProperty, $true)
             $valueMatches = $value -is [string] -and ($value -ieq $entry.id -or $value -ieq $threadUri)
         }
-        if ($info.Name.IndexOf($entry.tag, [StringComparison]::OrdinalIgnoreCase) -lt 0 -and
+        if (([string]$info.Name).IndexOf($entry.tag, [StringComparison]::OrdinalIgnoreCase) -lt 0 -and
             $info.AutomationId -ine $entry.id -and $info.AutomationId -ine $threadUri -and !$valueMatches) { continue }
         if ($isChat) {
             if ($hit -or !($entry.title.Equals($info.Name) -or $info.Name.Equals($entry.short))) { throw 'ambiguous title' }
@@ -475,6 +476,50 @@ function Assert-OpenList($list, $absence = $false) {
     } else { throw 'unverified list owner' }
 }
 
+function Update-Recents {
+    $original = $view.anchors
+    $section = $original[2]
+    $pattern = $null
+    if (!$original[3].TryGetCurrentPattern([ExpandCollapsePattern]::Pattern, [ref]$pattern) -or
+        $pattern.Current.ExpandCollapseState -ne [ExpandCollapseState]::Expanded) { throw 'not expanded' }
+    try {
+        $pattern.Collapse()
+        for ($attempt = 0; $attempt -lt 40; $attempt++) {
+            if ($pattern.Current.ExpandCollapseState -eq [ExpandCollapseState]::Collapsed -and
+                !$section.FindAll([TreeScope]::Descendants, $listCondition).Count) { break }
+            Start-Sleep -Milliseconds 50
+        }
+        if ($attempt -eq 40) { throw 'Recents still mounted' }
+    } finally {
+        $pattern.Expand()
+    }
+
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
+        if ($pattern.Current.ExpandCollapseState -eq [ExpandCollapseState]::Expanded) {
+            $lists = $section.FindAll([TreeScope]::Descendants, $listCondition)
+            $ready = $lists.Count -gt 0
+            foreach ($list in $lists) {
+                if (!(Get-RowElements $list | Where-Object { Test-OwnedRow $_ $list } | Select-Object -First 1)) {
+                    $ready = $false
+                    break
+                }
+            }
+            if ($ready) { break }
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    if ($attempt -eq 40) { throw 'Recents not loaded' }
+    Start-Sleep -Milliseconds 300
+    # Lists may be replaced. Reauthenticate the entire tree and compare its fixed anchors.
+    $view.anchors = $null
+    $fresh = @(Get-SidebarNodes)
+    for ($i = 0; $i -lt 5; $i++) {
+        if (![Automation]::Compare($original[$i], $view.anchors[$i])) { throw 'view changed' }
+    }
+    if ($pattern.Current.ExpandCollapseState -ne [ExpandCollapseState]::Expanded) { throw 'collapsed' }
+    $fresh
+}
+
 function Get-Action($row, $entry) {
     $branch = Get-Branch $row $true $entry.id
     if (!$branch) { return }
@@ -555,8 +600,10 @@ try {
     $tokens = [regex]::Matches($raw, '"(?:\\.|[^"\\])*"\s*(:)?')
     if (@($tokens | Where-Object { $_.Groups[1].Success }).Count -ne $entries.Count) { throw 'keys' }
 
+    if ($RefreshOnly -and !$entries.Count) { throw 'empty refresh' }
     $removed = @()
     $remaining = @()
+    $retryable = @()
     if ($entries.Count) {
         Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
         $package = @(Get-AppxPackage -Name OpenAI.Codex)
@@ -586,7 +633,14 @@ try {
 
         $view = @{}
         $invoked = @{}
+        $recentsOnly = $false
         $nodes = @(Get-SidebarNodes)
+        if ($RefreshOnly) {
+            foreach ($entry in $entries) {
+                $entry.seen = [bool](Find-Target $nodes $entry)
+            }
+            $nodes = @(Update-Recents)
+        }
         # Remember each initially marked row, including protected rows later in the batch.
         foreach ($node in $nodes) {
             $info = $node.Cached
@@ -599,6 +653,7 @@ try {
             }
         }
         foreach ($entry in $entries) {
+            if ($RefreshOnly) { break }
             $row = Find-Target $nodes $entry
             if (!$row -or !$entry.row) { continue }
             if (![Automation]::Compare($entry.row, $row)) { throw 'row changed' }
@@ -625,7 +680,16 @@ try {
         }
         foreach ($entry in $entries) {
             $row = Find-Target $nodes $entry
-            if ($row) { $remaining += $entry.id; continue }
+            if ($row) {
+                $remaining += $entry.id
+                # Only an issued, still eligible action can be reconsidered after
+                # a separate refresh. A pinned or selected row stays protected.
+                if (!$RefreshOnly -and $invoked.ContainsKey($entry.id) -and (Get-Action $row $entry)) {
+                    $retryable += $entry.id
+                }
+                continue
+            }
+            if ($RefreshOnly -and $entry.seen) { $remaining += $entry.id }
             if (!$invoked.ContainsKey($entry.id)) {
                 if (!$view.absenceChecked) {
                     foreach ($mounted in $nodes) {
@@ -637,10 +701,20 @@ try {
                         # A folder without a child list may be an explicit leaf.
                         $part = $binding.header
                         $state = $null
-                        if ($part.TryGetCurrentPattern([ExpandCollapsePattern]::Pattern, [ref]$state) -and
-                            $state.Current.ExpandCollapseState -ne [ExpandCollapseState]::LeafNode -and
-                            !($state.Current.ExpandCollapseState -eq [ExpandCollapseState]::Expanded -and
-                              (Test-EmptyFolder $binding.owner))) { throw 'folder list missing' }
+                        if ($part.TryGetCurrentPattern([ExpandCollapsePattern]::Pattern, [ref]$state)) {
+                            $folderState = $state.Current.ExpandCollapseState
+                            if ($RecentsScope -and $folderState -eq [ExpandCollapseState]::Collapsed -and
+                                $part.Current.IsEnabled -and !$binding.ownsList -and
+                                !$binding.owner.FindAll([TreeScope]::Descendants, $listCondition).Count -and
+                                !(Get-RowElements $binding.owner)) {
+                                # Never open a user's folded project to certify Recents.
+                                # Its unmounted contents are outside the narrower claim.
+                                $recentsOnly = $true
+                                $part = $walker.GetParent($part)
+                            } elseif ($folderState -ne [ExpandCollapseState]::LeafNode -and
+                                      !($folderState -eq [ExpandCollapseState]::Expanded -and
+                                        (Test-EmptyFolder $binding.owner))) { throw 'folder list missing' }
+                        }
                         while ($part -and ![Automation]::Compare($part, $binding.owner)) {
                             Assert-NotCollapsed $part ([Automation]::Compare($part, $binding.header))
                             $part = $walker.GetParent($part)
@@ -660,6 +734,14 @@ try {
                 !(Test-OwnedRow $peer $prior.owner)) { throw 'list unloaded' }
             $removed += $entry.id
         }
+        if ($RefreshOnly) { $refreshed = $true }
     }
-    [Console]::Out.WriteLine((ConvertTo-Json -Compress @{removed=$removed; remaining=$remaining}))
+    if ($RefreshOnly) {
+        $reply = @{refreshed=$refreshed; remaining=$remaining}
+    } else {
+        $reply = @{removed=$removed; remaining=$remaining}
+        if ($retryable.Count) { $reply.retryable = $retryable }
+    }
+    if ($recentsOnly) { $reply.scope = 'recents' }
+    [Console]::Out.WriteLine((ConvertTo-Json -Compress $reply))
 } catch { exit 1 }

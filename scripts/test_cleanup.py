@@ -15,11 +15,16 @@ import time
 from uuid import UUID
 
 from auto import load, run_lock, write_json
-from test_session_store import PIN_KEYS, _file, _read_db, _unique_fields, check_preference_pins, clean_registered
+from test_session_store import (
+    PIN_KEYS, _file, _read_db, _unique_fields, check_preference_pins, clean_registered,
+    recheck_deleted_target, revoke_returned_sources,
+)
 
 RUN_ENV = "CODEX_TEAM_TEST_RUN"
 TOKEN_ENV = "CODEX_TEAM_TEST_TOKEN"
 SIDEBAR_SCRIPT = Path(__file__).resolve().with_name("desktop_recents.ps1")
+STABLE_REFRESHES = 3
+MAX_REFRESH_ATTEMPTS = 6
 
 
 def _desktop_host(home, coordinator):
@@ -38,6 +43,14 @@ def _desktop_run(run):
 
 
 def _sidebar(titles):
+    return _sidebar_process(titles)
+
+
+def _refresh_sidebar(titles):
+    return _sidebar_process(titles, "-RefreshOnly")
+
+
+def _sidebar_process(titles, *options):
     import ctypes
 
     if os.name != "nt" or SIDEBAR_SCRIPT.resolve(strict=True) != SIDEBAR_SCRIPT:
@@ -48,7 +61,7 @@ def _sidebar(titles):
     powershell = Path(system.value) / "WindowsPowerShell/v1.0/powershell.exe"
     process = subprocess.run(
         [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
-         "-File", str(SIDEBAR_SCRIPT)],
+         "-File", str(SIDEBAR_SCRIPT), "-RecentsScope", *options],
         input=json.dumps(titles, ensure_ascii=True).encode("ascii"), capture_output=True, check=True,
         creationflags=subprocess.CREATE_NO_WINDOW, timeout=30,
     )
@@ -278,7 +291,20 @@ def _save_result(directory, result):
     return result
 
 
-def _verify_sidebar_absence(home, roots):
+def _sidebar_files(home):
+    catalog = home / "sqlite" / "codex.db"
+    dev = catalog.with_name("codex-dev.db")
+    identities = {}
+    for path in (home / "state_5.sqlite", catalog, dev):
+        info = _file(path)
+        identities[path] = None if info is None else (info.st_dev, info.st_ino)
+    if identities[dev] is None and any(
+            _file(dev.with_name(dev.name + suffix)) for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError("Incomplete Desktop development catalog")
+    return identities
+
+
+def _verify_sidebar_absence(home, roots, identities, on_return, repairable=()):
     # UIA has no stable thread ID. Check every host and both state title fields.
     catalog = home / "sqlite" / "codex.db"
     catalog_fields = ("local_thread_catalog", "thread_id", ("display_title",))
@@ -286,20 +312,24 @@ def _verify_sidebar_absence(home, roots):
                (catalog, *catalog_fields)]
     dev = catalog.with_name("codex-dev.db")
 
-    def file_identities():
-        identities = {}
-        for path in (home / "state_5.sqlite", catalog, dev):
-            info = _file(path)
-            identities[path] = None if info is None else (info.st_dev, info.st_ino)
-        if identities[dev] is None and any(
-                _file(dev.with_name(dev.name + suffix)) for suffix in ("-wal", "-shm", "-journal")):
-            raise ValueError("Incomplete Desktop development catalog")
-        return identities
-
-    identities = file_identities()
     if identities[dev] is not None:
         sources.append((dev, *catalog_fields))
 
+    # A normal conversation can commit to the same WAL. Discard the entire
+    # stale read and retry on fresh connections only for a data-version race.
+    for attempt in range(4):
+        if attempt:
+            time.sleep(0.05 * attempt)
+        late = _read_sidebar_projection(home, roots, sources, catalog, repairable, on_return)
+        if identities != _sidebar_files(home):
+            raise ValueError("Sidebar identity database files changed during verification")
+        if late is not None:
+            return late
+    raise ValueError("Sidebar identity database changed during verification")
+
+
+def _read_sidebar_projection(home, roots, sources, catalog, repairable, on_return):
+    late = set()
     have_pin_state = False
     with ExitStack() as stack:
         views = {}
@@ -319,29 +349,70 @@ def _verify_sidebar_absence(home, roots):
                 raise ValueError(f"Unsupported sidebar identity columns: {table}")
             # Markers use ASCII. Fold case for collision checks across every host.
             predicates = [f"{id_field} = ? COLLATE NOCASE", *(f"instr(lower({field}), ?)" for field in fields)]
-            query = f"SELECT 1 FROM main.{table} WHERE " + " OR ".join(predicates) + " LIMIT 1"
+            identity = "host_id, thread_id" if table == "local_thread_catalog" else "id"
+            query = f"SELECT {identity} FROM main.{table} WHERE " + " OR ".join(predicates)
+            conflicts, returned = set(), set()
             for root in roots:
                 parameters = (root,) + (f"[ct:{root}]",) * len(fields)
-                if db.execute(query, parameters).fetchone():
-                    raise ValueError(f"Thread UUID or test title marker still present: {root}")
-            if path != dev and columns.intersection(PIN_KEYS):
+                for row in db.execute(query, parameters):
+                    if path == catalog and root in repairable and tuple(row) == ("local", root):
+                        late.add(root)
+                    else:
+                        conflicts.add(root)
+                        if table == "threads" and str(row[0]).lower() == root:
+                            returned.add(root)
+            if returned:
+                # A live source may vanish again before the next finish. A copied
+                # title alone must not revoke a different thread's evidence.
+                on_return(returned)
+            if conflicts:
+                raise ValueError(f"Thread UUID or test title marker still present: {sorted(conflicts)}")
+            if path in (home / "state_5.sqlite", catalog) and columns.intersection(PIN_KEYS):
                 have_pin_state = True
 
         check_preference_pins(home, roots, have_pin_state)
         for db, version in views.values():
             db.rollback()
             if db.execute("PRAGMA data_version").fetchone()[0] != version:
-                raise ValueError("Sidebar identity database changed during verification")
-        if identities != file_identities():
-            raise ValueError("Sidebar identity database files changed during verification")
+                return None
+    return late
 
 
-def _recents_report(status, *, removed=(), remaining=(), reason=None):
-    report = {"scope": "mounted_sidebar", "status": status,
-              "removed": list(removed), "remaining": list(remaining)}
-    if reason:
-        report["reason"] = reason
-    return report
+def _recents_report(status):
+    return {"scope": "mounted_sidebar", "status": status, "removed": [], "remaining": [],
+            "refresh_attempts": 0, "refreshes": 0, "stable_checks": 0,
+            "reappeared": [], "catalog_repairs": []}
+
+
+def _record_sidebar_reply(report, titles, reply, *, refresh):
+    keys = {"remaining", "refreshed" if refresh else "removed"}
+    if isinstance(reply, dict) and reply.get("scope") == "recents":
+        keys.add("scope")
+        report["scope"] = "recents"
+    if not refresh and isinstance(reply, dict) and "retryable" in reply:
+        keys.add("retryable")
+    if (not isinstance(reply, dict) or reply.keys() != keys
+            or not isinstance(reply["remaining"], list)
+            or (refresh and reply["refreshed"] is not True)
+            or (not refresh and not isinstance(reply["removed"], list))):
+        raise ValueError("Invalid sidebar response")
+    reported = reply.get("removed", []) + reply["remaining"]
+    if (any(not isinstance(item, str) or item not in titles for item in reported)
+            or len(set(reported)) != len(reported)):
+        raise ValueError("Unexpected or repeated sidebar UUID")
+    retryable = reply.get("retryable", [])
+    if (not isinstance(retryable, list)
+            or any(item not in reply["remaining"] for item in retryable)
+            or len(set(retryable)) != len(retryable)):
+        raise ValueError("Invalid pending archive evidence")
+    if refresh:
+        report["refreshes"] += 1
+    report["remaining"] = reply["remaining"].copy()
+    key = "reappeared" if refresh else "removed"
+    for uid in reply["remaining" if refresh else "removed"]:
+        if uid not in report[key]:
+            report[key].append(uid)
+    return len(retryable) == len(reply["remaining"])
 
 
 def _check_recents(directory, run, seal, cleanup):
@@ -377,38 +448,120 @@ def _check_recents(directory, run, seal, cleanup):
         home = Path(run["home"])
         if _home() != home:
             raise ValueError("Current Codex home differs from the sealed Desktop run")
-        _verify_sidebar_absence(home, roots)
         return store, titles
+
+    report = _recents_report("unverified")
+    home = Path(run["home"])
+    retried = False
+
+    def check_binding():
+        if _sidebar_files(home) != identities:
+            raise ValueError("Sidebar identity database changed between observations")
+        if _run_record(directory) != run or load(directory / "seal.json") != seal:
+            raise ValueError("Desktop run or seal changed")
+        _verify_target_paths(directory, run)
+        if roots != _receipt_roots(directory, run, seal["ended"]) or verified_targets() != (snapshot, titles):
+            raise ValueError("Creation receipts or cleanup snapshot changed")
+        blocked = set(run["protected"]) | set(_protected_threads(home, run["coordinator"]))
+        if blocked.intersection(targets):
+            raise ValueError("Protected thread in sidebar recheck")
+
+    def on_return(returned):
+        check_binding()
+        revoke_returned_sources(directory, returned)
+
+    def validate(allow_repair=False):
+        check_binding()
+        late = _verify_sidebar_absence(home, targets, identities, on_return, titles if allow_repair else ())
+
+        def verify(uid, repair=False):
+            return recheck_deleted_target(directory, snapshot["binding"], targets, uid, repair=repair)
+
+        for uid in targets:
+            if verify(uid)["present"] != (uid in late):
+                raise ValueError("Desktop catalog changed during verification")
+        if late:
+            report["stable_checks"] = 0
+            for uid in sorted(late):
+                if uid not in _verify_sidebar_absence(home, targets, identities, on_return, late):
+                    raise ValueError("Desktop catalog changed before repair")
+                check_binding()
+                if verify(uid, repair=True).get("repaired") and uid not in report["catalog_repairs"]:
+                    report["catalog_repairs"].append(uid)
+            validate()
+        else:
+            check_binding()
+        return bool(late)
+
+    def observe(batch, *, refresh):
+        nonlocal retried
+        helper = _refresh_sidebar if refresh else _sidebar
+        while True:
+            if refresh:
+                report["refresh_attempts"] += 1
+            try:
+                reply = helper(batch.copy())
+                break
+            except subprocess.CalledProcessError:
+                if retried or len(titles) != len(roots) or (
+                        refresh and report["refresh_attempts"] >= MAX_REFRESH_ATTEMPTS):
+                    raise
+                retried = True
+                report["stable_checks"] = 0
+                time.sleep(0.2)
+                validate(allow_repair=True)
+        return _record_sidebar_reply(report, batch, reply, refresh=refresh)
+
+    def archive(selected):
+        # A second click can race the first row's removal. Give each target
+        # its own authorization and fresh UI tree. Recheck the batch together.
+        pending = []
+        for uid in selected:
+            validate(allow_repair=complete_titles)
+            can_continue = observe({uid: titles[uid]}, refresh=False)
+            pending.extend(report["remaining"])
+            report["remaining"] = pending
+            if not can_continue:
+                report["status"] = "pending"
+                return False
+        return True
 
     try:
         snapshot, titles = verified_targets()
-        try:
-            reply = _sidebar(titles.copy())
-        except subprocess.CalledProcessError:
-            if len(titles) != len(roots):
-                raise
-            time.sleep(0.2)
-            if _run_record(directory) != run or load(directory / "seal.json") != seal:
-                raise ValueError("Desktop run or seal changed before sidebar recheck")
-            _verify_target_paths(directory, run)
-            if roots != _receipt_roots(directory, run, seal["ended"]):
-                raise ValueError("Creation receipts changed before sidebar recheck")
-            if set(roots).intersection(_protected_threads(Path(run["home"]), run["coordinator"])):
-                raise ValueError("Protected thread in sidebar recheck")
-            if verified_targets() != (snapshot, titles):
-                raise ValueError("Cleanup snapshot changed before sidebar recheck")
-            reply = _sidebar(titles)
-        if (not isinstance(reply, dict) or reply.keys() != {"removed", "remaining"}
-                or not all(isinstance(items, list) for items in reply.values())):
-            raise ValueError("Invalid sidebar response")
-        reported = reply["removed"] + reply["remaining"]
-        if (any(not isinstance(item, str) or item not in titles for item in reported)
-                or len(set(reported)) != len(reported)):
-            raise ValueError("Unexpected or repeated sidebar UUID")
-        status = "checked" if len(titles) == len(roots) else "unverified"
-        return _recents_report("pending" if reply["remaining"] else status, **reply)
+        identities = _sidebar_files(home)
+        targets = {uid: tree for tree in snapshot["trees"].values() for uid in tree}
+        if set(targets) != set(cleanup["results"]) or len(targets) != sum(map(len, snapshot["trees"].values())):
+            raise ValueError("Mismatched cleanup targets")
+        complete_titles = len(titles) == len(roots)
+        if not archive(titles):
+            return report
+        if not complete_titles:
+            report["reason"] = "Missing exact title markers for some sealed roots"
+            return report
+
+        # A blank first frame may predate Desktop's next catalog projection.
+        # Remounting may observe a target, but only a new authorization can archive it.
+        while report["refresh_attempts"] < MAX_REFRESH_ATTEMPTS:
+            validate(allow_repair=True)
+            observe(titles, refresh=True)
+            repaired = validate(allow_repair=True)
+            if report["remaining"]:
+                report["stable_checks"] = 0
+                if not archive(report["remaining"]):
+                    return report
+            elif not repaired:
+                report["stable_checks"] += 1
+                if report["stable_checks"] == STABLE_REFRESHES:
+                    report["status"] = "checked"
+                    return report
+        report["status"] = "pending"
+        report["reason"] = "Recents did not stay clear within the refresh budget"
     except (Exception, KeyboardInterrupt) as exc:
-        return _recents_report("unverified", reason=str(exc) or type(exc).__name__)
+        report["stable_checks"] = 0
+        report["reason"] = str(exc) or type(exc).__name__
+        if report["remaining"]:
+            report["status"] = "pending"
+    return report
 
 
 def _finish(directory, run):
@@ -554,8 +707,10 @@ def main(argv=None):
     code = test["exit_code"]
     if code:
         return 128 - code if code < 0 else code
+    recents = result.get("recents", {})
     return int(test["status"] != "passed" or result["cleanup"]["status"] != "complete"
-               or result.get("recents", {}).get("status") == "pending")
+               or recents.get("status") == "pending"
+               or (recents.get("refresh_attempts", 0) > 0 and recents["status"] != "checked"))
 
 
 if __name__ == "__main__":
