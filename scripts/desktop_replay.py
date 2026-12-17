@@ -22,7 +22,7 @@ def _digest(value):
     return sha256(json.dumps(value, separators=(',', ':')).encode('ascii')).hexdigest()
 
 
-def _private_windows(path):
+def _private_windows(path, directory):
     import ctypes as c
     from ctypes import wintypes as w
 
@@ -47,6 +47,8 @@ def _private_windows(path):
         _check(sep and owner == 'O:' + sid.value)
         flags, first, rules = acl.partition('(')
         _check(first and re.fullmatch('(?:P|AI|AR)*', flags))
+        # A shared parent must not be able to grant access by inheritance.
+        _check(not directory or 'P' in flags)
         for rule in rules.split('('):
             parts = rule.rstrip(')').split(';')
             _check(len(parts) == 6 and parts[0] == 'A' and
@@ -70,7 +72,7 @@ def _stamp(path, directory=False):
         _check(stat.S_ISREG(s.st_mode) and s.st_nlink == 1)
         stamp = (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns)
     if os.name == 'nt':
-        _private_windows(path)
+        _private_windows(path, directory)
     else:
         _check(s.st_uid == os.getuid() and not s.st_mode & 0o077)
     return stamp
@@ -142,27 +144,37 @@ def replay_cache(home, identity, owner, instance, private_mkdir):
            and re.fullmatch('[1-9][0-9]*/[1-9][0-9]*', instance))
     folder = home / '.codex-team-test-history'
     if _stamp(folder, True) is None:
-        private_mkdir(folder)
+        try:
+            private_mkdir(folder)
+        except FileExistsError:
+            pass  # A concurrent creator still has to pass the same checks.
     root = _stamp(folder, True)
-    _check(root)
+    _check(root and folder.resolve(strict=True) == folder)
     scope = _digest(['desktop-replay-v1', str(home.resolve(strict=True)), root, identity, owner, instance])
-    lock = folder / 'history.lock'
-    with os.fdopen(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as stream:
+    # Only a live OS lock excludes other writers. An interrupted process must
+    # not leave a permanent veto or require a stale lock to be forcibly removed.
+    lock = folder / 'writer.guard'
+    previous = _stamp(lock)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+    with os.fdopen(os.open(lock, flags, 0o600), 'r+b') as stream:
         token = _stamp(lock)
-        _check(token and token[:2] == (os.fstat(stream.fileno()).st_dev, os.fstat(stream.fileno()).st_ino))
+        opened = os.fstat(stream.fileno())
+        _check(token and token[:2] == (opened.st_dev, opened.st_ino) and not opened.st_size)
+        _check(previous is None or previous == token)
+        if os.name == 'nt':
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         def guard():
             _check(_stamp(folder, True) == root and _stamp(lock) == token)
 
-        try:
-            guard()
-            cache = _Cache(folder / 'history.json', scope, guard)
-            yield cache
-            cache.check()
-        finally:
-            stream.close()
-            guard()
-            lock.unlink()
+        guard()
+        cache = _Cache(folder / 'history.json', scope, guard)
+        yield cache
+        cache.check()
 
 
 def verify_replay_sources(home, ids):
@@ -192,20 +204,36 @@ def verify_replay_sources(home, ids):
         except FileNotFoundError:
             continue
 
-    for path in (home / 'state_5.sqlite', home / 'sqlite' / 'codex.db', home / 'sqlite' / 'codex-dev.db'):
-        if path.name == 'codex-dev.db' and _file(path) is None:
+    # Check the actual thread columns in the current store as well as
+    # paginated history and pending work. A cursor is not a thread reference.
+    required = {'state_5.sqlite': {'thread_spawn_edges'}, 'codex.db': {'local_thread_catalog'}}
+    for path in (home / 'state_5.sqlite', home / 'sqlite' / 'codex.db', home / 'sqlite' / 'codex-dev.db',
+                 home / 'thread_history_1.sqlite', home / 'queue_1.sqlite'):
+        if path.name not in required and _file(path) is None:
+            _check(all(_file(path.with_name(path.name + suffix)) is None
+                       for suffix in ('-wal', '-shm', '-journal')))
             continue
         with _read_db(path) as db:
+            db.execute('PRAGMA trusted_schema=OFF')
+            db.execute('PRAGMA busy_timeout=200')
             tables = {row[0].lower() for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if path.name == 'state_5.sqlite':
-                _check('thread_spawn_edges' in tables)
-            for table in tables:
-                table = table.replace('"', '""')
+            _check(required.get(path.name, set()) <= tables)
+            for name in tables:
+                table = name.replace('"', '""')
                 columns = {row[1].lower() for row in db.execute(f'PRAGMA table_info("{table}")')}
-                fields = {name for name in columns if re.fullmatch(r'(?:\w+_)?(?:thread|session)_id', name)}
-                if table == 'thread_spawn_edges':
+                fields = columns & {'thread_id', 'parent_thread_id', 'child_thread_id', 'attached_thread_parent_id',
+                                    'session_id', 'source_thread_id', 'target_thread_id', 'root_thread_id',
+                                    'assigned_thread_id'}
+                if name == 'thread_spawn_edges':
                     _check({'parent_thread_id', 'child_thread_id'} <= fields)
                 if fields:
-                    where = ' OR '.join(f'"{field}" COLLATE NOCASE=?1' for field in fields)
-                    for uid in wanted:
-                        _check(not db.execute(f'SELECT 1 FROM "{table}" WHERE {where} LIMIT 1', (uid,)).fetchone())
+                    _check_columns(db, table, fields, sorted(wanted))
+
+
+def _check_columns(db, table, fields, ids):
+    # IN avoids scanning an entire history index once per candidate.
+    for start in range(0, len(ids), 100):
+        params = ids[start:start + 100]
+        keys = ','.join('?' + str(i + 1) for i in range(len(params)))
+        where = ' OR '.join(f'"{field}" COLLATE NOCASE IN ({keys})' for field in fields)
+        _check(not db.execute(f'SELECT 1 FROM "{table}" WHERE {where} LIMIT 1', params).fetchone())
