@@ -4,7 +4,6 @@ import os
 import re
 import stat
 from contextlib import contextmanager
-from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -177,32 +176,52 @@ def replay_cache(home, identity, owner, instance, private_mkdir):
         cache.check()
 
 
+def _check_log_names(home, wanted):
+    # Transcripts can be restored under a different date, and UUIDs need not
+    # encode time. Only inspect names within the authorized store roots.
+    pending = [(home / name).resolve(strict=True) for name in ('sessions', 'archived_sessions')]
+    locks = home / 'thread-writer-locks'
+    try:
+        info = locks.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        _check(stat.S_ISDIR(info.st_mode) and not getattr(info, 'st_file_attributes', 0) & 0x400)
+        pending.append(locks)
+    while pending:
+        folder = pending.pop()
+        _check(folder.resolve(strict=True) == folder)
+        with os.scandir(folder) as items:
+            for item in items:
+                name = item.name.lower()
+                if name.endswith(('.jsonl', '.lock')):
+                    _check(not any(uid in name for uid in wanted))
+                if not item.is_symlink() and not item.is_dir(follow_symlinks=False):
+                    continue
+                info = item.stat(follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+                    # A dangling local month junction is not evidence of a
+                    # live transcript. Never enumerate its destination.
+                    if os.name == 'nt':
+                        target = os.readlink(item.path)
+                        if target.startswith('\\\\?\\'):
+                            target = target[4:]
+                        _check(re.match(r'^[A-Za-z]:[\\/]', target))
+                    try:
+                        os.stat(item.path)
+                    except FileNotFoundError:
+                        continue
+                    raise ValueError('Linked subdirectory in the session store')
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(Path(item.path))
+
+
 def verify_replay_sources(home, ids):
     wanted = set(ids)
     if not wanted:
         return
-    live = (home / 'sessions').resolve()
-    folders = {live, (home / 'archived_sessions').resolve(), home / 'thread-writer-locks'}
-    for uid in wanted:
-        key = UUID(uid)
-        _check(str(key) == uid)
-        if key.version == 7:
-            stamp = (key.int >> 80) / 1000
-            for date in (datetime.fromtimestamp(stamp), datetime.utcfromtimestamp(stamp)):
-                folder = live
-                for part in date.strftime('%Y/%m/%d').split('/'):
-                    folder = folder / part
-                    _check(folder.resolve() == folder)
-                folders.add(folder)
-    for folder in folders:
-        try:
-            with os.scandir(folder) as files:
-                for item in files:
-                    name = item.name.lower()
-                    if name.endswith(('.jsonl', '.lock')):
-                        _check(not any(uid in name for uid in wanted))
-        except FileNotFoundError:
-            continue
+    _check(all(str(UUID(uid)) == uid for uid in wanted))
+    _check_log_names(home, wanted)
 
     # Check the actual thread columns in the current store as well as
     # paginated history and pending work. A cursor is not a thread reference.
