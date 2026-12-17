@@ -1,44 +1,46 @@
 # Codex Team 与 DSH-Codex Task
 
-给出一个项目目标，多个独立 Codex 会话分工推进、交叉复核，由发起方整合并在原项目测试。仓库提供两个独立安装包，分别由 Codex 主聊天和 DeepSeek Harness 发起协作。
+只说一个开发目标，就能让多个独立 Codex 会话分工、互审并交付代码。组长先读项目和现有测试，明确交付物与验收条件，确认改动后在原项目跑测试。发现偏差时，在已有授权范围内修正并复验。
 
-本次候选包为 [Codex Team v1.6.1](dist/v1.6.1/codex-team.zip) 和 [DSH-Codex Task v2.2.11](dist/v2.2.11/dsh-codex-task.zip)。你可以只说目标。组长根据项目现状明确要交付什么、怎样判断通过，组织开发、互审和实际验证。发现偏差时在授权范围内修正并复验。
+## 选择安装包
 
-V1 计划可在团队和单项职责中分别写入交付物 `deliverables` 与验收条件 `acceptance`。作者收到共同要求、自己的任务和相关依赖。其他任务只列职责和文件范围。复核者仍可核对完整要求和候选组合。已有仅使用 `goal` 的计划保持兼容。[计划示例](references/development.md)
+两个版本可以独立使用。按你平时从哪里发起工作来选。
 
-互审中断时，组长确认原进程已退出，在同一工作区和运行目录用 `--resume` 接续。v1.6.0 的旧记录仍按当时的提示和签名核对。已验证答复继续有效时只补缺项，候选修订后仍需整组复核。[恢复方法](references/development.md#启动与恢复)
-
-原生助手的回执会显示它属于哪名组员、当前状态和已观察到的回合。使用 `--status` 查看，若出现 `pending_agents`，可在原进程退出后用 `--refresh-agents` 核对父子关系和最新回合。复查期间不会给组员发送新任务。
-
-需要让新建 V1 组员在测试时使用较低思考强度，可传 `--effort low` 或在计划顶层写 `{"profile":{"effort":"low"}}`。参数放错层级或传入空值时，启动器会在派工前报错。该设置只作用于本次分工。
-
-当前正式版本为 **Codex Team v1.5.8** 和 **DSH-Codex Task v2.2.8**。如果编辑器删除了刚写入的文件，恢复和回滚都会保留现场。调研续跑会沿整条依赖链核对复核结果。Windows 上的 Codex Team 还会分别报告一次性测试的后台清理和桌面侧栏核验结果。[更新记录与 SHA-256](CHANGELOG.md)
-
-| 版本 | 在哪里给目标 | 谁负责交付 | 安装包 |
+| 在哪里给目标 | 正式版 | 谁负责交付 | 直接下载 |
 | --- | --- | --- | --- |
-| **第一版 · Codex Team** | 当前 Codex 聊天 | 主聊天拆分开发目标，独立 Codex 会话分别编写改动、交叉复核，主聊天在原项目测试交付 | [下载 v1.5.8 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.5.8/codex-team.zip) · [更新说明](CHANGELOG.md) |
-| **第二版 · DSH-Codex Task** | DeepSeek Harness 的项目聊天 | DSH 检查项目，自主分工和选择会话数量，跟进互审、写回和测试 | [下载 v2.2.8 ZIP](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.8/dsh-codex-task.zip) · [更新说明](CHANGELOG.md) |
+| Codex 主聊天 | [Codex Team v1.6.1](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.6.1) | Codex 主聊天组织独立组员、交叉复核和项目验收 | [codex-team.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.1/codex-team.zip) |
+| DeepSeek Harness 项目聊天 | [DSH-Codex Task v2.2.11](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.2.11) | DSH 选择人数并派工，跟进互审、写回和项目测试 | [dsh-codex-task.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.11/dsh-codex-task.zip) |
 
-**Codex Team V1** 新建的子主会话默认使用 `gpt-6.3-astra / ultra`。可以单独指定每位组员的模型和思考强度。宿主不支持所需组合时会报错，旧调研续跑沿用原档位。**DSH-Codex Task V2** 保持 `gpt-6.2-sol / ultra`，其 `routine` 档仍用 `gpt-6.2-sol / medium`。
+[安装与升级](#安装) · [版本验证](#版本验证) · [变更与 SHA-256](CHANGELOG.md) · [GitHub Actions](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/actions/workflows/verify.yml)
 
-安装第一版后，在目标项目打开新的 Codex 聊天，可以直接说出这样的业务目标。
+## 给一个目标试试
 
-> 请把预约系统修到符合现行营业规则，达到可以交付的状态。
+在目标项目打开新的聊天，说出业务要求即可。
 
-也可以用第一版的中文关键词 **「子主会话」** 明确要求协作。例如「子主会话，按现行营业规则修好预约系统并跑完测试」。如果当前聊天已经说清目标，单独发「子主会话」也可以。
+> 让预约系统按门店营业时间接受预约。打烊前可以完成的预约应当成功，跨过打烊时间的预约应当被拒绝。补齐边界测试，跑完项目测试再交付。
 
-Codex Team 的主聊天担任研发组长，按职责给组员命名，例如「收款核算」和「交接报表」。组长和组员可按需并行启动原生子智能体。组员使用同一 Codex 配置目录和项目下可用的宿主能力，原生助手的权限、数量和嵌套深度由宿主决定。每位组员在分配到的草稿目录完成编辑和试验。组长汇报独立组员时，可使用开发回执中实际观察到的根会话 ID 生成链接。[原生委派与交接](references/development.md#原生委派)
+**Codex Team** 会先检查需求、源码和测试。工作可以独立验收时，主聊天给 2–8 个独立根会话分配职责，例如「营业时间校验」和「预约接口」。每人只在自己的草稿中改动，另一名组员复核候选。写回前核对文件和依赖，主聊天在原项目验证实际行为。单项小改和纯问答可以直接完成。
 
-第一版的 Codex 主聊天先读需求、源码和测试。存在多项可以分别验收的实现职责时，它把目标、文件归属及验收条件交给 `develop.py`，启动 2–8 个独立 Codex 根会话。每位负责人提交具体改动，由另一会话检查。全部通过后，程序核对文件基线并写回，主聊天在原项目运行测试。单项小改和纯问答可以直接处理。[第一版开发分工说明](references/development.md)
+也可以说 **「子主会话」** 指定第一版协作，或使用 `$codex-team`。如果当前聊天已经说清目标，只发「子主会话」即可。组长和组员可按需调用原生子智能体，工具、权限、数量及嵌套深度服从宿主实际设置。[开发与原生委派](references/development.md)
 
-第二版也可以使用同样的业务目标，或通过 `/dsh-codex-task` 显式调用。在 DSH 的项目聊天中，DSH 负责分工，使用原生工具 `codex_delegate` 启动工作会话、跟进回执、执行项目测试。[第二版使用说明](references/dsh.md)
+**DSH-Codex Task** 由 DSH 在项目聊天中调用原生工具 `codex_delegate` 并跟进工作回执。也可用 `/dsh-codex-task` 显式调用。[第二版使用说明](references/dsh.md)
+
+## 本次更新
+
+- **明确交付要求。** V1 的团队计划和单项任务可分别填写 `deliverables`、`acceptance`。作者看到共同要求、自己的任务和必要依赖。复核人能核对完整要求与候选组合。原有只写 `goal` 的计划仍然可用。[计划示例](references/development.md)
+- **中断后只补缺项。** V1 组长用 `--status` 查看原回执，确认原执行者退出后，在原工作区和运行目录用 `--resume` 接续。已核实的有效答复继续复用。候选改变后重新互审，状态不明时不重派。v1.6.0 的旧记录仍按原提示和签名校验。[恢复方法](references/development.md#启动与恢复)
+- **核查原生助手。** 回执记录可观测的父子关系和回合状态。有 `pending_agents` 时，原进程退出后可用 `--refresh-agents` 查询最新状态，复查过程不派工。`checked` 表示已记录的助手没有待定项，失败和中断会单独列出。
+- **一次性测试收尾。** 仅收尾本轮登记且归属明确的测试会话。Desktop 只剩无主写锁标记时，整批最多等待 18 秒。后台清理和 Recents 复查分别出具结果。[收尾与重查](references/test-cleanup.md)
+- **独立安装包。** V2 补齐共享模块 `native_agents.py`。如果下载过同版本候选 ZIP，请用上表的正式附件升级。DSH 保留自己的派工、模型和恢复流程。
+
+**模型与强度。** V1 新建组员默认 `gpt-6.3-astra / ultra`，按任务或整组指定的模型和强度逐字段生效。临时低强度测试可传 `--effort low` 或在计划顶层写 `{"profile":{"effort":"low"}}`。不支持的组合会报错，续跑沿用原设置。V2 默认 `gpt-6.2-sol / ultra`，`routine` 用 `gpt-6.2-sol / medium`，`complex` 用 `gpt-6.2-astra / ultra`。
 
 ## 安装
 
 两版都需要 Python 和已登录、支持 App Server 动态工具的 Codex CLI。推荐使用 Python 3.11 或更新版本。Windows 桌面测试的侧栏核验还需要当前用户可访问的 Codex Desktop 和系统辅助功能接口。
 
 - **第一版**　解压 V1 安装包，在解压出的技能目录运行 `python -X utf8 scripts/install_codex.py`。安装器将运行文件放入 `$CODEX_HOME/skills/coordinate-codex-sessions`（默认 `~/.codex/skills/coordinate-codex-sessions`），并在当前生效的用户级 Codex 指引中登记自动分工规则。新开的 Codex 主聊天会读取该规则。在已有技能目录内运行安装器可恢复分工规则，要求安装清单完整且文件与基线一致。
-- **第二版**　安装并配置 DeepSeek Harness 后，解压 V2 安装包，在解压出的技能目录运行 `python -X utf8 scripts/install_dsh.py`。随后在 DSH 里选择项目，说出业务目标。
+- **第二版**　安装并配置 DeepSeek Harness 后，解压 V2 安装包，在解压出的技能目录运行 `python -X utf8 scripts/install_dsh.py`。若 DSH 正在运行，空闲时重新打开它，再进入新的项目聊天并说出业务目标。
 
 从源码安装时，克隆仓库并进入源码目录，再执行所需版本的安装命令。
 
@@ -53,7 +55,7 @@ python -X utf8 scripts/install_dsh.py
 
 升级时请把新包解压到已安装目录以外，再运行新包中的安装器。若曾在旧版 V1 的已安装目录里改过文件并原地重装过，请先备份这些改动。旧清单可能已把改动记作原始内容。通过源码安装的用户可先执行 `git pull --ff-only`，再运行对应的安装命令。安装遇到并发修改时保留该修改。若中断后安装器报告遗留操作记录，按提示的路径核对目标、备份和阶段，再继续安装。第一版可用 `python -X utf8 scripts/install_codex.py --remove-routing` 关闭自动派工。已有技能仍可通过 `$codex-team` 显式调用。
 
-### 不打开聊天窗口也能派工
+### 从命令行启动 DSH 派工
 
 在目标项目目录里运行。这个入口用于验证真实派工，需要 DSH 调用 `codex_delegate` 并返回可核对的工作会话回执。单文件直改或无需派工时，请使用普通 DSH 项目聊天。
 
@@ -98,14 +100,44 @@ python -X utf8 $entry --workspace . --peers 3 --routes 10 --goal '比较十条�
 
 ## 版本验证
 
-本仓库使用 GitHub Actions 检查 Windows 和 Linux 上的离线测试。各版安装与升级检查范围见[变更记录](CHANGELOG.md)。下面保留各历史版本的 Windows 记录。
+本次发布在 Windows 和 Ubuntu 分别运行完整测试，再按用例 ID 核对结果。两个系统都跳过某项、清单不一致、证据缺失或有失败时，[发布工作流](.github/workflows/verify.yml) 会阻止发布。GitHub Actions 中的 **Verify cross-platform test coverage** 会列出只在一个系统通过的用例。
+
+| 检查 | Windows | Ubuntu | 合并核验 |
+| --- | --- | --- | --- |
+| 仓库 Python | 462 通过，5 项不适用 | 464 通过，3 项不适用 | 467 项均有通过记录 |
+| 仓库 Node | 9 通过 | 9 通过 | 9 项均在两端通过 |
+| 单独解压的 DSH ZIP | Python 100 通过、1 项不适用，Node 9 通过 | Python 100 通过、1 项不适用，Node 9 通过 | 101 项 Python 和 9 项 Node 均有通过记录 |
+
+随包测试是仓库测试的子集，单独运行用于发现遗漏的依赖。Windows 跳过的 5 项涉及 Linux 文件租约与编辑冲突保护（4 项）和 POSIX 脚本退出码（1 项）。Ubuntu 跳过的 3 项涉及 Windows 桌面桥接、PowerShell 侧栏和 Windows 路径恢复。[平台用例及安装升级范围](CHANGELOG.md#发布验收)
+
+### 在本地复验
+
+在仓库根目录运行以下命令。安装与升级检查使用临时目录。`--bundled-tests` 还会验证从 ZIP 解压的 Python 和 Node 测试，省略这个开关时升级检查只需 Python。
+
+```sh
+python -B -m unittest discover -s tests -v
+node --test tests/test_dsh_native.cjs tests/test_abort.cjs
+python -B tools/check_upgrade.py --bundled-tests
+python -B tools/publish_releases.py
+```
+
+### Codex Team v1.6.1 桌面实测
+
+下列 Windows 记录来自 Codex Desktop 和本机 App Server。DSH-Codex Task v2.2.11 本次验证了随包程序、原生工具的离线测试和安装升级，未重新执行 DSH Desktop 账号派工。未模拟操作系统崩溃或断电。
 
 | 场景 | Windows 本机实测 |
 | --- | --- |
-| 第一版 v1.6.1 候选包 · 单目标开发 | 从 Windows Codex Desktop 主聊天通过本机 App Server 发起全新协调会话。只给停车计费业务目标，未指定人数或分工。协调会话自行分出计费和命令行两个独立根，交叉批准后交付代码、用例和说明。项目测试 5 项通过，外层另验 10,001 个计费输入、18 次正常调用和 5 次非法调用。三条测试会话的后台及挂载侧栏均已核对。 |
-| 第一版 v1.6.1 候选包 · 中断与升级 | 分别从 v1.6.0 和新版开始。两个独立组员互审时，中断尚未完成的一方，用新版在原目录恢复。两次均只补发一份复核，各通过 1,901 组输入。再次续跑没有新增回合。 |
-| 第一版 v1.6.1 候选包 · 收尾 | 对一个测试脚本在首回合前报错留下的两个空根，原回执复查确认宿主无回合后完成清理，保留原失败退出码。另用临时数据模拟 9 秒写锁，使用真实 Windows 持锁查询和模拟删除入口验证等待。 |
-| 第一版 v1.6.1 候选包 · 原生委派 | 另一次真实测试中组员派生助手、助手再派生一层。核对父子关系、两个完成事件、三方回合的 `gpt-6.3-astra / low` 和完全访问权限。一个后代仍有写锁标记。组长核验并通过宿主归档该后代，按原回执完成清理及侧栏复查。 |
+| 单目标开发 | 从 Windows Codex Desktop 主聊天通过本机 App Server 发起全新协调会话。只给停车计费业务目标，未指定人数或分工。协调会话自行分出计费和命令行两个独立根，交叉批准后交付代码、用例和说明。项目测试 5 项通过，外层另验 10,001 个计费输入、18 次正常调用和 5 次非法调用。三条测试会话的后台及挂载侧栏均已核对。 |
+| 中断与升级 | 分别从 v1.6.0 和新版开始。两个独立组员互审时，中断尚未完成的一方，用新版在原目录恢复。两次均只补发一份复核，各通过 1,901 组输入。再次续跑没有新增回合。 |
+| 收尾 | 对一个测试脚本在首回合前报错留下的两个空根，原回执复查确认宿主无回合后完成清理，保留原失败退出码。另用临时数据模拟 9 秒写锁，使用真实 Windows 持锁查询和模拟删除入口验证等待。 |
+| 原生委派 | 另一次真实测试中组员派生助手、助手再派生一层。核对父子关系、两个完成事件、三方回合的 `gpt-6.3-astra / low` 和完全访问权限。一个后代仍有写锁标记。组长核验并通过宿主归档该后代，按原回执完成清理及侧栏复查。 |
+| 发布前验证 | 两批各两名独立组员分工并交叉复核。四条测试会话的后台记录均已清除。首次侧栏检查未取得有效证据，复查一度为空，刷新后又显示三条旧标题。按原回执核对并调用桌面归档，再次合并检查四个 ID，已挂载侧栏无残留。 |
+
+<details>
+<summary>查看旧版本及其他历史实测记录</summary>
+
+| 场景 | Windows 本机实测 |
+| --- | --- |
 | 第一版 v1.6.0 候选包 · 互审途中续跑 | 从 Windows Codex Desktop 主聊天运行安装后的脚本。在两个独立项目中分别测试宿主返回中断、协调进程退出。每次均启动两名组员，各提交一次。互审中一份完成，另一份中断。恢复后只向被中断的复核人发送一次请求，再次恢复没有新增回合。每次通过 1,001 组输入。 |
 | 第一版 v1.6.0 候选包 · 原生助手 | 一名组员派出助手，助手继续派生。每次核对两层父子关系、结束回执和实际回合配置，均为 `gpt-6.3-astra / low`。另用新连接从宿主补查真实助手的已结束回合。清理后核对了后台记录和已挂载的桌面侧栏。 |
 | 第一版 v1.5.9 候选包 · 连续中断 | 在 Windows 上从 ZIP 启动两个独立组员，作者与交叉复核回合均核实为 `gpt-6.3-astra / low`。测试程序在互审完成后、第二个文件写入前分别强制退出。冷恢复只写入剩下的文件，再次恢复未增加回合或替换文件。项目测试穷举 2,073,600 组起止时间和 1,440 个时长输入。此项覆盖进程中断，未模拟断电。 |
@@ -127,4 +159,4 @@ python -X utf8 $entry --workspace . --peers 3 --routes 10 --goal '比较十条�
 | 一方的发现改变另一方的选择 | A 最初按中位数选中 `cache-first`。B 查到合约把 100 ms 限制用于每次请求，A 据此排除峰值 128 ms 的候选，改选峰值 97 ms 的 `streaming`。 |
 | 从调查到实际修复 | 两位工作会话交叉核对预约截止日的定义和实现，发起聊天修改边界判断。原有测试从 1 项失败变为 3/3 通过。 |
 
-仓库的 Python 测试覆盖分工、模型设置、文件写回、复核拒绝、中断恢复、安装及会话回执。可在仓库根目录运行 `python -m unittest discover -s tests -v`。第二版的原生工具测试可用 `node --test tests/test_dsh_native.cjs tests/test_abort.cjs` 运行。
+</details>

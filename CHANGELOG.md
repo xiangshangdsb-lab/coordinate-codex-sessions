@@ -1,17 +1,43 @@
 # 更新记录
 
-## 2026-12-17 · Codex Team v1.6.1 与 DSH-Codex Task v2.2.11 候选包
+## 2026-12-17 · Codex Team v1.6.1 与 DSH-Codex Task v2.2.11
 
-| 版本 | 安装包 | SHA-256 |
+| 正式版 | Release 附件 | 仓库副本 | SHA-256 |
+| --- | --- | --- | --- |
+| [Codex Team v1.6.1](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.6.1) | [codex-team.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.1/codex-team.zip) | [26 个文件](dist/v1.6.1/codex-team.zip) | `2d075a0f36c7160d5b9b6f8fe5aad1edfe6033f7012e1eb597c281834124a148` |
+| [DSH-Codex Task v2.2.11](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.2.11) | [dsh-codex-task.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.11/dsh-codex-task.zip) | [42 个文件](dist/v2.2.11/dsh-codex-task.zip) | `7549bae373c4507ca4a72706c65978ebec6fe64c9af809f156e814dd0583e668` |
+
+### Codex Team
+
+- 从 v1.5.8 升级后，可在互审途中接续工作。启动器逐条保存通过权限核验的答复，先按原会话、派工标记和回合 ID 查询历史。确认中断或已停止后才可补发一次，仍在运行、历史不明或身份不符时不重派。候选变化后重新互审。
+- 组长可查询原生助手的父子关系、已观测回合与终态。原执行者退出后，用 `--refresh-agents` 复查待定分支。`checked` 只表示没有已记录的待定项，仍需分别核对失败和中断。宿主未暴露的分支无法据此确认。[启动与恢复](references/development.md#启动与恢复)
+- 团队和单项任务都可选填交付物与验收条件。作者收到与任务有关的要求，复核人保留完整候选组合的访问方式。完整计划参与派工、复核和恢复校验。v1.6.0 未标记版本的旧断点沿用原始输入模板与签名，未知版本拒绝重派。模型和强度继续逐字段指定，错误层级或空值会在派工前报错。
+- 仅当 Desktop 一次性测试预检只剩无主写锁标记时，整批最多等待 18 秒。其他入口保持 6 秒。未启动回合的根须有本轮登记、完整身份、无活动证据和两项宿主查询。侧栏助手返回非零退出码时可核对全部身份后再查一次。实际占用、置顶或证据不明时保持待处理。[收尾条件和限制](references/test-cleanup.md)
+
+### DSH-Codex Task
+
+- 同步共享组员提示和传输模块，保持 DSH 的模型、权限、派工及恢复流程。V1 的开发断点和测试会话登记仍由 V1 管理。
+- 修复 v2.2.11 候选 ZIP 缺少 `native_agents.py` 的问题。隔离解压后，共享 RPC 交互测试中 7 个子场景曾因延迟导入失败而报错。补齐运行清单，验证实际 DSH 构造参数仍关闭 V1 后代记录。使用过候选包的用户请从上表下载正式附件，在已安装目录之外解压并重新安装。
+
+### 发布验收
+
+[GitHub Actions](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/actions/workflows/verify.yml) 分别核对仓库和独立 DSH ZIP 的测试 ID。任一平台失败、清单不一致、两边都跳过同一项或证据缺失时，发布停止。Windows 和 Linux 都执行安装升级检查。Python 3.8 的升级校验已兼容单个末尾 CRLF，隔离环境保留 PowerShell 查找命令所需的 `PATHEXT`。
+
+| 本地复验范围 | Windows | Ubuntu（WSL 2） | 按用例 ID 合并 |
+| --- | --- | --- | --- |
+| 仓库 Python | 3.8 和 3.11 各通过 462 项，跳过 5 项 | 3.14 通过 464 项，跳过 3 项 | 467/467，459 项两端均通过 |
+| DSH ZIP 内的 Python 测试 | 100 项通过，跳过 1 项 | 100 项通过，跳过 1 项 | 101/101，计入上行的用例范围 |
+| 仓库及 DSH ZIP 内的 Node 测试 | Node 24 两次均通过 9 项 | Node 22 两次均通过 9 项 | 每次 9/9 |
+
+| 只适用于 | 数量 | 通过的行为检查 |
 | --- | --- | --- |
-| Codex Team v1.6.1 | [dist/v1.6.1/codex-team.zip](dist/v1.6.1/codex-team.zip) | `2d075a0f36c7160d5b9b6f8fe5aad1edfe6033f7012e1eb597c281834124a148` |
-| DSH-Codex Task v2.2.11 | [dist/v2.2.11/dsh-codex-task.zip](dist/v2.2.11/dsh-codex-task.zip) | `850c8fbc94f28e121dbcbb937b2dc813d0f603602b598f26bffefa5344c1a998` |
+| Linux | 1 | [安装与写回](tests/test_codex_install.py) 在不支持文件租约时保留原件和已批准的改动。 |
+| Linux | 3 | [并发编辑和恢复](tests/test_late_receipts.py) 在模拟不支持读取租约时，保护外部删除、替换和后续写入，并核对清理中断后的重复恢复。 |
+| POSIX | 1 | [DSH 退出码](tests/test_dsh_receipts.py) 区分无扩展名的 shell 包装脚本和直接测试进程。 |
+| Windows | 2 | [桌面桥接与侧栏](tests/test_desktop_protocol.py) 检查空目标、非法目标和 103 个离线界面场景。 |
+| Windows | 1 | [权限与路径](tests/test_peer_permissions.py) 验证恢复时带 Windows 长路径前缀的实际回合记录。 |
 
-- V1 简化全局路由和组员提示。开发计划的团队和任务均可选填交付物与验收条件，非法数组在派工前报错。完整计划参与恢复与互审校验，作者按依赖接收简报，复核保留全部候选的访问方式。静态批准后由组长执行项目验收。
-- 新派工记录提示版本。v1.6.0 无标记的旧断点沿用原始输入模板和批次签名，未知版本拒绝重派。分别在两个独立项目实测旧版和新版的中断恢复，每次只补一份复核。
-- Desktop 已确认无主的写锁标记整批最多等待 18 秒，其他入口保持 6 秒。未启动的测试根需要严格的本轮归属、孤立根、完整标题、单行元数据、无活动证据，以及两次只读宿主查询。侧栏助手非零退出时可复核全部身份后再查一次。实际占用、置顶或关键证据不明仍保留待处理。[收尾条件和限制](references/test-cleanup.md)
-- Windows Python 3.11 和 3.8 各运行 459 项，454 项通过、5 项平台跳过。Ubuntu Python 3.14 运行 459 项，456 项通过、3 项平台跳过。两端 Node 均通过 9 项。验证两版全新安装、重复安装、从 v1.6.0 / v2.2.10 升级和本地修改保护。
-- V2 同步共享提示、配套模块和说明，模型选择、DSH 派工与恢复入口不变。本轮未实测 DSH 桌面派工，未模拟断电。
+两版均验证全新安装、重复安装、保护本地修改，以及从上个正式版 v1.5.8 / v2.2.8 和候选版 v1.6.0 / v2.2.10 升级。另在 Windows 验证了从同版本 DSH 候选包覆盖升级到正式附件。Codex Desktop 实测包含单目标派工、跨版本中断续审、两层原生助手与会话收尾。[宿主实测记录](README.md#版本验证) 分开列出各场景的证据。本次未重新实测 DSH Desktop 登录派工，未模拟断电。
 
 ## 2026-12-15 · Codex Team v1.6.0 与 DSH-Codex Task v2.2.10 候选包
 

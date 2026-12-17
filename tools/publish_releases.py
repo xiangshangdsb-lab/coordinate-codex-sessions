@@ -13,13 +13,23 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "派工简报与测试清理等待",
-     "计划和任务可选填交付物与验收条件。作者简报精简无关任务，互审仍提供完整要求。"
-     "续接无版本标记的 v1.6.0 互审时沿用旧模板、完整计划和原签名校验。"
-     "仅 Desktop 测试清理在预检只剩无主写锁标记时整批最多等待 18 秒，其他运行仍为 6 秒。"),
-    (V2, "同步共享组员提示",
-     "共享提示要求组员按目标、约束和验收条件核验结果。DSH 的模型、权限、派工和恢复逻辑不变。"
-     "本次同步不引入 V1 的计划字段或 Desktop 测试清理流程。"),
+    (V1, "互审续跑、原生助手跟踪与测试收尾",
+     "适合直接在 Codex 主聊天中给出开发目标。可用「子主会话」明确发起协作。\n\n"
+     "- 互审中断后，先查原运行状态。原进程退出后用 `--resume` 复用已核实的答复，只补缺项。"
+     "兼容 v1.6.0 的旧断点。\n"
+     "- 支持按团队和任务指定交付物与验收条件。作者收到聚焦的任务说明，独立组员复核完整候选组合。\n"
+     "- 用 `--refresh-agents` 核对可观测的原生助手。一次性桌面测试单独报告后台清理和 Recents 核验，"
+     "仅余无主写锁标记时整批最多等待 18 秒。\n"
+     "- 组员默认 `gpt-6.3-astra / ultra`，显式选档优先。\n\n"
+     "Windows 上已验证单目标分工、互审中断后续跑、两层原生助手和测试收尾。"
+     "首次侧栏核验未取得证据时，用原回执复查确认无残留。未模拟断电。"),
+    (V2, "补齐独立安装包依赖与隔离验收",
+     "适合从 DeepSeek Harness 项目聊天发起协作。可用 `/dsh-codex-task` 明确调用。\n\n"
+     "- 补齐候选 ZIP 遗漏的 `native_agents.py`，修复共享 RPC 交互测试中 7 个子场景的导入错误。"
+     "下载过 v2.2.11 候选包的用户，请改用本页正式附件重新安装。\n"
+     "- 同步共享组员提示。保留 DSH 的模型、权限、派工和恢复流程，V1 的测试会话登记保持关闭。\n\n"
+     "已在 Windows 和 Ubuntu 独立解压运行。101 项 Python 测试合并核对后均有通过记录，"
+     "两端 Node 测试各通过 9 项。本次未重新验证 DSH Desktop 登录后的真实派工和最终答复。"),
 ]
 
 
@@ -42,9 +52,16 @@ def packages():
         with ZipFile(path) as archive:
             check(archive.testzip() is None and f"{name}/scripts/{installer}" in archive.namelist(),
                   f"{tag} archive missing installer or failed CRC check")
-        notes = (f"{summary}\n\n将安装包解压到已安装目录以外，在解压后的技能目录运行 "
-                 f"`python -X utf8 scripts/{installer}`，随后开启新聊天。升级前请备份本地修改。\n\n"
-                 f"SHA-256 `{digest}`\n\n[更新说明](https://github.com/{REPO}/blob/{tag}/CHANGELOG.md)\n")
+        base = f"https://github.com/{REPO}"
+        other = ("DSH-Codex Task", V2) if v1 else ("Codex Team", V1)
+        restart = "新开 Codex 聊天" if v1 else "空闲时重新打开 DSH，进入新的项目聊天"
+        notes = (f"[下载 {path.name}]({base}/releases/download/{tag}/{path.name}) · "
+                 f"[另一版 {other[0]} {other[1]}]({base}/releases/tag/{other[1]})\n\n"
+                 f"{summary}\n\n## 安装与升级\n\n升级前备份本地修改。把 ZIP 解压到已安装目录以外，"
+                 f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
+                 f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
+                 f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#发布验收)\n")
         yield tag, path, title, notes, digest
 
 
