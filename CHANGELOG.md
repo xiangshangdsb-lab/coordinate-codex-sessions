@@ -1,5 +1,34 @@
 # 更新记录
 
+## 2026-12-17 · Codex Team v1.6.3 与 DSH-Codex Task v2.2.13
+
+### 置顶保护验收
+
+| 正式版 | Release 附件 | 仓库副本 | SHA-256 |
+| --- | --- | --- | --- |
+| [Codex Team v1.6.3](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.6.3) | [codex-team.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.3/codex-team.zip) | [26 个文件](dist/v1.6.3/codex-team.zip) | `127b98ff9c55c453d9bc5e2396640328f9b34172a3d59835dc76749a01c48a06` |
+| [DSH-Codex Task v2.2.13](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.2.13) | [dsh-codex-task.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.13/dsh-codex-task.zip) | [42 个文件](dist/v2.2.13/dsh-codex-task.zip) | `c4b69a24573c1b012830133726ee6a195521f82a52ddcb5eb7e2c38a18ca79ff` |
+
+#### 什么时候会暂停清理
+
+- V1 仅清理已登记的一次性测试会话及已核实的后代。桌面端可能已经把置顶信息写入 SQLite，旧 JSON 和会话状态表仍显示未置顶。现在程序会同时读取这些来源。任何一处命中目标都会保护它，其他账号的空列表和单独的排序记录不能证明目标未置顶。
+- 启动器记下已发现的置顶库身份。收尾时在原回执中保存首次观测结果，删除前、目录修复时和刷新前后都复查。库被替换、消失、结构不受支持或持续变化且无法读到稳定结果时，保留回执。原库恢复或用户主动取消置顶后，可以用原目录执行 `finish`，不重跑业务测试。
+- 原生归档和 CLI 删除由宿主执行。清理不会替用户取消置顶或写入客户端偏好。历史项目迁移标记、曾经置顶的标记及描述缓存可能继续保存 ID。判断“最近”有无残留，需检查实际会话、桌面目录和刷新后的可见条目。[收尾与重查](references/test-cleanup.md#刷新后复查)
+- V2 同步共享文件，并修正 Windows 下超时测试的临时目录清理顺序。测试在计时结束后等自己启动的进程退出，再释放工作目录。DSH 运行时的总期限、派工、权限和模型策略保持不变。
+
+#### 实际验证
+
+| 场景 | 结果 |
+| --- | --- |
+| Windows 桌面置顶 | 旧检查在 8 个实际置顶 ID 中漏掉 5 个。新版只读核对时识别了全部 8 个。 |
+| 单独保护和重试 | 通过已安装的 V1 启动门票结算项目。两名独立组员实现套票与退款，互审后通过 16,725 项核算。验收脚本使用原生控件临时置顶其中一个新测试会话。首次收尾只删除未置顶的另一个，重复 `finish` 没有重复删除。验收脚本撤销自己的临时置顶后，下一次只补删一条，再次重试删除次数为零。业务回执和封存文件保持不变。 |
+| 侧栏复查 | 两次收尾各连续刷新 3 次通过。随后合并检查本轮 8 个及上轮 13 个 ID，另行刷新 3 次均无匹配。桌面再次同步后，重复 3 次刷新也没有匹配。原未归档会话和置顶顺序均保留。 |
+| 失败注入 | 在 Windows 故意把测试进程的结束动作延迟 200 毫秒，原夹具 4 次均因目录占用失败，改后 4 次均通过。原超时断言不变。 |
+
+新增 27 项置顶与交接回归。仓库共 530 项 Python 测试，Windows 上的 Python 3.8 和 3.11 各通过 525 项，另 5 项仅适用 Linux 或 POSIX。Ubuntu 通过 527 项，另 3 项仅适用 Windows。按用例 ID 合并后，530 项均有通过记录。两端各通过 9 项 Node 测试。安装检查覆盖首次安装、从 v1.6.2 和 v2.2.12 升级、重复安装和保留本地修改。单独解压的 DSH ZIP 在两端合并验证 101 项 Python 测试，另在两端各通过 9 项 Node 测试。
+
+桌面验收使用 `gpt-6.3-astra / low`。未重测 DSH Desktop 登录后的真实派工与最终答复。未模拟断电，也未验证未来任意时刻的客户端缓存。
+
 ## 2026-12-17 · Codex Team v1.6.2 与 DSH-Codex Task v2.2.12
 
 ### 收尾验收
