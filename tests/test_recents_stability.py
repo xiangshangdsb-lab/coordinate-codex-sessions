@@ -125,3 +125,72 @@ class RecentsStability(unittest.TestCase):
         self.check_calls(0, 1)
         self.assertEqual(report["remaining"], [self.c.root])
         self.assertEqual(report["reappeared"], [])
+
+    def test_final_clear_refresh_with_new_pin_is_not_a_pass(self):
+        def observe(titles):
+            if self.ui.refresh.call_count == 3:
+                path = self.c.home / ".codex-global-state.json"
+                path.write_text(json.dumps({"pinned-thread-ids": [self.c.root]}), encoding="utf-8")
+            return {"refreshed": True, "remaining": []}
+
+        self.ui.refresh.side_effect = observe
+        _, outcome = self.ui.start()
+        self.check_calls(3, 1)
+        self.assertNotEqual(outcome["recents"]["status"], "checked")
+
+    def test_reappearing_lock_prevents_archive(self):
+        def observe(titles):
+            self.marker = self.c.home / "thread-writer-locks" / (self.c.root + ".lock")
+            self.marker.touch()
+            return {"refreshed": True, "remaining": [self.c.root]}
+
+        self.ui.refresh.side_effect = observe
+        self.rejected()
+        self.assertTrue(self.marker.is_file())
+
+    def test_active_descendant_edge_prevents_archive(self):
+        def observe(titles):
+            self.c.link(self.c.sibling)
+            return {"refreshed": True, "remaining": [self.c.root]}
+
+        self.ui.refresh.side_effect = observe
+        self.rejected()
+        with desktop.fixtures.database(self.c.state) as db:
+            self.assertEqual(db.execute("SELECT * FROM thread_spawn_edges").fetchall(),
+                             [(self.c.root, self.c.sibling, "running")])
+
+    def test_matching_local_catalog_reinserted_after_clear_scan_restarts_checks(self):
+        def observe(titles):
+            if self.ui.refresh.call_count == 3:
+                self.c.add_catalog(self.c.root, title=self.ui.title)
+            return {"refreshed": True, "remaining": []}
+
+        self.ui.refresh.side_effect = observe
+        report = self.receipt(self.ui.start(), "checked", 6, 3)
+        self.check_calls(6, 1)
+        self.assertEqual(report["catalog_repairs"], [self.c.root])
+        self.assertEqual(self.c.rows(), {("local", self.c.sibling, str(self.c.workspace), "same title")})
+
+    def test_remote_conflict_during_local_reinsert_blocks_both_actions(self):
+        def observe(titles):
+            for host in ("local", "remote"):
+                self.c.add_catalog(self.c.root, host=host, title=self.ui.title)
+            return {"refreshed": True, "remaining": [self.c.root]}
+
+        self.ui.refresh.side_effect = observe
+        self.rejected()
+        for host in ("local", "remote"):
+            self.assertIn((host, self.c.root, str(self.c.workspace), self.ui.title), self.c.rows())
+
+    def test_invalid_duplicate_observation_cannot_trigger_repair(self):
+        self.ui.refresh.side_effect = lambda titles: {"refreshed": True, "remaining": [self.c.root] * 2}
+        self.rejected()
+
+    def test_reappeared_while_protected_preserves_last_observation(self):
+        self.visible = {1}
+        self.ui.sidebar.side_effect = lambda titles: {
+            "removed": [], "remaining": [self.c.root] if self.ui.sidebar.call_count == 2 else []}
+        report = self.receipt(self.ui.start(), "pending", 1, 0)
+        self.check_calls(1, 2)
+        self.assertEqual(report["reappeared"], [self.c.root])
+        self.assertEqual(report["remaining"], [self.c.root])
