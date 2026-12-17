@@ -118,6 +118,40 @@ class DesktopRecents(unittest.TestCase):
         if "confirm" in options:
             self.proof.assert_called_once()
 
+    def title_only(self, *, wrong=False):
+        c = self.case
+        with fixtures.database(c.state) as db:
+            db.execute("ALTER TABLE threads RENAME COLUMN name TO title")
+            if wrong:
+                db.execute("UPDATE threads SET title=? WHERE id=?", (f"[CT:{uuid4()}] Title test", c.root))
+
+    def test_unused_title_only(self):
+        code, result = self.unused(change=self.title_only)
+        self.assertEqual((code, result["cleanup"]["status"]), (0, "complete"), result)
+        self.case.cli.assert_called_once()
+        self.sidebar.assert_called_once_with({self.case.root: self.title})
+
+    def test_unused_title_only_wrong_uuid(self):
+        self.held_unused(change=lambda: self.title_only(wrong=True))
+        self.proof.assert_not_called()
+
+    def test_unused_non_desktop(self):
+        with patch.object(launcher, "_desktop_host", return_value=False):
+            self.held_unused()
+        self.proof.assert_not_called()
+
+    def test_unused_finish_without_intent(self):
+        c = self.case
+        code, result = self.unused()
+        self.assertEqual((code, result["cleanup"]["status"]), (0, "complete"), result)
+        self.assertFalse(c.paths[c.root].exists())
+        (c.run_dir / f"delete-{c.root}.json").unlink()
+        code, result = self.invoke("finish")
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"), result)
+        self.assertIn("without a matching deletion attempt", result["cleanup"]["results"][c.root]["reason"])
+        c.cli.assert_called_once()
+        self.sidebar.assert_called_once()
+
     def test_unused_host_refusal(self):
         self.held_unused(confirm=fixtures.store.Hold("host disagrees"))
 
