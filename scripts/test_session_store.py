@@ -372,7 +372,7 @@ def _catalog_write_guard(db, thread_id):
         raise Hold('Desktop has an outstanding local scan or a scan entry for this thread')
 
 
-def _check_pins(home, thread_id, state_row, catalog_row):
+def _local_unpinned(state_row, catalog_row):
     verified = False
     for row in (state_row, catalog_row):
         for key in PIN_KEYS:
@@ -382,7 +382,14 @@ def _check_pins(home, thread_id, state_row, catalog_row):
                     raise Hold('thread is pinned in local state')
                 if value == 0 or (key == 'pinned_at' and value is None):
                     verified = True
+    return verified
+
+
+def _check_pins(home, thread_id, state_row, catalog_row, guard):
+    verified = _local_unpinned(state_row, catalog_row)
+    guard()
     check_preference_pins(home, (thread_id,), verified)
+    guard()
 
 
 def _unique_fields(pairs):
@@ -392,8 +399,75 @@ def _unique_fields(pairs):
     return fields
 
 
+def desktop_pin_identity(home):
+    path = home / '.codex-global-state.sqlite'
+    identity = None
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        part = path.with_name(path.name + suffix)
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or part.resolve() != part or not info.st_ino):
+            raise Hold('unsafe Desktop preference file')
+        if suffix and identity is None:
+            raise Hold('orphan Desktop preference sidecar')
+        if not suffix:
+            identity = [info.st_dev, info.st_ino]
+    return identity
+
+
+def _pin_guard(home, store, saved):
+    receipt = store.with_name('run.json')
+    run = (json.loads(receipt.read_text(encoding='utf-8'), object_pairs_hook=_unique_fields)
+           if _file(receipt) is not None else {})
+    key = 'desktop_pin_identity'
+
+    def guard():
+        current = desktop_pin_identity(home)
+        for record in (run, saved):
+            if key not in record:
+                continue
+            expected = record[key]
+            if (current is None or expected != current
+                    or any(type(part) is not int for part in expected)):
+                raise Hold('Desktop preference database changed or disappeared')
+        if key not in saved and current is not None:
+            saved[key] = current
+            _save(store, saved)
+    return guard
+
+
+def _check_list(ids, roots):
+    if not isinstance(ids, list) or not all(isinstance(value, str) for value in ids):
+        raise Hold('unsupported Desktop pin list')
+    if not roots.isdisjoint(value.lower() for value in ids):
+        raise Hold('thread is pinned in Desktop preferences')
+
+
 def check_preference_pins(home, roots, verified):
     """Apply the same pin and ambiguity checks before deletion and UI handoff."""
+    roots = {value.lower() for value in roots}
+    identity = desktop_pin_identity(home)
+    if identity is not None:
+        with _read_db(home / '.codex-global-state.sqlite') as db:
+            db.execute('PRAGMA trusted_schema=OFF')
+            schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='settings'").fetchone()
+            columns = [(r['name'], r['type'].upper(), r['notnull'], r['pk'], r['hidden'])
+                       for r in db.execute('PRAGMA table_xinfo(settings)')]
+            if (not schema or not re.search(r'\bWITHOUT\s+ROWID\s*$', schema[0], re.I)
+                    or columns != [('scope', 'TEXT', 1, 1, 0), ('key', 'TEXT', 1, 2, 0),
+                                   ('value', 'TEXT', 1, 0, 0)]):
+                raise Hold('unsupported Desktop settings schema')
+            for key, value in db.execute(
+                    "SELECT key,value FROM settings WHERE key COLLATE NOCASE IN (?,?)",
+                    ('pinned-thread-ids', 'app-server-pinned-thread-order-v1')):
+                if not isinstance(value, str):
+                    raise Hold('unsupported Desktop pin encoding')
+                _check_list(json.loads(value), roots)
+                if key.lower() == 'pinned-thread-ids':
+                    verified = True
     path = home / '.codex-global-state.json'
     if _file(path) is not None:
         data = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_unique_fields)
@@ -404,12 +478,10 @@ def check_preference_pins(home, roots, verified):
                 raise Hold('unsupported Desktop pin preferences')
             if 'pinned-thread-ids' not in group:
                 continue
-            ids = group['pinned-thread-ids']
-            if not isinstance(ids, list) or not all(isinstance(value, str) for value in ids):
-                raise Hold('unsupported Desktop pin list')
-            if not set(roots).isdisjoint(value.lower() for value in ids):
-                raise Hold('thread is pinned in Desktop preferences')
+            _check_list(group['pinned-thread-ids'], roots)
             verified = True
+    if desktop_pin_identity(home) != identity:
+        raise Hold('Desktop preferences changed during verification')
     if not verified:
         raise Hold('no supported local pin state could be verified')
 
@@ -518,7 +590,7 @@ def _absent_source(state, thread_id, tree, inspect_resources, result, intent):
     return pins
 
 
-def _repair_catalog(path, home, workspace, thread_id, proof, result, check_absent, sidebar_targets=()):
+def _repair_catalog(path, home, workspace, thread_id, proof, result, check_absent, guard, sidebar_targets=()):
     info = _file(path)
     if info is None or info.st_nlink != 1:
         raise Hold('Desktop database is missing or linked')
@@ -539,13 +611,13 @@ def _repair_catalog(path, home, workspace, thread_id, proof, result, check_absen
         if row:
             _catalog_write_guard(db, thread_id)
             pins = check_absent()
-            _check_pins(home, thread_id, pins, row)
+            _check_pins(home, thread_id, pins, row, guard)
             changed = db.execute("DELETE FROM main.local_thread_catalog WHERE host_id COLLATE BINARY='local' "
                                  "AND thread_id COLLATE BINARY=? AND cwd COLLATE BINARY=?", (thread_id, row['cwd']))
             if changed.rowcount != 1 or db.total_changes != 1:
                 raise Hold('Desktop catalog repair did not change exactly one row')
             pins = check_absent()
-            _check_pins(home, thread_id, pins, row)
+            _check_pins(home, thread_id, pins, row, guard)
         db.commit()
     with _read_db(path) as db:
         if _catalog_row(db, thread_id, workspace, proof):
@@ -555,7 +627,7 @@ def _repair_catalog(path, home, workspace, thread_id, proof, result, check_absen
 
 
 def _verify(state, home, workspace, thread_id, tree, started, ended, result, intent, *,
-            desktop_catalog, record_flag, allow_unused=False, repair=False, allow_marker_wait=False, expected_row=None, recovering=False,
+            desktop_catalog, record_flag, guard, allow_unused=False, repair=False, allow_marker_wait=False, expected_row=None, recovering=False,
             sidebar_targets=()):
     if result.pop('existing_lock_markers', None):
         result.pop('lock_owners', None)
@@ -661,14 +733,14 @@ def _verify(state, home, workspace, thread_id, tree, started, ended, result, int
             return _absent_source(state, thread_id, tree, inspect_resources, result, intent)
 
         pins = check_absent()
-        _check_pins(home, thread_id, pins, catalog_row or catalog_pins)
+        _check_pins(home, thread_id, pins, catalog_row or catalog_pins, guard)
         if catalog_row:
             if _file(intent) is None or json.loads(intent.read_text(encoding='utf-8')) != evidence['sha256']:
                 raise Hold('orphan repair needs a verified deletion attempt for this transcript')
             if repair:
-                _repair_catalog(path, home, workspace, thread_id, proof, result, check_absent, sidebar_targets)
+                _repair_catalog(path, home, workspace, thread_id, proof, result, check_absent, guard, sidebar_targets)
         return None
-    _check_pins(home, thread_id, row, catalog_row)
+    _check_pins(home, thread_id, row, catalog_row, guard)
     existing = [p for p in resources if _file(p) is not None]
     if [p for p in existing if p in paths] != [_absolute(row['rollout_path'])]:
         raise Hold('verified rollout moved or disappeared during live inspection')
@@ -710,9 +782,13 @@ def recheck_deleted_target(directory, binding, targets, thread_id, *, repair=Fal
             raise Hold('unconfirmed deletion evidence for sidebar verification')
 
     result = {}
+    store = directory / 'session-store.json'
+    saved = json.loads(store.read_text(encoding='utf-8'))
+    guard = _pin_guard(home, store, saved)
+    guard()
     _verify(home / 'state_5.sqlite', home, Path(binding['workspace']), thread_id, tree,
             binding['started'], binding['ended'], result, intent,
-            desktop_catalog=lambda: home / 'sqlite' / 'codex.db', record_flag=confirm_only,
+            desktop_catalog=lambda: home / 'sqlite' / 'codex.db', record_flag=confirm_only, guard=guard,
             allow_unused=thread_id in binding['roots'], repair=repair, sidebar_targets=targets)
     return result['catalog']
 
@@ -754,7 +830,7 @@ def _delete_cli(workspace, env):
     raise Hold('Codex CLI unavailable outside the fixture; check the launching PATH or COORDINATE_CODEX_BIN')
 
 
-def _delete_leaf(state, home, workspace, thread_id, tree, results, intent, *, verify, cli_only):
+def _delete_leaf(state, home, workspace, thread_id, tree, results, intent, *, verify, cli_only, guard, desktop_catalog):
     result = results[thread_id]
     with _read_db(state) as db:
         present = _row(db, thread_id) is not None
@@ -810,6 +886,16 @@ def _delete_leaf(state, home, workspace, thread_id, tree, results, intent, *, ve
                 children = _check_edges(db, node, tree, True)
                 if node == thread_id and children:
                     raise Hold('thread still has children immediately before deletion')
+        catalog = desktop_catalog()
+        local = {node: {} for node in checked}
+        if catalog is not None:
+            with _read_db(catalog) as db:
+                for node in checked:
+                    local[node] = _catalog_row(db, node, workspace, tree[node])
+        verified = all([_local_unpinned(row, local[node]) for node, row in checked.items()])
+        guard()
+        check_preference_pins(home, checked, verified)
+        guard()
     except BaseException:
         _withdraw_intent(intent)
         raise
@@ -912,8 +998,10 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
             _save(store, saved)
             return path
 
+        guard = _pin_guard(home, store, saved)
         catalog_error = None
         try:
+            guard()
             desktop_catalog()
         except CHECK_ERRORS as error:
             catalog_error = error
@@ -965,7 +1053,7 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
         def verify(tree, thread_id, **options):
             intent = directory / f'delete-{_uuid(thread_id)}.json'
             return _verify(state, home, workspace, thread_id, tree, started, ended, results[thread_id],
-                           intent, desktop_catalog=desktop_catalog, record_flag=record_flag,
+                           intent, desktop_catalog=desktop_catalog, record_flag=record_flag, guard=guard,
                            allow_unused=allow_unused and thread_id in roots, **options)
 
         def preflight(root, tree):
@@ -1038,7 +1126,7 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                         raise Hold('a frozen child still has pending cleanup')
                     intent = directory / f'delete-{_uuid(thread_id)}.json'
                     _delete_leaf(state, home, workspace, thread_id, tree, results, intent,
-                                 verify=verify, cli_only=cli_only)
+                                 verify=verify, cli_only=cli_only, guard=guard, desktop_catalog=desktop_catalog)
                     result['status'] = 'complete'
                 except LingeringWriterMarker as error:
                     # Only the leaf and ancestor checks before dispatch can request another pass.

@@ -17,7 +17,7 @@ from uuid import UUID
 from auto import load, run_lock, write_json
 from test_session_store import (
     PIN_KEYS, _file, _read_db, _unique_fields, check_preference_pins, clean_registered,
-    recheck_deleted_target, revoke_returned_sources,
+    desktop_pin_identity, recheck_deleted_target, revoke_returned_sources,
 )
 
 RUN_ENV = "CODEX_TEAM_TEST_RUN"
@@ -301,7 +301,16 @@ def _sidebar_files(home):
     if identities[dev] is None and any(
             _file(dev.with_name(dev.name + suffix)) for suffix in ("-wal", "-shm", "-journal")):
         raise ValueError("Incomplete Desktop development catalog")
+    identities[home / ".codex-global-state.sqlite"] = desktop_pin_identity(home)
     return identities
+
+
+def _check_pin_identity(record, current):
+    if "desktop_pin_identity" in record:
+        expected = record["desktop_pin_identity"]
+        if (not isinstance(expected, list) or len(expected) != 2
+                or any(type(part) is not int for part in expected) or expected != current):
+            raise ValueError("Desktop pin database identity changed")
 
 
 def _verify_sidebar_absence(home, roots, identities, on_return, repairable=()):
@@ -529,6 +538,8 @@ def _check_recents(directory, run, seal, cleanup):
     try:
         snapshot, titles = verified_targets()
         identities = _sidebar_files(home)
+        for record in (run, snapshot):
+            _check_pin_identity(record, identities[home / ".codex-global-state.sqlite"])
         targets = {uid: tree for tree in snapshot["trees"].values() for uid in tree}
         if set(targets) != set(cleanup["results"]) or len(targets) != sum(map(len, snapshot["trees"].values())):
             raise ValueError("Mismatched cleanup targets")
@@ -602,6 +613,10 @@ def _finish(directory, run):
             options = {"cli_only": True} if "cli_home_identity" in run else {}
             if _desktop_run(run):
                 options["desktop"] = True
+            if "desktop_pin_identity" in run:
+                if _run_record(directory) != run:
+                    raise ValueError("Desktop run changed before cleanup")
+                _check_pin_identity(run, desktop_pin_identity(home))
             cleanup = clean_registered(home, workspace, roots, run["started"], seal["ended"], directory, **options)
             if not isinstance(cleanup, dict) or cleanup.get("status") not in ("complete", "pending"):
                 raise ValueError("Cleanup did not return a verification status")
@@ -641,8 +656,12 @@ def _run(directory, workspace, command, *, cli_only=False):
             _private_mkdir(home)
             run["cli_home_identity"] = _cli_home_identity(home)
             env.update(CODEX_HOME=str(home), CODEX_SQLITE_HOME=str(home))
-        elif _desktop_host(home, coordinator):
-            run["desktop_recents"] = True
+        else:
+            pins = desktop_pin_identity(home)
+            if pins is not None:
+                run["desktop_pin_identity"] = pins
+            if _desktop_host(home, coordinator):
+                run["desktop_recents"] = True
         write_json(directory / "run.json", run)
         test = _run_command(command, workspace, env)
         ended = time.time()
