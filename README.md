@@ -8,8 +8,8 @@
 
 | 在哪里给目标 | 正式版 | 谁负责交付 | 直接下载 |
 | --- | --- | --- | --- |
-| Codex 主聊天 | [Codex Team v1.6.3](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.6.3) | Codex 主聊天组织独立组员、交叉复核和项目验收 | [codex-team.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.3/codex-team.zip) |
-| DeepSeek Harness 项目聊天 | [DSH-Codex Task v2.2.13](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.2.13) | DSH 选择人数并派工，跟进互审、写回和项目测试 | [dsh-codex-task.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.13/dsh-codex-task.zip) |
+| Codex 主聊天 | [Codex Team v1.6.4](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.6.4) | Codex 主聊天组织独立组员、交叉复核和项目验收 | [codex-team.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.4/codex-team.zip) |
+| DeepSeek Harness 项目聊天 | [DSH-Codex Task v2.2.14](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v2.2.14) | DSH 选择人数并派工，跟进互审、写回和项目测试 | [dsh-codex-task.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.14/dsh-codex-task.zip) |
 
 [安装与升级](#安装) · [版本验证](#版本验证) · [变更与 SHA-256](CHANGELOG.md) · [GitHub Actions](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/actions/workflows/verify.yml)
 
@@ -27,16 +27,16 @@
 
 ## 本次更新
 
-**Codex Team v1.6.3** 修复了桌面新置顶的测试会话可能被误清理的问题。一次性测试结束时，程序会同时核对 Desktop 的 SQLite 置顶记录、旧 JSON 和本地会话状态。发现置顶时保留目标，取消置顶后可用原回执继续。正常聊天不参与清理。程序逐条归档测试会话，连续 3 次刷新“最近”均未发现本轮条目才确认通过。
+**Codex Team v1.6.4** 增加 Windows 桌面测试历史清理。程序在后台清理完成、连续 3 次刷新“最近”均未发现本轮目标后，核对项目迁移列表、历史置顶记录和描述缓存。当前置顶会话仍受保护。若同一客户端把已清掉的旧值重新写回，下次收尾会按凭据复查，不会对旧会话再次调用删除或归档。[核验范围与限制](references/test-cleanup.md#历史引用和客户端回写)
 
-**DSH-Codex Task v2.2.13** 同步共享收尾文件，修复 Windows 超时测试结束时临时目录可能仍被占用的问题。保留原有的模型、权限、派工和总超时设置。DSH 工作会话不会触发 V1 的桌面收尾。[实测结果与校验值](CHANGELOG.md#置顶保护验收)
+**DSH-Codex Task v2.2.14** 同步两版共用的测试收尾模块、文档和安装清单。DSH 的模型、权限和派工流程保持不变，工作会话不会触发 V1 的桌面清理。[实测结果与校验值](CHANGELOG.md#历史引用验收)
 
 ### 协作与恢复
 
 - **明确交付要求。** V1 的团队计划和单项任务可分别填写 `deliverables`、`acceptance`。作者看到共同要求、自己的任务和必要依赖。复核人能核对完整要求与候选组合。原有只写 `goal` 的计划仍然可用。[计划示例](references/development.md)
 - **中断后只补缺项。** V1 组长用 `--status` 查看原回执，确认原执行者退出后，在原工作区和运行目录用 `--resume` 接续。已核实的有效答复继续复用。候选改变后重新互审，状态不明时不重派。v1.6.0 的旧记录仍按原提示和签名校验。[恢复方法](references/development.md#启动与恢复)
 - **核查原生助手。** 回执记录可观测的父子关系和回合状态。有 `pending_agents` 时，原进程退出后可用 `--refresh-agents` 查询最新状态，复查过程不派工。`checked` 表示已记录的助手没有待定项，失败和中断会单独列出。
-- **一次性测试收尾。** 仅收尾本轮登记且归属明确的测试会话。Desktop 只剩无主写锁标记时，整批最多等待 18 秒。后台清理和 Recents 复查分别出具结果。[收尾与重查](references/test-cleanup.md)
+- **一次性测试收尾。** 仅收尾本轮登记且归属明确的测试会话。Desktop 只剩无主写锁标记时，整批最多等待 18 秒。后台清理、Recents 复查和适用的历史引用核验分别出具结果。[收尾与重查](references/test-cleanup.md)
 - **独立安装包。** V2 包含所需的共享模块和随包测试，可以单独解压安装。
 
 **模型与强度。** V1 新建组员默认 `gpt-6.3-astra / ultra`，按任务或整组指定的模型和强度逐字段生效。临时低强度测试可传 `--effort low` 或在计划顶层写 `{"profile":{"effort":"low"}}`。不支持的组合会报错，续跑沿用原设置。V2 默认 `gpt-6.2-sol / ultra`，`routine` 用 `gpt-6.2-sol / medium`，`complex` 用 `gpt-6.2-astra / ultra`。
@@ -104,17 +104,19 @@ python -X utf8 $entry --workspace . --peers 3 --routes 10 --goal '比较十条�
 
 在支持的 Windows Desktop 中，一次性测试会话的标题带有本轮登记的 UUID 标记。后台清除后，工具只对已核实的测试条目调用原生归档控件。正常协作不触发这套流程。使用 v1.6.2 或更新版本时，请分别核对测试退出码、`cleanup.status` 与 `recents.status`。侧栏通过需满足 `checked`、`stable_checks = 3` 且 `remaining` 为空。原有项目折叠时，程序保留折叠状态，`scope = recents` 只覆盖“最近”。`pending` 或 `unverified` 均需保留回执，按原目录复查。[自动收尾与重查](references/test-cleanup.md#刷新后复查)
 
+从 v1.6.4 起，适用的桌面测试还会报告 `metadata.status`。`removed` 统计本轮移除的历史条目，`replayed` 统计再次写回的旧值。私有摘要位于 `$CODEX_HOME/.codex-team-test-history`，不包含明文会话 ID 或聊天描述。核验随测试收尾或 `finish` 运行，没有后台监听器。
+
 ## 版本验证
 
 发布前在 Windows 和 Ubuntu 分别运行完整测试，再按用例 ID 核对结果。两个系统都跳过某项、清单不一致、证据缺失或有失败时，[发布工作流](.github/workflows/verify.yml) 会阻止发布。GitHub Actions 中的 **Verify cross-platform test coverage** 会列出只在一个系统通过的用例。
 
 | 检查 | Windows | Ubuntu | 合并核验 |
 | --- | --- | --- | --- |
-| 仓库 Python | 525 通过，5 项不适用 | 527 通过，3 项不适用 | 530 项均有通过记录 |
+| 仓库 Python | 575 通过，5 项不适用 | 577 通过，3 项不适用 | 580 项均有通过记录 |
 | 仓库 Node | 9 通过 | 9 通过 | 9 项均在两端通过 |
 | 单独解压的 DSH ZIP | Python 100 通过、1 项不适用，Node 9 通过 | Python 100 通过、1 项不适用，Node 9 通过 | 101 项 Python 和 9 项 Node 均有通过记录 |
 
-随包测试是仓库测试的子集，单独运行用于发现遗漏的依赖。Windows 跳过的 5 项涉及 Linux 文件租约与编辑冲突保护（4 项）和 POSIX 脚本退出码（1 项）。Ubuntu 跳过的 3 项涉及 Windows 桌面桥接、PowerShell 侧栏和 Windows 路径恢复。[平台用例及安装升级范围](CHANGELOG.md#置顶保护验收)
+随包测试是仓库测试的子集，单独运行用于发现遗漏的依赖。Windows 跳过的 5 项涉及 Linux 文件租约与编辑冲突保护（4 项）和 POSIX 脚本退出码（1 项）。Ubuntu 跳过的 3 项涉及 Windows 桌面桥接、PowerShell 侧栏和 Windows 路径恢复。[平台用例及安装升级范围](CHANGELOG.md#历史引用验收)
 
 ### 在本地复验
 
@@ -126,6 +128,10 @@ node --test tests/test_dsh_native.cjs tests/test_abort.cjs
 python -B tools/check_upgrade.py --bundled-tests
 python -B tools/publish_releases.py
 ```
+
+### Codex Team v1.6.4 桌面实测
+
+“最近”移除标题后，客户端仍可能在保存新置顶或归档时写回旧的项目列表和描述。实测先确认了这种回写，随后用已安装的新版复查。最终双组员测试自动处理了 2 条新迁移引用及 27 条写回引用，并连续 3 次刷新通过。重复收尾时没有发生新的删除或归档。置顶保护、描述变化和恢复日志的核验范围见[历史引用验收](CHANGELOG.md#历史引用验收)。
 
 ### Codex Team v1.6.3 桌面实测
 

@@ -13,19 +13,21 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "保护桌面置顶会话，安全续接测试收尾",
-     "适合直接在 Codex 主聊天中给出开发目标，也可以用「子主会话」发起协作。\n\n"
-     "- 修复新版 Desktop 已置顶、旧 JSON 尚未更新时的漏判。自动收尾只处理本轮登记的测试目标，"
-     "发现置顶或置顶库被替换时暂停。程序不会替用户取消置顶。\n"
-     "- 原回执可重试，已完成的业务和删除不会重复执行。保留连续 3 次刷新“最近”无残留的核验。\n\n"
-     "已在 Windows 桌面验证临时置顶、保留、解除后继续收尾及再次重试。"
-     "客户端迁移和描述缓存可能继续保存 ID。核验限于实际观察期间，未模拟断电。"),
-    (V2, "同步测试保护，修复 Windows 夹具收尾",
+    (V1, "清除已核实的桌面测试历史引用",
+     "适合从 Codex 主聊天发起协作，可用「子主会话」指定独立组员。\n\n"
+     "- 一次性测试完成后台清理并通过连续三次侧栏刷新后，复查本机项目迁移列表、"
+     "历史置顶记录和描述缓存。当前置顶、正常聊天和远端冲突仍受保护。\n"
+     "- 同一客户端可能再次写回旧列表。后续收尾按私有摘要核对原字段和内容，"
+     "只处理先前确已清除且仍无活动的相同引用，回执分别显示本轮清理和旧值回写。\n"
+     "- 遇到不明归属、偏好库替换或不安全的摘要目录，保留现场。原回执可用于重试。\n\n"
+     "已在 Windows Codex Desktop 实测置顶保护、解除后续接、跨批次回写和再次核验。"
+     "没有常驻监听器。未承诺观察期外的缓存状态或断电恢复。"),
+    (V2, "同步两版共用的测试收尾模块",
      "适合从 DeepSeek Harness 项目聊天发起协作。\n\n"
-     "同步共享收尾文件和说明。Windows 超时测试在停止计时后等待自己的进程退出，再回收临时目录。"
-     "保留原超时断言和运行时总期限。DSH 不启动 V1 桌面清理，模型、权限、派工及恢复流程不变。\n\n"
+     "更新共享文件、安装清单和测试说明。DSH 工作会话不会触发 V1 的 Desktop 收尾。"
+     "模型、权限、派工、复核和运行时总期限保持不变。\n\n"
      "核验了独立 ZIP 的安装和升级，Windows 与 Ubuntu 合并覆盖 101 项 Python 测试，"
-     "两端各通过 9 项 Node 测试。本次未重测 DSH Desktop 登录后的真实派工和最终答复。"),
+     "两端各通过 9 项 Node 测试。本次未重测 DSH Desktop 登录后的真实派工及最终答复。"),
 ]
 
 
@@ -57,7 +59,7 @@ def packages():
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#置顶保护验收)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#历史引用验收)\n")
         yield tag, path, title, notes, digest
 
 
