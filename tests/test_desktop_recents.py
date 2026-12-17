@@ -29,7 +29,7 @@ class DesktopRecents(unittest.TestCase):
         self.sidebar = self.stack.enter_context(patch.object(launcher, "_sidebar", create=True))
         self.sidebar.return_value = {"removed": [], "remaining": []}
 
-    def start(self, *, tagged=True, pinned=False):
+    def start(self, *, tagged=True, pinned=False, prepare=None):
         c = self.case
 
         def launch(command, workspace, env):
@@ -46,10 +46,140 @@ class DesktopRecents(unittest.TestCase):
                 db.execute("UPDATE threads SET name=?, is_pinned=? WHERE id=?", (self.title, pinned, c.root))
             with fixtures.database(c.catalog) as db:
                 db.execute("UPDATE local_thread_catalog SET display_title=? WHERE thread_id=?", (self.title, c.root))
+            if prepare:
+                prepare()
             return {"status": "passed", "exit_code": 0}
 
         c.command.side_effect = launch
         return self.invoke("run", "--workspace", str(c.workspace), "--", "fixture-test")
+
+    def unused(self, *, change=None, confirm=None, tagged=True, missing=False):
+        c = self.case
+
+        def prepare():
+            path = c.paths[c.root]
+            self.meta, self.activity = path.read_bytes().splitlines(keepends=True)[:2]
+            path.write_bytes(self.meta)
+            c.set_titles(c.sibling, "Title test", "Title test")
+            self.sibling_bytes = c.paths[c.sibling].read_bytes()
+            with fixtures.database(c.state) as db:
+                db.executescript("""
+                    ALTER TABLE threads ADD COLUMN has_user_event INTEGER DEFAULT 0;
+                    ALTER TABLE threads ADD COLUMN first_user_message TEXT DEFAULT '';
+                    ALTER TABLE threads ADD COLUMN archived INTEGER DEFAULT 0;
+                """)
+                if not missing:
+                    db.execute("ALTER TABLE threads ADD COLUMN tokens_used INTEGER DEFAULT 0")
+            if change:
+                change()
+
+        self.proof = self.stack.enter_context(patch.object(
+            fixtures.store, "_confirm_unused", create=True, return_value=None, side_effect=confirm))
+        return self.start(prepare=prepare, tagged=tagged)
+
+    def test_unused_root_deleted_once_after_host_confirmation(self):
+        c = self.case
+        order = []
+
+        def delete(args, **kwargs):
+            order.append("delete")
+            return c.delete_source(args, **kwargs)
+
+        c.cli.side_effect = delete
+        code, result = self.unused(confirm=lambda *args: order.append("confirm"))
+        self.assertEqual((code, result["cleanup"]["status"]), (0, "complete"), result)
+        self.assertEqual(order, ["confirm", "delete"])
+        exe, workspace, thread, title = self.proof.call_args.args
+        self.assertEqual((Path(exe), Path(workspace), thread, title),
+                         (Path(os.environ["COORDINATE_CODEX_BIN"]), c.workspace, c.root, self.title))
+        self.assertEqual(result["recents"]["status"], "checked")
+        self.sidebar.assert_called_once_with({c.root: self.title})
+        for _ in range(2):
+            code, result = self.invoke("finish")
+            self.assertEqual((code, result["cleanup"]["status"], result["recents"]["status"]),
+                             (0, "complete", "checked"))
+        c.command.assert_called_once()
+        c.cli.assert_called_once()
+        self.assertFalse(c.paths[c.root].exists())
+        self.assertEqual(c.paths[c.sibling].read_bytes(), self.sibling_bytes)
+        self.assertEqual(c.rows(), {("local", c.sibling, str(c.workspace), "Title test")})
+
+        with fixtures.database(c.state) as db:
+            self.assertEqual(db.execute("SELECT name FROM threads WHERE id=?", (c.sibling,)).fetchone(),
+                             ("Title test",))
+
+    def held_unused(self, **options):
+        c = self.case
+        code, result = self.unused(**options)
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"), result)
+        self.assertTrue(c.paths[c.root].is_file())
+        c.cli.assert_not_called()
+        self.sidebar.assert_not_called()
+        if "confirm" in options:
+            self.proof.assert_called_once()
+
+    def test_unused_host_refusal(self):
+        self.held_unused(confirm=fixtures.store.Hold("host disagrees"))
+
+    def test_unused_activity_after_query(self):
+        def append(*args):
+            with self.case.paths[self.case.root].open("ab") as stream:
+                stream.write(self.activity)
+        self.held_unused(confirm=append)
+
+    def test_unused_pin_after_query(self):
+        def pin(*args):
+            with fixtures.database(self.case.state) as db:
+                db.execute("UPDATE threads SET is_pinned=1 WHERE id=?", (self.case.root,))
+        self.held_unused(confirm=pin)
+
+    def test_unused_duplicate_metadata(self):
+        self.held_unused(change=lambda: self.case.paths[self.case.root].write_bytes(self.meta * 2))
+
+    def test_unused_extra_event(self):
+        def extra():
+            event = dict(json.loads(self.meta), type="turn_context", payload={})
+            self.case.paths[self.case.root].write_bytes(self.meta + json.dumps(event).encode() + b"\n")
+        self.held_unused(change=extra)
+
+    def test_unused_missing_counter(self):
+        self.held_unused(missing=True)
+
+    def held_state(self, field, value):
+        def change():
+            with fixtures.database(self.case.state) as db:
+                db.execute(f"UPDATE threads SET {field}=? WHERE id=?", (value, self.case.root))
+        self.held_unused(change=change)
+
+    def test_unused_nonzero_tokens(self):
+        self.held_state("tokens_used", 1)
+
+    def test_unused_user_event(self):
+        self.held_state("has_user_event", 1)
+
+    def test_unused_first_message(self):
+        self.held_state("first_user_message", "hello")
+
+    def test_unused_archived(self):
+        self.held_state("archived", 1)
+
+    def test_unused_wrong_marker(self):
+        def mismatch():
+            title = f"[CT:{uuid4()}] Title test"
+            self.case.set_titles(self.case.root, title, title)
+        self.held_unused(change=mismatch)
+
+    def test_unused_truncated_marker(self):
+        def truncate():
+            title = f"[CT:{self.case.root[:-1]}] Title test"
+            self.case.set_titles(self.case.root, title, title)
+        self.held_unused(change=truncate)
+
+    def test_unused_untagged(self):
+        self.held_unused(tagged=False)
+
+    def test_unused_with_child(self):
+        self.held_unused(change=lambda: self.case.link(self.case.add_thread(parent=self.case.root)))
 
     def invoke(self, *args):
         action, *rest = args
