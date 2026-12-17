@@ -1,0 +1,147 @@
+"""Regression checks for changing Desktop pin sources at the cleanup boundary."""
+
+import json
+import unittest
+from unittest.mock import patch
+
+import test_desktop_recents as desktop
+
+
+class DesktopPinHandoff(unittest.TestCase):
+    def setUp(self):
+        self.ui = desktop.DesktopRecents()
+        self.addCleanup(self.ui.doCleanups)
+        self.ui.setUp()
+        self.case = self.ui.case
+        self.path = self.case.home / ".codex-global-state.sqlite"
+
+    def make_preferences(self, values=()):
+        with desktop.fixtures.database(self.path) as db:
+            db.execute("CREATE TABLE settings(scope TEXT NOT NULL, key TEXT NOT NULL, "
+                       "value TEXT NOT NULL, PRIMARY KEY(scope,key)) WITHOUT ROWID")
+            db.execute("INSERT INTO settings VALUES ('global','pinned-thread-ids',?)",
+                       (json.dumps(values),))
+
+    def test_preferences_replaced_during_work_must_not_authorize_first_delete(self):
+        self.make_preferences()
+        original = self.path.with_suffix(".original")
+
+        def replace_after_creation():
+            self.path.rename(original)
+            self.make_preferences()
+
+        code, result = self.ui.start(prepare=replace_after_creation)
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        self.case.cli.assert_not_called()
+        self.ui.sidebar.assert_not_called()
+        self.assertTrue(self.case.paths[self.case.root].is_file())
+        self.path.unlink()
+        original.rename(self.path)
+        code, result = self.ui.invoke("finish")
+        self.assertEqual((code, result["recents"]["status"]), (0, "checked"))
+        self.case.cli.assert_called_once()
+        self.case.command.assert_called_once()
+
+    def test_orphaned_sqlite_sidecar_is_not_proof_of_no_pins(self):
+        sidecar = self.path.with_name(self.path.name + "-wal")
+        code, result = self.ui.start(prepare=lambda: sidecar.write_bytes(b"missing primary"))
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        self.case.cli.assert_not_called()
+        self.assertTrue(self.case.paths[self.case.root].is_file())
+        self.assertEqual(sidecar.read_bytes(), b"missing primary")
+        self.assertFalse(self.path.exists())
+
+    def test_pin_committed_after_final_owner_probe_prevents_dispatch(self):
+        self.make_preferences()
+        c = self.case
+        seen = []
+
+        def on_owners(paths):
+            if (c.run_dir / f"delete-{c.root}.json").exists() and not seen:
+                with desktop.fixtures.database(self.path) as db:
+                    db.execute("UPDATE settings SET value=?", (json.dumps([c.root]),))
+                seen.append(True)
+            return {"status": "no_owner_reported", "pids": []}
+
+        c.owners.side_effect = on_owners
+        code, result = self.ui.start()
+        self.assertEqual(seen, [True])
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        c.cli.assert_not_called()
+        self.assertTrue(c.paths[c.root].is_file())
+        self.assertFalse((c.run_dir / f"delete-{c.root}.json").exists())
+
+    def test_database_swap_during_repair_rolls_back_and_does_not_reauthorize(self):
+        self.make_preferences()
+        c = self.case
+        store = desktop.fixtures.store
+        original_repair = store._repair_catalog
+        saved = self.path.with_suffix(".original")
+        touched = []
+
+        def replace(*args, **kwargs):
+            if not touched:
+                self.path.rename(saved)
+                self.make_preferences()
+                touched.append(True)
+            return original_repair(*args, **kwargs)
+
+        with patch.object(store, "_repair_catalog", side_effect=replace):
+            code, result = self.ui.start()
+        self.assertEqual(touched, [True])
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        row = ("local", c.root, str(c.workspace), self.ui.title)
+        self.assertIn(row, c.rows())
+        self.assertEqual(self.ui.invoke("finish")[1]["cleanup"]["status"], "pending")
+        self.assertIn(row, c.rows())
+        self.path.unlink()
+        saved.rename(self.path)
+        code, result = self.ui.invoke("finish")
+        self.assertEqual((code, result["recents"]["status"]), (0, "checked"))
+        self.assertNotIn(row, c.rows())
+        c.cli.assert_called_once()
+        c.command.assert_called_once()
+
+    def test_legacy_pin_is_not_overridden_by_sqlite(self):
+        self.make_preferences()
+        c = self.case
+        legacy = c.home / ".codex-global-state.json"
+        code, result = self.ui.start(prepare=lambda: legacy.write_text(
+            json.dumps({"pinned-thread-ids": [c.root]}), encoding="utf-8"))
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        self.assertTrue(c.paths[c.root].is_file())
+        c.cli.assert_not_called()
+
+    def test_unknown_settings_table_cannot_override_pin_checks(self):
+        with desktop.fixtures.database(self.path) as db:
+            db.execute("CREATE TABLE settings(key TEXT, data TEXT)")
+        code, result = self.ui.start()
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        self.case.cli.assert_not_called()
+        self.assertTrue(self.case.paths[self.case.root].is_file())
+
+    def test_sqlite_pin_added_before_repair_preserves_the_catalog_until_unpin(self):
+        self.make_preferences()
+        c = self.case
+        store = desktop.fixtures.store
+        repair = store._repair_catalog
+        attempts = []
+
+        def pin_before_write(*args, **kwargs):
+            with desktop.fixtures.database(self.path) as db:
+                db.execute("UPDATE settings SET value=?", (json.dumps([c.root]),))
+            attempts.append(True)
+            return repair(*args, **kwargs)
+
+        with patch.object(store, "_repair_catalog", side_effect=pin_before_write):
+            code, result = self.ui.start()
+        self.assertEqual(attempts, [True])
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+        self.assertIn(("local", c.root, str(c.workspace), self.ui.title), c.rows())
+        c.cli.assert_called_once()
+        self.assertFalse(c.paths[c.root].exists())
+        with desktop.fixtures.database(self.path) as db:
+            db.execute("UPDATE settings SET value='[]'")
+        self.assertEqual(self.ui.invoke("finish")[1]["recents"]["status"], "checked")
+        c.command.assert_called_once()
+        c.cli.assert_called_once()
