@@ -129,3 +129,55 @@ class MetadataRaces(unittest.TestCase):
         self.assertEqual((code, self.rows()), (1, self.previous))
         self.assertEqual(result["metadata"]["status"], "pending")
         self.c.cli.assert_called_once()
+
+    def test_compact_descriptions_preserve_non_target_bytes_and_order(self):
+        def prepare():
+            self.seed()
+            self.keep = {self.c.sibling: "普通记录 🎟️ " + self.c.root, "7" * 8 + "-0000-0000-0000-" + "1" * 12: "line\n2"}
+            packed = json.dumps({self.c.root: "remove", **self.keep}, ensure_ascii=False, separators=(",", ":"))
+            with desktop.fixtures.database(self.store) as db:
+                db.execute("UPDATE settings SET value=? WHERE scope=?", (packed, self.atoms))
+
+        code, result = self.ui.start(prepare=prepare)
+        self.assertEqual((code, result["metadata"]["status"]), (0, "checked"))
+        self.assertEqual(self.rows()[self.atoms, "thread-descriptions-v1"],
+                         json.dumps(self.keep, ensure_ascii=False, separators=(",", ":")))
+
+    def test_uppercase_id_in_foreign_description_namespace_blocks_all_writes(self):
+        def prepare():
+            self.seed()
+            with database(self.store) as db:
+                db.execute("INSERT INTO settings VALUES (?, 'thread-descriptions-v1', ?)",
+                           ("electron-owner-atoms:" + "a" * 64, json.dumps({self.c.root.upper(): "foreign"})))
+            self.previous = self.rows()
+
+        code, result = self.ui.start(prepare=prepare)
+        self.assertEqual((code, result["metadata"]["status"]), (1, "pending"))
+        self.assertEqual(self.rows(), self.previous)
+
+    def test_pending_report_gives_safe_reason_and_never_contains_cache_values(self):
+        def prepare():
+            self.seed()
+            with database(self.store) as db:
+                db.execute("UPDATE settings SET value=? WHERE scope=?",
+                           (json.dumps({self.c.root: {"invalid": "private-description"}}), self.atoms))
+            self.previous = self.rows()
+
+        code, result = self.ui.start(prepare=prepare)
+        self.assertEqual((code, result["metadata"]["status"]), (1, "pending"))
+        self.assertTrue(result["metadata"].get("reason"))
+        self.assertNotIn("private-description", json.dumps(result))
+        self.assertNotIn(self.owner, json.dumps(result))
+        self.assertEqual(self.rows(), self.previous)
+
+    def test_unrelated_payloads_are_not_loaded_as_history(self):
+        def prepare():
+            self.seed()
+            with database(self.store) as db:
+                db.execute("INSERT INTO settings VALUES ('other','large-unrelated-cache',?)", (b"opaque",))
+            self.previous = self.rows()
+
+        code, result = self.ui.start(prepare=prepare)
+        self.assertEqual((code, result["metadata"]["status"]), (0, "checked"))
+        self.assertEqual(self.rows()["other", "large-unrelated-cache"], b"opaque")
+        self.assertFalse(any(self.c.root in str(raw) for raw in self.rows().values()))
