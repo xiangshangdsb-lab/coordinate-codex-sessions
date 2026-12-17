@@ -17,7 +17,7 @@ from uuid import UUID
 from auto import load, run_lock, write_json
 from test_session_store import (
     PIN_KEYS, _file, _read_db, _unique_fields, check_preference_pins, clean_registered,
-    desktop_pin_identity, recheck_deleted_target, revoke_returned_sources,
+    check_pin_identity, desktop_pin_identity, recheck_deleted_target, revoke_returned_sources,
 )
 
 RUN_ENV = "CODEX_TEAM_TEST_RUN"
@@ -305,14 +305,6 @@ def _sidebar_files(home):
     return identities
 
 
-def _check_pin_identity(record, current):
-    if "desktop_pin_identity" in record:
-        expected = record["desktop_pin_identity"]
-        if (not isinstance(expected, list) or len(expected) != 2
-                or any(type(part) is not int for part in expected) or expected != current):
-            raise ValueError("Desktop pin database identity changed")
-
-
 def _verify_sidebar_absence(home, roots, identities, on_return, repairable=()):
     # UIA has no stable thread ID. Check every host and both state title fields.
     catalog = home / "sqlite" / "codex.db"
@@ -484,7 +476,8 @@ def _check_recents(directory, run, seal, cleanup):
         late = _verify_sidebar_absence(home, targets, identities, on_return, titles if allow_repair else ())
 
         def verify(uid, repair=False):
-            return recheck_deleted_target(directory, snapshot["binding"], targets, uid, repair=repair)
+            return recheck_deleted_target(directory, snapshot["binding"], targets, uid, repair=repair,
+                                          pin_identity=identities[home / ".codex-global-state.sqlite"])
 
         for uid in targets:
             if verify(uid)["present"] != (uid in late):
@@ -539,7 +532,7 @@ def _check_recents(directory, run, seal, cleanup):
         snapshot, titles = verified_targets()
         identities = _sidebar_files(home)
         for record in (run, snapshot):
-            _check_pin_identity(record, identities[home / ".codex-global-state.sqlite"])
+            check_pin_identity(record, identities[home / ".codex-global-state.sqlite"])
         targets = {uid: tree for tree in snapshot["trees"].values() for uid in tree}
         if set(targets) != set(cleanup["results"]) or len(targets) != sum(map(len, snapshot["trees"].values())):
             raise ValueError("Mismatched cleanup targets")
@@ -616,7 +609,8 @@ def _finish(directory, run):
             if "desktop_pin_identity" in run:
                 if _run_record(directory) != run:
                     raise ValueError("Desktop run changed before cleanup")
-                _check_pin_identity(run, desktop_pin_identity(home))
+                check_pin_identity(run, desktop_pin_identity(home))
+                options["pin_identity"] = run["desktop_pin_identity"]
             cleanup = clean_registered(home, workspace, roots, run["started"], seal["ended"], directory, **options)
             if not isinstance(cleanup, dict) or cleanup.get("status") not in ("complete", "pending"):
                 raise ValueError("Cleanup did not return a verification status")

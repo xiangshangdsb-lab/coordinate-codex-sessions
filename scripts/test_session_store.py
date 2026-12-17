@@ -418,23 +418,24 @@ def desktop_pin_identity(home):
     return identity
 
 
-def _pin_guard(home, store, saved):
-    receipt = store.with_name('run.json')
-    run = (json.loads(receipt.read_text(encoding='utf-8'), object_pairs_hook=_unique_fields)
-           if _file(receipt) is not None else {})
-    key = 'desktop_pin_identity'
+def check_pin_identity(record, current):
+    if 'desktop_pin_identity' in record:
+        expected = record['desktop_pin_identity']
+        if (not isinstance(expected, list) or len(expected) != 2
+                or any(type(part) is not int for part in expected) or expected != current):
+            raise Hold('Desktop preference database changed or disappeared')
 
+
+def _pin_guard(home, store, saved, initial):
     def guard():
         current = desktop_pin_identity(home)
-        for record in (run, saved):
-            if key not in record:
-                continue
-            expected = record[key]
-            if (current is None or expected != current
-                    or any(type(part) is not int for part in expected)):
-                raise Hold('Desktop preference database changed or disappeared')
-        if key not in saved and current is not None:
-            saved[key] = current
+        if initial is not None and initial != current:
+            raise Hold('Desktop preference database differs from the launch record')
+        check_pin_identity(saved, current)
+        # Older receipts and first-time Desktop users may acquire a database
+        # during the test. Bind its first observed identity before any action.
+        if 'desktop_pin_identity' not in saved and current is not None:
+            saved['desktop_pin_identity'] = current
             _save(store, saved)
     return guard
 
@@ -446,28 +447,41 @@ def _check_list(ids, roots):
         raise Hold('thread is pinned in Desktop preferences')
 
 
-def check_preference_pins(home, roots, verified):
-    """Apply the same pin and ambiguity checks before deletion and UI handoff."""
-    roots = {value.lower() for value in roots}
-    identity = desktop_pin_identity(home)
-    if identity is not None:
-        with _read_db(home / '.codex-global-state.sqlite') as db:
+def _sqlite_pins(path, roots):
+    # A scoped order can veto an action. Only the global membership list
+    # provides positive clearance in the absence of other supported evidence.
+    for attempt in range(4):
+        if attempt:
+            time.sleep(0.05 * attempt)
+        with _read_db(path) as db:
             db.execute('PRAGMA trusted_schema=OFF')
-            schema = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='settings'").fetchone()
+            version = db.execute('PRAGMA data_version').fetchone()[0]
+            schema = db.execute("SELECT sql FROM main.sqlite_master WHERE type='table' AND name='settings'").fetchone()
             columns = [(r['name'], r['type'].upper(), r['notnull'], r['pk'], r['hidden'])
-                       for r in db.execute('PRAGMA table_xinfo(settings)')]
+                       for r in db.execute('PRAGMA main.table_xinfo(settings)')]
             if (not schema or not re.search(r'\bWITHOUT\s+ROWID\s*$', schema[0], re.I)
                     or columns != [('scope', 'TEXT', 1, 1, 0), ('key', 'TEXT', 1, 2, 0),
                                    ('value', 'TEXT', 1, 0, 0)]):
                 raise Hold('unsupported Desktop settings schema')
-            for key, value in db.execute(
-                    "SELECT key,value FROM settings WHERE key COLLATE NOCASE IN (?,?)",
+            global_list = False
+            for scope, key, value in db.execute(
+                    "SELECT scope,key,value FROM main.settings WHERE key COLLATE NOCASE IN (?,?)",
                     ('pinned-thread-ids', 'app-server-pinned-thread-order-v1')):
-                if not isinstance(value, str):
+                if not isinstance(scope, str) or not isinstance(value, str):
                     raise Hold('unsupported Desktop pin encoding')
                 _check_list(json.loads(value), roots)
-                if key.lower() == 'pinned-thread-ids':
-                    verified = True
+                if scope == 'global' and key == 'pinned-thread-ids':
+                    global_list = True
+            db.rollback()
+            if db.execute('PRAGMA data_version').fetchone()[0] == version:
+                return global_list
+    raise Hold('Desktop preferences kept changing during verification')
+
+
+def check_preference_pins(home, roots, verified):
+    """Apply the same pin and ambiguity checks before deletion and UI handoff."""
+    roots = {value.lower() for value in roots}
+    identity = desktop_pin_identity(home)
     path = home / '.codex-global-state.json'
     if _file(path) is not None:
         data = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_unique_fields)
@@ -480,6 +494,8 @@ def check_preference_pins(home, roots, verified):
                 continue
             _check_list(group['pinned-thread-ids'], roots)
             verified = True
+    if identity is not None:
+        verified = _sqlite_pins(home / '.codex-global-state.sqlite', roots) or verified
     if desktop_pin_identity(home) != identity:
         raise Hold('Desktop preferences changed during verification')
     if not verified:
@@ -767,7 +783,7 @@ def revoke_returned_sources(directory, thread_ids):
         _mark_reappearance(directory / f'delete-{_uuid(thread_id)}.json')
 
 
-def recheck_deleted_target(directory, binding, targets, thread_id, *, repair=False):
+def recheck_deleted_target(directory, binding, targets, thread_id, *, repair=False, pin_identity=None):
     """Revalidate a confirmed deletion without a dispatch path during UI handoff."""
     home = Path(binding['home'])
     tree = targets[thread_id]
@@ -781,10 +797,12 @@ def recheck_deleted_target(directory, binding, targets, thread_id, *, repair=Fal
         if key != 'confirmed_absent' or existing.get(key) is not True:
             raise Hold('unconfirmed deletion evidence for sidebar verification')
 
+    def guard():
+        # Sidebar verification never creates a new cleanup authorization.
+        if desktop_pin_identity(home) != pin_identity:
+            raise Hold('Desktop preference database changed during sidebar verification')
+
     result = {}
-    store = directory / 'session-store.json'
-    saved = json.loads(store.read_text(encoding='utf-8'))
-    guard = _pin_guard(home, store, saved)
     guard()
     _verify(home / 'state_5.sqlite', home, Path(binding['workspace']), thread_id, tree,
             binding['started'], binding['ended'], result, intent,
@@ -879,6 +897,21 @@ def _delete_leaf(state, home, workspace, thread_id, tree, results, intent, *, ve
         _save(intent, evidence['sha256'])
         for node, expected in reversed(checked.items()):
             verify_node(node, expected)
+        # Lock-owner probes and preference reads can both block. Recheck
+        # each pin source first, then the live rows and edges at dispatch.
+        catalog = desktop_catalog()
+        local = {node: {} for node in checked}
+        if catalog is not None:
+            with _read_db(catalog) as db:
+                for node in checked:
+                    local[node] = _catalog_row(db, node, workspace, tree[node])
+        verified = True
+        for node, row in checked.items():
+            # Even when a previous node lacks evidence, inspect every veto.
+            verified &= _local_unpinned(row, local[node])
+        guard()
+        check_preference_pins(home, checked, verified)
+        guard()
         with _read_db(state) as db:
             for node, expected in checked.items():
                 if _row(db, node) != expected:
@@ -886,16 +919,6 @@ def _delete_leaf(state, home, workspace, thread_id, tree, results, intent, *, ve
                 children = _check_edges(db, node, tree, True)
                 if node == thread_id and children:
                     raise Hold('thread still has children immediately before deletion')
-        catalog = desktop_catalog()
-        local = {node: {} for node in checked}
-        if catalog is not None:
-            with _read_db(catalog) as db:
-                for node in checked:
-                    local[node] = _catalog_row(db, node, workspace, tree[node])
-        verified = all([_local_unpinned(row, local[node]) for node, row in checked.items()])
-        guard()
-        check_preference_pins(home, checked, verified)
-        guard()
     except BaseException:
         _withdraw_intent(intent)
         raise
@@ -938,7 +961,7 @@ def _delete_leaf(state, home, workspace, thread_id, tree, results, intent, *, ve
 
 
 def clean_registered(home: Path, workspace: Path, roots: list[str], started: float,
-                     ended: float, directory: Path, *, cli_only=False, desktop=False) -> dict:
+                     ended: float, directory: Path, *, cli_only=False, desktop=False, pin_identity=None) -> dict:
     """Clean a sealed run and return exact per-target status plus an argv for retry."""
     results = {root: {'status': 'pending'} for root in roots}
     response = {'status': 'pending', 'results': results}
@@ -998,7 +1021,7 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
             _save(store, saved)
             return path
 
-        guard = _pin_guard(home, store, saved)
+        guard = _pin_guard(home, store, saved, pin_identity)
         catalog_error = None
         try:
             guard()
