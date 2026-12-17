@@ -16,7 +16,7 @@ from uuid import UUID
 
 from auto import load, run_lock, write_json
 from test_session_store import (
-    PIN_KEYS, _file, _read_db, _unique_fields, check_preference_pins, clean_registered,
+    PIN_KEYS, _absolute, _file, _read_db, _unique_fields, check_preference_pins, clean_registered,
     check_pin_identity, desktop_pin_identity, recheck_deleted_target, revoke_returned_sources,
 )
 
@@ -416,7 +416,7 @@ def _record_sidebar_reply(report, titles, reply, *, refresh):
     return len(retryable) == len(reply["remaining"])
 
 
-def _check_recents(directory, run, seal, cleanup):
+def _check_recents(directory, run, seal, cleanup, result):
     roots = seal.get("roots")
     if cleanup["status"] != "complete" or not roots:
         return _recents_report("unverified")
@@ -495,6 +495,20 @@ def _check_recents(directory, run, seal, cleanup):
             check_binding()
         return bool(late)
 
+    def verify_metadata():
+        validate()
+        sqlite_home = os.environ.get("CODEX_SQLITE_HOME")
+        if sqlite_home and _absolute(sqlite_home) != home:
+            raise ValueError("CLI SQLite home changed")
+        for uid, tree in targets.items():
+            intent = directory / f"delete-{_uuid(uid)}.json"
+            info = _file(intent)
+            if (info is None or info.st_nlink != 1
+                    or json.loads(intent.read_text(encoding="utf-8")) != tree[uid]["evidence"]["sha256"]
+                    or _file(intent.with_suffix(".cancelled")) or _file(intent.with_suffix(".revoked"))):
+                raise ValueError("Missing or revoked deletion intent")
+        check_binding()
+
     def observe(batch, *, refresh):
         nonlocal retried
         helper = _refresh_sidebar if refresh else _sidebar
@@ -557,6 +571,20 @@ def _check_recents(directory, run, seal, cleanup):
                 report["stable_checks"] += 1
                 if report["stable_checks"] == STABLE_REFRESHES:
                     report["status"] = "checked"
+                    try:
+                        from desktop_metadata import prune_metadata
+
+                        identity = identities[home / ".codex-global-state.sqlite"]
+                        # A database first seen during cleanup can only be classified.
+                        owner = run.get("desktop_metadata_owner")
+                        if "desktop_pin_identity" not in run:
+                            if owner is not None or identity != snapshot.get("desktop_pin_identity"):
+                                raise ValueError("Missing startup database binding")
+                        result["metadata"] = prune_metadata(
+                            home, tuple(targets), identity=identity,
+                            owner=owner, verify=verify_metadata)
+                    except (Exception, KeyboardInterrupt):
+                        result["metadata"] = {"status": "pending"}
                     return report
         report["status"] = "pending"
         report["reason"] = "Recents did not stay clear within the refresh budget"
@@ -585,6 +613,7 @@ def _finish(directory, run):
                     and prior.get("directory") == str(directory) and _valid_test(prior.get("test"))):
                 pending = {**prior, "cleanup": {"status": "pending", "reason": f"Unverified seal: {error}"}}
                 if _desktop_run(run):
+                    pending.pop("metadata", None)
                     pending["recents"] = _recents_report("unverified")
                 return _save_result(directory, pending)
         raise
@@ -619,7 +648,7 @@ def _finish(directory, run):
 
     result["cleanup"] = cleanup
     if _desktop_run(run):
-        result["recents"] = _check_recents(directory, run, seal, cleanup)
+        result["recents"] = _check_recents(directory, run, seal, cleanup, result)
     return _save_result(directory, result)
 
 
@@ -656,6 +685,12 @@ def _run(directory, workspace, command, *, cli_only=False):
                 run["desktop_pin_identity"] = pins
             if _desktop_host(home, coordinator):
                 run["desktop_recents"] = True
+                if pins is not None:
+                    from desktop_metadata import capture_owner
+
+                    owner = capture_owner(home, pins)
+                    if owner is not None:
+                        run["desktop_metadata_owner"] = owner
         write_json(directory / "run.json", run)
         test = _run_command(command, workspace, env)
         ended = time.time()
@@ -722,6 +757,7 @@ def main(argv=None):
         return 128 - code if code < 0 else code
     recents = result.get("recents", {})
     return int(test["status"] != "passed" or result["cleanup"]["status"] != "complete"
+               or result.get("metadata", {}).get("status") == "pending"
                or recents.get("status") == "pending"
                or (recents.get("refresh_attempts", 0) > 0 and recents["status"] != "checked"))
 
