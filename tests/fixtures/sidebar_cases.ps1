@@ -545,10 +545,11 @@ $results = @(foreach ($caseName in $expectations.Keys) {
 })
 $results += @(foreach ($scenario in 'late-target','still-mounted','closed','empty','absent',
         'other-folded','other-loading','other-folded-with-list','other-folded-disabled',
-        'other-folded-no-refresh','seen-before','other-folded-target') {
+        'other-folded-no-refresh','seen-before','other-folded-target','issued','protected') {
     $RefreshOnly = $true
     $RecentsScope = $scenario -like 'other-*'
     $recentsOnly = $false
+    $retryable = @()
     if ($scenario -eq 'other-folded-no-refresh') { $RefreshOnly = $false }
     $refreshed = $false
     $entry = @{ id = $id; tag = "[CT:$id]"; title = "[CT:$id] Synthetic target"; short = $null }
@@ -561,6 +562,13 @@ $results += @(foreach ($scenario in 'late-target','still-mounted','closed','empt
     $sidebarRoot = [Node]::new($fixtureWindow, 'Group', '', 'sidebar-foreground')
     $section = Add-Section $sidebarRoot 'Recents' 'Expanded'
     $null = Add-Row $section.list 'Recent witness'
+    if ($scenario -in 'issued','protected') {
+        $RefreshOnly = $false
+        $stillHere = Add-Row $section.list $entry.title
+        Attach-Actions $stillHere
+        $archiveCounter.DetachOnInvoke = $null
+        if ($scenario -eq 'protected') { $stillHere.ClassName += ' selected' }
+    }
     if ($RecentsScope) {
         $projects = Add-Section $sidebarRoot 'Projects' 'Expanded'
         $projectItem = [Node]::new($projects.list, 'ListItem', '', '')
@@ -608,7 +616,13 @@ $results += @(foreach ($scenario in 'late-target','still-mounted','closed','empt
         $pass = $pass -and !$foreignToggle.Collapses -and !$foreignToggle.Expands -and
             $foreignToggle.ExpandCollapseState.ToString() -eq $folderState
     }
-    if (!$RefreshOnly) {
+    if ($scenario -in 'issued','protected') {
+        $issued = [int]($scenario -eq 'issued')
+        $pass = $status -eq 'returned' -and !$toggle.Collapses -and !$toggle.Expands -and
+            !$removed.Count -and $remaining.Count -eq 1 -and $remaining[0] -ceq $id -and
+            $archiveCounter.Calls -eq $issued -and $retryable.Count -eq $issued -and
+            (!$issued -or $retryable[0] -ceq $id)
+    } elseif (!$RefreshOnly) {
         $pass = $pass -and !$toggle.Collapses -and !$toggle.Expands -and
             $status -eq 'returned' -and !$remaining.Count -and $recentsOnly
     } elseif ($scenario -eq 'closed') {

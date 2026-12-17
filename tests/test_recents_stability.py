@@ -381,3 +381,81 @@ class RecentsStability(unittest.TestCase):
             self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
             self.assertIn(("local", c.root, str(c.workspace), self.ui.title), c.rows())
             self.check_calls(1, 1)
+
+    def test_issued_but_unsettled_archive_requires_refresh_before_retry(self):
+        self.visible = {1}
+
+        def send(titles):
+            self.events.append("sidebar")
+            if self.ui.sidebar.call_count == 1:
+                return {"removed": [], "remaining": [self.c.root], "retryable": [self.c.root]}
+            return {"removed": [self.c.root], "remaining": []}
+
+        self.ui.sidebar.side_effect = send
+        result = self.ui.start()
+        self.check_calls(4, 2)
+        report = self.receipt(result, "checked", 4, 3)
+        self.assertEqual(report["removed"], [self.c.root])
+        self.assertEqual(self.events, ["sidebar", "refresh", "sidebar"] + ["refresh"] * 3)
+
+    def test_unsettled_archive_clears_on_its_own_without_another_invocation(self):
+        self.ui.sidebar.side_effect = lambda titles: {
+            "removed": [], "remaining": [self.c.root], "retryable": [self.c.root]}
+        self.receipt(self.ui.start(), "checked", 3, 3)
+        self.check_calls(3, 1)
+
+    def test_retryable_must_correspond_to_an_actual_visible_target(self):
+        self.ui.sidebar.side_effect = lambda titles: {
+            "removed": [], "remaining": [], "retryable": [self.c.root]}
+        _, result = self.ui.start()
+        self.check_calls(0, 1)
+        self.assertEqual(result["recents"]["status"], "unverified")
+
+    def launch_pair(self, conflict):
+        c = self.c
+        deliveries = []
+        titles = {}
+
+        def create(command, workspace, env):
+            with patch.dict(desktop.os.environ, env):
+                for _ in range(2):
+                    key = c.add_thread()
+                    titles[key] = desktop.launcher.record_created(workspace, key) + "Same role"
+                    c.set_titles(key, titles[key], titles[key])
+                c.sibling = c.add_thread(active=True)
+            return {"status": "passed", "exit_code": 0}
+
+        def desktop_queue(batch):
+            # The Desktop action can coalesce simultaneous clicks. Each remaining
+            # root needs a new observation and authorization after its predecessor.
+            ids = sorted(batch)
+            deliveries.append(batch)
+            if conflict and len(deliveries) == 1:
+                other = sorted(titles)[1]
+                c.add_catalog(other, host="remote", title=titles[other])
+            return {"removed": ids[:1], "remaining": ids[1:]}
+
+        c.command.side_effect = create
+        c.cli.side_effect = c.remove_leaf
+        self.ui.sidebar.side_effect = desktop_queue
+        self.ui.refresh.side_effect = None
+        outcome = self.ui.invoke("run", "--workspace", str(c.workspace), "--", "fixture")
+        ordered = sorted(titles)
+        self.assertEqual(deliveries, [{i: titles[i]} for i in ordered[:1 if conflict else 2]])
+        self.assertEqual([event.args[0][-1] for event in c.cli.call_args_list], ordered)
+        c.command.assert_called_once()
+        self.assertTrue(c.paths[c.sibling].is_file())
+        return outcome, titles
+
+    def test_per_root_serial_archive_and_whole_batch_refresh(self):
+        outcome, titles = self.launch_pair(False)
+        report = self.receipt(outcome, "checked", 3, 3)
+        self.assertEqual(report["removed"], sorted(titles))
+        self.assertEqual(self.ui.refresh.call_args_list, [call(titles)] * 3)
+
+    def test_conflict_between_roots_stops_second_archive(self):
+        outcome, titles = self.launch_pair(True)
+        self.assertNotEqual(outcome[1]["recents"]["status"], "checked")
+        self.ui.refresh.assert_not_called()
+        other = sorted(titles)[1]
+        self.assertIn(("remote", other, str(self.c.workspace), titles[other]), self.c.rows())
