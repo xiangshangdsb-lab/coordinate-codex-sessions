@@ -13,23 +13,20 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "互审续跑、原生助手跟踪与测试收尾",
+    (V1, "刷新后自动核验测试会话",
      "适合直接在 Codex 主聊天中给出开发目标。可用「子主会话」明确发起协作。\n\n"
-     "- 互审中断后，先查原运行状态。原进程退出后用 `--resume` 复用已核实的答复，只补缺项。"
-     "兼容 v1.6.0 的旧断点。\n"
-     "- 支持按团队和任务指定交付物与验收条件。作者收到聚焦的任务说明，独立组员复核完整候选组合。\n"
-     "- 用 `--refresh-agents` 核对可观测的原生助手。一次性桌面测试单独报告后台清理和 Recents 核验，"
-     "仅余无主写锁标记时整批最多等待 18 秒。\n"
-     "- 组员默认 `gpt-6.3-astra / ultra`，显式选档优先。\n\n"
-     "Windows 上已验证单目标分工、互审中断后续跑、两层原生助手和测试收尾。"
-     "首次侧栏核验未取得证据时，用原回执复查确认无残留。未模拟断电。"),
-    (V2, "补齐独立安装包依赖与隔离验收",
-     "适合从 DeepSeek Harness 项目聊天发起协作。可用 `/dsh-codex-task` 明确调用。\n\n"
-     "- 补齐候选 ZIP 遗漏的 `native_agents.py`，修复共享 RPC 交互测试中 7 个子场景的导入错误。"
-     "下载过 v2.2.11 候选包的用户，请改用本页正式附件重新安装。\n"
-     "- 同步共享组员提示。保留 DSH 的模型、权限、派工和恢复流程，V1 的测试会话登记保持关闭。\n\n"
-     "已在 Windows 和 Ubuntu 独立解压运行。101 项 Python 测试合并核对后均有通过记录，"
-     "两端 Node 测试各通过 9 项。本次未重新验证 DSH Desktop 登录后的真实派工和最终答复。"),
+     "- 仅对已登记的一次性 Windows Desktop 测试执行收尾。逐条核对后归档，"
+     "最多尝试刷新 6 次，连续 3 次无残留才确认通过。折叠的其他项目保持原状。\n"
+     "- 核查回流条目是否属于本轮。出现新的源记录时撤销原删除凭据，遇到身份冲突时停止。"
+     "用原回执执行 `finish` 可复查，保留原测试结果。\n\n"
+     "已在 Windows 验证两条真实测试会话的自动收尾，并通过首屏漏报注入验证回流处理。"
+     "核验限于观察期间的可见证据，未模拟断电。"),
+    (V2, "同步共享测试收尾组件",
+     "适合从 DeepSeek Harness 项目聊天发起协作。\n\n"
+     "同步两版共用的测试收尾文件和说明。DSH 不登记 V1 测试根，也不触发 V1 的桌面刷新。"
+     "保留 DSH 的模型、权限、派工和恢复流程。\n\n"
+     "Windows 和 Ubuntu 上核验了独立 ZIP 的安装升级、101 项 Python 用例的合并覆盖及两端各 9 项 Node 测试。"
+     "本次未重新验证 DSH Desktop 登录后的真实派工和最终答复。"),
 ]
 
 
@@ -61,7 +58,7 @@ def packages():
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#发布验收)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#收尾验收)\n")
         yield tag, path, title, notes, digest
 
 

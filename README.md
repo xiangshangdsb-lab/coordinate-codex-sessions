@@ -6,6 +6,8 @@
 
 两个版本可以独立使用。按你平时从哪里发起工作来选。
 
+**需要修复测试会话刷新后重新出现的问题时，请下载 [Codex Team v1.6.2 仓库候选包](https://raw.githubusercontent.com/xiangshangdsb-lab/coordinate-codex-sessions/main/dist/v1.6.2/codex-team.zip)。** 解压到已安装目录以外，按[第一版安装步骤](#安装)升级。此修复只在 V1 的一次性桌面测试收尾时启用。下表保留正式 Release 的下载入口。
+
 | 在哪里给目标 | 正式版 | 谁负责交付 | 直接下载 |
 | --- | --- | --- | --- |
 | Codex 主聊天 | [Codex Team v1.6.1](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/tag/v1.6.1) | Codex 主聊天组织独立组员、交叉复核和项目验收 | [codex-team.zip](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.1/codex-team.zip) |
@@ -26,6 +28,10 @@
 **DSH-Codex Task** 由 DSH 在项目聊天中调用原生工具 `codex_delegate` 并跟进工作回执。也可用 `/dsh-codex-task` 显式调用。[第二版使用说明](references/dsh.md)
 
 ## 本次更新
+
+主分支的 Codex Team v1.6.2 修复了桌面列表暂时为空就通过验收的问题。每条归档前单独复查本轮授权。程序实际收起并重新展开“最近”，连续 3 次刷新均无残留才确认通过。重新出现时先查归属，再处理并重新计数。DSH-Codex Task v2.2.12 仅同步共享文件，保留原有派工、权限和模型配置。[验收记录与两个候选包](CHANGELOG.md#收尾验收)
+
+### 正式版已有功能
 
 - **明确交付要求。** V1 的团队计划和单项任务可分别填写 `deliverables`、`acceptance`。作者看到共同要求、自己的任务和必要依赖。复核人能核对完整要求与候选组合。原有只写 `goal` 的计划仍然可用。[计划示例](references/development.md)
 - **中断后只补缺项。** V1 组长用 `--status` 查看原回执，确认原执行者退出后，在原工作区和运行目录用 `--resume` 接续。已核实的有效答复继续复用。候选改变后重新互审，状态不明时不重派。v1.6.0 的旧记录仍按原提示和签名校验。[恢复方法](references/development.md#启动与恢复)
@@ -96,19 +102,19 @@ python -X utf8 $entry --workspace . --peers 3 --routes 10 --goal '比较十条�
 
 一次性宿主验收按本轮登记的会话及已核验的原生后代从叶节点开始清理。仅用 CLI 做验收时，`test_cleanup.py run --cli-only` 会为本轮创建独立的 Codex 目录。该目录从未观测到 Desktop catalog 时，回执可将这项检查记为不适用。会话归属、置顶、状态、父子关系、日志和写锁仍须核验。原先存在的 catalog 消失、无法读取、结构不受支持或缺少置顶状态证据时，清理保持待处理。用原回执执行 `finish` 可重试收尾，复用原测试退出码。
 
-在支持的 Windows Desktop 中，一次性测试会话的标题带有本轮登记的 UUID 标记。后台清除后，工具只对已核实的测试条目调用原生归档控件，并复查当前侧栏。`cleanup.status` 表示后台结果，`recents.status` 表示侧栏结果。`unverified` 表示没有足够的界面证据。正常协作不触发这套流程。[一次性宿主测试收尾说明](references/test-cleanup.md)
+在支持的 Windows Desktop 中，一次性测试会话的标题带有本轮登记的 UUID 标记。后台清除后，工具只对已核实的测试条目调用原生归档控件。正常协作不触发这套流程。使用 v1.6.2 时，请分别核对测试退出码、`cleanup.status` 与 `recents.status`。侧栏通过需满足 `checked`、`stable_checks = 3` 且 `remaining` 为空。原有项目折叠时，程序保留折叠状态，`scope = recents` 只覆盖“最近”。`pending` 或 `unverified` 均需保留回执，按原目录复查。[自动收尾与重查](references/test-cleanup.md#刷新后复查)
 
 ## 版本验证
 
-本次发布在 Windows 和 Ubuntu 分别运行完整测试，再按用例 ID 核对结果。两个系统都跳过某项、清单不一致、证据缺失或有失败时，[发布工作流](.github/workflows/verify.yml) 会阻止发布。GitHub Actions 中的 **Verify cross-platform test coverage** 会列出只在一个系统通过的用例。
+主分支候选包在 Windows 和 Ubuntu 分别运行完整测试，再按用例 ID 核对结果。两个系统都跳过某项、清单不一致、证据缺失或有失败时，[发布工作流](.github/workflows/verify.yml) 会阻止发布。GitHub Actions 中的 **Verify cross-platform test coverage** 会列出只在一个系统通过的用例。
 
 | 检查 | Windows | Ubuntu | 合并核验 |
 | --- | --- | --- | --- |
-| 仓库 Python | 462 通过，5 项不适用 | 464 通过，3 项不适用 | 467 项均有通过记录 |
+| 仓库 Python | 498 通过，5 项不适用 | 500 通过，3 项不适用 | 503 项均有通过记录 |
 | 仓库 Node | 9 通过 | 9 通过 | 9 项均在两端通过 |
 | 单独解压的 DSH ZIP | Python 100 通过、1 项不适用，Node 9 通过 | Python 100 通过、1 项不适用，Node 9 通过 | 101 项 Python 和 9 项 Node 均有通过记录 |
 
-随包测试是仓库测试的子集，单独运行用于发现遗漏的依赖。Windows 跳过的 5 项涉及 Linux 文件租约与编辑冲突保护（4 项）和 POSIX 脚本退出码（1 项）。Ubuntu 跳过的 3 项涉及 Windows 桌面桥接、PowerShell 侧栏和 Windows 路径恢复。[平台用例及安装升级范围](CHANGELOG.md#发布验收)
+随包测试是仓库测试的子集，单独运行用于发现遗漏的依赖。Windows 跳过的 5 项涉及 Linux 文件租约与编辑冲突保护（4 项）和 POSIX 脚本退出码（1 项）。Ubuntu 跳过的 3 项涉及 Windows 桌面桥接、PowerShell 侧栏和 Windows 路径恢复。[平台用例及安装升级范围](CHANGELOG.md#收尾验收)
 
 ### 在本地复验
 
@@ -120,6 +126,10 @@ node --test tests/test_dsh_native.cjs tests/test_abort.cjs
 python -B tools/check_upgrade.py --bundled-tests
 python -B tools/publish_releases.py
 ```
+
+### Codex Team v1.6.2 桌面实测
+
+从 Windows Codex Desktop 主聊天运行安装版，用装箱项目验证正常入口。两条测试会话分别完成装箱和面单计算，交叉复核后，组长验证了 18,611 组输入。先确认两条标题都已显示在“最近”，随后自动逐条移除，连续 3 次刷新均为空。另在真实窗口中模拟首屏漏报，验证刷新能找到本轮条目并重新核验归档。完整过程和限制见[收尾验收](CHANGELOG.md#收尾验收)。
 
 ### Codex Team v1.6.1 桌面实测
 
