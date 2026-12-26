@@ -65,7 +65,8 @@ class BoardCost(unittest.TestCase):
                 if text.startswith("COMMIT") and writes:
                     commits.append(writes.copy())
                     writes.clear()
-                if text.startswith("SELECT ID, TASK_ID, ATTEMPT, OUTPUT FROM DISPATCHES"):
+                if text.startswith(("SELECT ID, TASK_ID, ATTEMPT, OUTPUT FROM DISPATCHES",
+                                    "SELECT D.ID, D.TASK_ID, D.ATTEMPT, D.OUTPUT, T.STATE FROM TASKS")):
                     scans.append(1)
 
             conn.set_trace_callback(trace)
@@ -80,6 +81,7 @@ class BoardCost(unittest.TestCase):
         # setup, joins, seed, schedule, application and completion.
         self.assertLessEqual(len(commits), 43)
         self.assertGreaterEqual(len(commits), 32)
+        self.assertGreater(len(scans), 0)
         self.assertLessEqual(len(scans), 14)
 
     def test_ready_rows_always_contain_the_complete_prompt_at_insert(self):

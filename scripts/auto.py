@@ -605,8 +605,17 @@ def report(result):
         pending = submission and (item["state"] != "accepted" or item.get("unresolved_handoffs"))
         state = "等待复核" if pending else item["state"]
         verdict = "等待复核，以下保留原提案与证据" if pending else f"{disposition_labels[disposition]}（`{disposition}`）"
+        credits = f"{item.get('owner') or '—'} 执行，{item.get('reviewer') or '—'} 复核"
+        if item.get("late_review"):
+            # Older reports store the second reviewer only in the discussion.
+            actor = item.get("late_reviewer") or next((
+                entry.get("reviewer") for entry in reversed(result.get("discussion", []))
+                if entry.get("route_id") == item["id"] and entry.get("attempt") == item.get("attempt")
+                and entry.get("stage") == "recheck"
+            ), None)
+            credits += f"，{actor or '—'} 后续证据复核"
         rows.extend([f"## {item['id']}", "",
-                     f"{item.get('owner') or '—'} 执行，{item.get('reviewer') or '—'} 复核，状态 {state}",
+                     f"{credits}，状态 {state}",
                      f"路线结论　{verdict}", ""])
         if item.get("result"):
             rows.extend([item["result"], ""])

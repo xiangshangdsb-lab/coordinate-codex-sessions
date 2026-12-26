@@ -13,12 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "减少任务板写入，保护断线回执",
-     "新任务板减少长提示写回，只合并已落盘答复的本地处理。发送前、启动确认与核验仍逐条提交。"
-     "恢复时核对回执与缓冲答复，旧检查点可合并查询两轮历史。可选用量统计减少重复通知带来的写锁。"),
-    (V2, "降低调研派工与本地统计开销",
-     "调研任务板减少重复写入，保留逐条送达证据与独立复核。旧检查点恢复减少重复翻页，身份冲突时停止。"
-     "本地用量统计默认关闭，开启后复用批内连接，可信用量仍逐次持久化。"),
+    (V1, "减少调研上下文重复，核实证据与复核人",
+     "同一来源中完全相同的长发现与单条观察共用一份原文，完整保留目标、验收、出处和独立复核。"
+     "新任务板减少回滚日志写入并核验恢复内容，退回的交接不再作为当前证据传递。"),
+    (V2, "减少调研请求与回滚日志开销",
+     "调研派工和独立复核各自携带完整约束和原文，降低重复材料与传输字节。"
+     "恢复时核验送达证据与原始答复，区分初审和后续审阅者。不改变开发写入授权。"),
 ]
 
 
@@ -50,7 +50,7 @@ def packages():
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#持久化开销与恢复核验)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#调研上下文与并发验收)\n")
         yield tag, path, title, notes, digest
 
 
