@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from build_release import DSH_TESTS, V1, V2, package_files
-from verify_matrix import group_for, unique_keys, validate
+from verify_matrix import merge_workers, read_worker
 
 BUNDLE_SECONDS = 240
 PROGRESS_INTERVAL = 30
@@ -182,22 +182,9 @@ def bundled_tests(source, home, *, parallel=False):
             command.extend(["--group", group])
         execute(command, progress=progress, group=group, start=start, GITHUB_OUTPUT=str(report))
         try:
-            line, = report.read_text(encoding="utf-8").splitlines()
-            key, raw = line.split("=", 1)
-            results = json.loads(raw, object_pairs_hook=unique_keys)
-            if group:
-                inventory = results.pop("inventory")
-                if not isinstance(inventory, list) or not all(isinstance(name, str) for name in inventory):
-                    raise ValueError("Invalid inventory")
-            ids = validate(results, platform)
-            if key != platform or not results["passed"]:
-                raise ValueError("Incomplete coverage")
-            if group and (len(inventory) != len(set(inventory))
-                          or ids != {name for name in inventory if group_for(name) == group}):
-                raise ValueError("Incomplete group")
+            return read_worker(report, platform, group)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             raise AssertionError("Bundled Python missing or invalid coverage") from None
-        return results, inventory if group else None
 
     with TemporaryDirectory(dir=home) as staging:
         start = time.monotonic() if parallel else None
@@ -205,11 +192,10 @@ def bundled_tests(source, home, *, parallel=False):
             # Wait for both subprocess.run calls to reap their children, even
             # if the first group fails. There is no second timeout budget.
             with ThreadPoolExecutor(max_workers=2) as pool:
-                (results, expected), (other, discovered) = pool.map(python_tests, ("main", "research"))
-            check(discovered == expected, "Bundled Python coverage inventories differ")
-            for key in ("passed", "skipped"):
-                results[key] = sorted(results[key] + other[key])
-            check(validate(results, platform) == set(expected), "Incomplete bundled Python coverage")
+                try:
+                    results = merge_workers(platform, pool.map(python_tests, ("main", "research")))
+                except ValueError as exc:
+                    raise AssertionError("Incomplete bundled Python coverage") from exc
             print(f"  Bundled Python elapsed={time.monotonic() - start:.3f}s total", flush=True)
         else:
             results, _ = python_tests()

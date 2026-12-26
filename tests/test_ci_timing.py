@@ -180,3 +180,20 @@ class BundleTiming(unittest.TestCase):
             self.check_bundle(parallel=True)
         self.assertFalse(self.report.exists())
         self.assertNotIn("Bundled Node", self.log.getvalue())
+
+    def test_bundle_overlaps_native_waits_with_research_and_keeps_modules_intact(self):
+        for module in ("test_board_pages", "test_dsh_receipts", "test_downgrade_guards",
+                       "test_research_reliability"):
+            (self.source / "tests" / (module + ".py")).write_text(
+                "import unittest, pathlib\n"
+                "class Case(unittest.TestCase):\n"
+                "    def record(self, label):\n"
+                "        out = pathlib.Path(pathlib.Path.home().name + '.order')\n"
+                "        with out.open('a') as f: f.write(__name__ + label + '\\n')\n"
+                "    def test_a(self): self.record('a')\n"
+                "    def test_b(self): self.record('b')\n", encoding="utf-8")
+        self.check_bundle(parallel=True)
+        for worker, modules in (("main", ("test_dsh_receipts", "test_board_pages")),
+                                ("research", ("test_research_reliability", "test_downgrade_guards"))):
+            self.assertEqual((self.source / (worker + ".order")).read_text().splitlines(),
+                             [module + label for module in modules for label in "ab"])
