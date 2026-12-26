@@ -22,8 +22,8 @@ CREATE TABLE IF NOT EXISTS automation (
 CREATE TABLE IF NOT EXISTS dispatches (
     id INTEGER PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
     attempt INTEGER NOT NULL, stage TEXT NOT NULL, actor TEXT NOT NULL REFERENCES participants(alias),
-    state TEXT NOT NULL, proof TEXT CHECK (proof IN ('T','V')),
-    prompt TEXT NOT NULL, inputs TEXT NOT NULL, sends INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL, reply_format TEXT CHECK (reply_format='R'), proof TEXT CHECK (proof IN ('T','V')),
+    prompt_sha256 BLOB, prompt TEXT NOT NULL, inputs TEXT NOT NULL, sends INTEGER NOT NULL DEFAULT 0,
     output TEXT, error TEXT
 );
 CREATE INDEX IF NOT EXISTS dispatch_task ON dispatches(task_id, attempt, stage, id);
@@ -98,6 +98,94 @@ def encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+INLINE_NOTE = (
+    "In input evidence, findings_and_observation is both the full finding and the full observation "
+    "for that reference. Check it independently."
+)
+
+
+def accepts_joint_fields(version):
+    return type(version) is int and version == 1
+
+
+def prompt_digest(identity, prompt, inputs):
+    # JSON strings in the metadata cannot contain an unescaped newline.
+    checksum = hashlib.sha256(encode([*identity, inputs]).encode("utf-8"))
+    checksum.update(b"\n")
+    checksum.update(prompt.encode("utf-8"))
+    return checksum.digest()
+
+
+def inline_context(context, version):
+    """Share text only within a single fully specified source, never across peers."""
+    if not accepts_joint_fields(version):
+        return context
+
+    def project(row):
+        if not isinstance(row, dict):
+            return row
+        finding = row.get("findings")
+        entries = row.get("evidence")
+        # Keep both fields when the legend could cost more than the duplicate.
+        if (not isinstance(finding, str) or len(finding) < 256
+                or not isinstance(entries, list) or len(entries) != 1):
+            return row
+        item = entries[0]
+        if (not isinstance(item, dict) or item.keys() != {"reference", "observation"}
+                or not isinstance(item["reference"], str) or not item["reference"].strip()
+                or item["observation"] != finding):
+            return row
+        # Shallow copy only the path being changed. Cached reports and the
+        # submitted JSON retain the original fields for review and recovery.
+        result = row.copy()
+        result["evidence"] = [{"reference": item["reference"],
+                               "findings_and_observation": result.pop("findings")}]
+        return result
+
+    updated = context
+    sources = context["cross_route_context"]
+    for i, row in enumerate(sources):
+        projected = project(row)
+        if projected is not row:
+            if updated is context:
+                updated = dict(context, cross_route_context=list(sources))
+            updated["cross_route_context"][i] = projected
+    submission = context.get("submission")
+    projected = project(submission)
+    if projected is not submission:
+        updated = dict(updated, submission=projected)
+    return updated
+
+
+def compatible_prompt(prompt, version):
+    """Recover the two original fields for an older reader of a pending job."""
+    legend = "\n" + INLINE_NOTE + "\n"
+    if accepts_joint_fields(version) or legend not in prompt:
+        return prompt
+    header, sep, payload = prompt.partition("Project task: ")
+    try:
+        task = json.loads(payload)
+        context = task["context"]
+        rows = list(context["cross_route_context"])
+        if "submission" in context:
+            rows.append(context["submission"])
+        restored = False
+        for row in rows:
+            for entry in row.get("evidence", []):
+                if "findings_and_observation" in entry:
+                    if "findings" in row or "observation" in entry:
+                        raise ValueError("Conflicting original fields")
+                    row["findings"] = entry["observation"] = entry.pop("findings_and_observation")
+                    restored = True
+        # Never guess missing text or replace a persisted source with live data.
+        if (not restored or header.count(legend) != 1 or
+                encode(dict(task, context=inline_context(context, 1))) != payload):
+            raise ValueError("Evidence does not round-trip")
+        return header.replace(legend, "\n", 1) + sep + encode(task)
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise AutoRunError("Cannot restore original dispatch evidence") from exc
+
+
 def diagnostic_text(value):
     # Host diagnostics can contain lone surrogates even when the reply is unusable.
     return str(value).encode("utf-8", "backslashreplace").decode("utf-8")
@@ -110,6 +198,22 @@ def decode_peer_json(text):
     except RecursionError as exc:
         raise ValueError("peer response JSON is nested too deeply") from exc
     return value
+
+
+def retain_verified_json(raw, normalized):
+    """Only archive unambiguous JSON and cap the extra storage per reply."""
+    if len(raw.encode("utf-8")) > len(normalized.encode("utf-8")) + 4096:
+        return False
+
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("Duplicate JSON key")
+
+    try:
+        json.loads(raw, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        return False
+    return True
 
 
 def validate(value, schema, path="response"):
@@ -152,7 +256,10 @@ def process_lock(path):
 @contextmanager
 def transaction(db, *, write=True):
     with closing(board.connect(db, "rw" if write else "ro")) as conn, conn:
-        conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        if write:
+            board.begin_write(conn)
+        else:
+            conn.execute("BEGIN")
         yield conn
 
 
@@ -223,6 +330,7 @@ class Run:
         self.running_since = {}
         self.observed_turns = set()
         self._work_reports = {}
+        self._checked_reviews = {}
 
     def remaining(self):
         seconds = self.deadline - time.monotonic()
@@ -245,9 +353,12 @@ class Run:
 
     def setup(self):
         with closing(board.connect(self.db, "rwc")) as conn, conn:
-            conn.executescript("BEGIN IMMEDIATE;\n" + board.SCHEMA + ENGINE_SCHEMA)
+            board.begin_write(conn, board.SCHEMA + ENGINE_SCHEMA)
             # Old boards retain their layout and original recovery rules.
-            self.has_proof = any(row["name"] == "proof" for row in conn.execute("PRAGMA table_info(dispatches)"))
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(dispatches)")}
+            self.has_proof = "proof" in columns
+            self.has_reply_format = "reply_format" in columns
+            self.has_prompt_digest = "prompt_sha256" in columns
             record = conn.execute("SELECT fingerprint FROM automation WHERE id = 1").fetchone()
             if record is not None and record["fingerprint"] != self.fingerprint:
                 raise AutoRunError("That state directory belongs to a different plan")
@@ -286,6 +397,20 @@ class Run:
                         "LIMIT 1").fetchone():
                     raise AutoRunError("A protected dispatch has lost its delivery evidence")
                 confirmed = "r.confirmed" if self.has_confirmed else "NULL"
+                if self.has_reply_format:
+                    # Only raw, authenticated replies can be compared byte for
+                    # byte. Stream one at a time before reusing a cold board.
+                    archived = conn.execute(
+                        f"SELECT d.state, d.proof, d.sends, d.output, d.error, p.thread_id, "
+                        f"r.thread_id, r.turn_id, r.answer_sha256, {confirmed} FROM dispatches d "
+                        "LEFT JOIN participants p ON p.alias=d.actor "
+                        "LEFT JOIN dispatch_delivery r ON r.dispatch_id=d.id WHERE d.reply_format='R'")
+                    for state, proof, sends, raw, error, current, saved, turn_id, digest, phase in archived:
+                        self.validate_receipt(turn_id, digest, phase)
+                        if (state != "applied" or proof != "V" or sends != 1 or error is not None
+                                or not current or current != saved or phase != "verified"
+                                or not isinstance(raw, str) or not raw.strip() or self.reply_digest(raw) != digest):
+                            raise AutoRunError("Archived answer lost its original delivery evidence")
                 sent = conn.execute(
                     f"SELECT d.id, p.thread_id, r.thread_id, r.turn_id, r.answer_sha256, {confirmed} FROM dispatches d "
                     "JOIN participants p ON p.alias=d.actor "
@@ -487,10 +612,14 @@ class Run:
             dependents = {}
             for source, target in conn.execute("SELECT prerequisite, task_id FROM dependencies"):
                 dependents.setdefault(source, set()).add(target)
+            # A revision withdraws a submission immediately, even when no
+            # replacement arrives. Unreviewed current handoffs remain visible.
+            approved_senders = set()
             for job in conn.execute(
-                "SELECT id, task_id, attempt, output FROM dispatches WHERE id IN ("
-                "SELECT max(id) FROM dispatches WHERE stage = 'work' AND state = 'applied' GROUP BY task_id"
-                ") ORDER BY id DESC"
+                "SELECT d.id, d.task_id, d.attempt, d.output, t.state FROM tasks t JOIN dispatches d ON d.id = ("
+                "SELECT id FROM dispatches WHERE task_id = t.id AND attempt = t.attempt "
+                "AND stage = 'work' AND state = 'applied' ORDER BY id DESC LIMIT 1"
+                ") WHERE t.state IN ('review','accepted') AND d.actor = t.owner ORDER BY d.id DESC"
             ):
                 source = job["task_id"]
                 cached = self._work_reports.get(source)
@@ -501,6 +630,8 @@ class Run:
                 handoffs = {}
                 for note in report["handoffs"]:
                     handoffs.setdefault(note["route_id"], []).append(note)
+                if handoffs and job["state"] == "accepted":
+                    approved_senders.add(source)
                 required_by = dependents.get(source, set())
                 for target in required_by | handoffs.keys():
                     item = {"from_route": source, "source_attempt": job["attempt"], "source_dispatch_id": job["id"],
@@ -508,6 +639,13 @@ class Run:
                     if target in required_by:
                         item.update(findings=report["findings"], evidence=report["evidence"])
                     index.setdefault(target, []).append(item)
+            # A handoff can also reach routes outside the dependency graph.
+            # Never forward a broken approval as accepted cross-route evidence.
+            if approved_senders:
+                invalid = approved_senders - self.current_reviews(conn, approved_senders).keys()
+                if invalid:
+                    for target, entries in index.items():
+                        index[target] = [item for item in entries if item["from_route"] not in invalid]
         # Claims and reviews may still change state within the transaction.
         items = index.get(task["id"], ())
         if not items:
@@ -549,8 +687,12 @@ class Run:
                 f" Record delegation only in {field}: actual roles, observed handles where available, "
                 "decisive evidence you verified and open items."
             )
+        version = getattr(self.rpc, "inline_evidence_version", None) if self.has_prompt_digest else None
+        visible = inline_context(context, version)
+        if visible is not context:
+            role += "\n" + INLINE_NOTE
         project_task = {"goal": self.plan["goal"], "acceptance": self.plan["acceptance"],
-                        "route": self.routes[task["id"]], "context": context}
+                        "route": self.routes[task["id"]], "context": visible}
         # Only workers can send handoffs to arbitrary routes. Reviews already
         # carry the prerequisites, incoming evidence and submitted handoffs.
         if stage == "work":
@@ -571,10 +713,20 @@ class Run:
             "(max 12000 characters each, 160000 total).",
             "Project task: " + encode(project_task),
         ))
-        conn.execute(
-            "INSERT INTO dispatches(id, task_id, attempt, stage, actor, state, prompt, inputs) "
-            "VALUES (?, ?, ?, ?, ?, 'ready', ?, ?)",
-            (dispatch_id, task["id"], task["attempt"], stage, actor, prompt, encode(inputs)))
+        identity = (dispatch_id, task["id"], task["attempt"], stage, actor)
+        versions = encode(inputs)
+        before = conn.total_changes
+        if self.has_prompt_digest:
+            created = conn.execute(
+                "INSERT INTO dispatches(id, task_id, attempt, stage, actor, state, prompt, inputs, prompt_sha256) "
+                "VALUES (?, ?, ?, ?, ?, 'ready', ?, ?, ?)",
+                (*identity, prompt, versions, prompt_digest(identity, prompt, versions)))
+        else:
+            created = conn.execute(
+                "INSERT INTO dispatches(id, task_id, attempt, stage, actor, state, prompt, inputs) "
+                "VALUES (?, ?, ?, ?, ?, 'ready', ?, ?)", (*identity, prompt, versions))
+        if created.rowcount != 1 or conn.total_changes != before + 1:
+            raise AutoRunError("Unexpected write while creating a dispatch")
 
     @staticmethod
     def scheduling_tasks(conn):
@@ -587,24 +739,45 @@ class Run:
             tasks[target]["depends"].append(source)
         return tasks
 
-    @staticmethod
-    def current_reviews(conn, tasks):
-        # Read just the latest applied verdict and candidate ID for each
-        # accepted route's current attempt, including superseding rechecks.
-        accepted = [task["id"] for task in tasks if task["state"] == "accepted"]
+    def current_reviews(self, conn, accepted):
+        # Bind the latest verdict to the current worker and the board's
+        # original reviewer. A recheck may have a different independent actor.
         if not accepted:
             return {}
         placeholders = ",".join("?" for _ in accepted)
         rows = conn.execute(
-            "SELECT r.task_id, r.id, r.inputs, r.output, current.work_id FROM ("
+            "SELECT r.task_id, r.id, r.stage, r.inputs, r.output, current.work_id, t.review_note FROM ("
             "SELECT d.task_id, max(CASE WHEN d.stage = 'work' THEN d.id END) AS work_id, "
+            "max(CASE WHEN d.stage = 'review' THEN d.id END) AS initial_id, "
             "max(CASE WHEN d.stage IN ('review','recheck') THEN d.id END) AS review_id "
             "FROM dispatches d JOIN tasks t ON t.id = d.task_id AND t.attempt = d.attempt "
             f"WHERE d.state = 'applied' AND d.task_id IN ({placeholders}) GROUP BY d.task_id"
-            ") AS current JOIN dispatches r ON r.id = current.review_id", accepted)
-        return {row["task_id"]: row for row in rows}
+            ") AS current JOIN dispatches r ON r.id = current.review_id "
+            "JOIN dispatches i ON i.id = current.initial_id JOIN dispatches w ON w.id = current.work_id "
+            "JOIN tasks t ON t.id = current.task_id "
+            "WHERE w.actor = t.owner AND i.id > w.id AND i.actor = t.reviewer "
+            "AND i.actor <> t.owner AND r.actor <> t.owner", tuple(accepted))
+        verified = {}
+        for row in rows:
+            # The query above always rechecks the current attempt and actors.
+            # Reuse only exact, small, previously validated JSON in this run.
+            key = row["task_id"]
+            signature = (row["id"], row["stage"], row["inputs"], row["output"], row["review_note"])
+            if self._checked_reviews.get(key) == signature:
+                verified[key] = row
+                continue
+            try:
+                verdict = self.decode_output(row, row["output"])
+            except (TypeError, ValueError):
+                continue
+            if (verdict["verdict"] == "accept" and
+                    (row["stage"] == "recheck" or verdict["note"] == row["review_note"])):
+                verified[key] = row
+                if sum(len(v) for v in signature if isinstance(v, str)) <= 8192:
+                    self._checked_reviews[key] = signature
+        return verified
 
-    def unresolved_handoffs(self, conn, tasks, index=None):
+    def unresolved_handoffs(self, conn, tasks, index=None, *, conflicts=()):
         unresolved = []
         if index is None:
             index = {}
@@ -612,13 +785,15 @@ class Run:
         # unsettled approvals through the chain even if an intermediate
         # submission itself has not changed and still says "accepted".
         unsettled = set()
-        previous_reviews = self.current_reviews(conn, tasks)
+        previous_reviews = self.current_reviews(conn, [task["id"] for task in tasks if task["state"] == "accepted"])
         states = {}  # No claims or state transitions during this read-only pass.
         for task in tasks:
             if task["state"] != "accepted":
                 unsettled.add(task["id"])
                 continue
             before = len(unresolved)
+            if task["id"] in conflicts:
+                unresolved.append({"target_route": task["id"], "reason": "submission_conflict"})
             waiting = unsettled.intersection(task["depends"])
             for source in sorted(waiting):
                 unresolved.append({"target_route": task["id"], "from_route": source, "reason": "prerequisite_pending"})
@@ -629,8 +804,7 @@ class Run:
             if isinstance(considered, list):
                 # Some early runs stored only the names, without source versions.
                 considered = dict.fromkeys(considered)
-            if (not previous or previous["work_id"] is None or previous["work_id"] >= previous["id"]
-                    or json.loads(previous["output"])["verdict"] != "accept"):
+            if not previous:
                 unresolved.append({"target_route": task["id"], "reason": "current_candidate_not_approved"})
             for item in context:
                 if item["from_route"] not in waiting and considered.get(item["from_route"]) != item["source_dispatch_id"]:
@@ -693,8 +867,13 @@ class Run:
             tasks = self.scheduling_tasks(conn).values()
             idle = set(self.aliases)
             index = {}
-            late_targets = {item["target_route"] for item in self.unresolved_handoffs(conn, tasks, index)}
-            unsettled = late_targets | {task["id"] for task in tasks if task["state"] != "accepted"}
+            issues = self.unresolved_handoffs(conn, tasks, index)
+            unsettled = {item["target_route"] for item in issues}
+            # A recheck may cover changed inputs. It cannot repair missing
+            # or contradictory evidence about the work or its initial review.
+            late_targets = unsettled - {item["target_route"] for item in issues
+                                        if item.get("reason") == "current_candidate_not_approved"}
+            unsettled.update(task["id"] for task in tasks if task["state"] != "accepted")
             for task in tasks:
                 if task["state"] != "review" or unsettled.intersection(task["depends"]):
                     continue
@@ -954,7 +1133,34 @@ class Run:
                     raise
                 self.retire(conn, current, str(exc), output)
                 return
-            conn.execute("UPDATE dispatches SET state = 'applied', output = ?, error = NULL WHERE id = ?", (encode(result), current["id"]))
+            normalized = encode(result)
+            before = conn.total_changes
+            receipt = None
+            if self.has_reply_format and self.protected and self.has_confirmed:
+                if current["state"] == "sent" and digest is not None:
+                    receipt = (*self.deliveries[current["id"]], digest)
+                elif (current["state"] == "buffered" and connection is not None
+                      and dispatch["required"] == "V" and dispatch["phase"] == "verified"):
+                    receipt = (dispatch["saved_thread"], dispatch["turn_id"], dispatch["answer_sha256"])
+            if receipt and retain_verified_json(output, normalized):
+                # Recheck the verified receipt in the same UPDATE. The one-byte
+                # tag offsets buffered -> applied so immutable overflow pages
+                # need not be written again. A direct reply gets the same check.
+                changed = conn.execute(
+                    "UPDATE dispatches SET state='applied', proof='V', reply_format='R', output=?, error=NULL "
+                    "WHERE id=? AND state=? AND sends=1 AND proof IN ('T','V') AND EXISTS ("
+                    "SELECT 1 FROM dispatch_delivery r JOIN participants p ON p.alias=dispatches.actor "
+                    "WHERE r.dispatch_id=dispatches.id AND r.thread_id=p.thread_id AND r.confirmed='verified' "
+                    "AND r.thread_id=? AND r.turn_id=? AND r.answer_sha256=?)",
+                    (output, current["id"], current["state"], *receipt))
+            else:
+                changed = conn.execute(
+                    "UPDATE dispatches SET state = 'applied', output = ?, error = NULL WHERE id = ?",
+                    (normalized, current["id"]))
+            # This final transition has no cascading writes. An ignored update
+            # or an additional mutation must roll back the board decision too.
+            if changed.rowcount != 1 or conn.total_changes != before + 1:
+                raise AutoRunError("Unexpected write while applying a dispatch")
 
     @staticmethod
     def reopen_for_revision(conn, task_id, actor, note):
@@ -1314,17 +1520,28 @@ class Run:
                         elif "prompt" not in job:
                             # Only an actual cold delivery/retry needs the saved
                             # prompt. Never regenerate it from newer context.
+                            checksum = "prompt_sha256" if self.has_prompt_digest else "NULL"
                             saved = conn.execute(
-                                f"SELECT {DISPATCH_METADATA}, prompt FROM dispatches WHERE id = ?", (job["id"],)
+                                f"SELECT {DISPATCH_METADATA}, prompt, {checksum} AS checksum "
+                                "FROM dispatches WHERE id = ?", (job["id"],)
                             ).fetchone()
                             if saved is None or any(saved[key] != value for key, value in job.items()):
                                 raise AutoRunError("The pending dispatch changed before delivery")
                             if (not isinstance(saved["prompt"], str)
                                     or not saved["prompt"].startswith(self.marker(job["id"]) + "\n")):
                                 raise AutoRunError("Saved prompt does not match the pending dispatch")
+                            # Older binaries can still add rows without a digest.
+                            # Joint fields are only written together with a digest.
+                            identity = tuple(job[k] for k in ("id", "task_id", "attempt", "stage", "actor"))
+                            if saved["checksum"] is not None or "\n" + INLINE_NOTE + "\n" in saved["prompt"]:
+                                if saved["checksum"] != prompt_digest(identity, saved["prompt"], saved["inputs"]):
+                                    raise AutoRunError("Saved prompt or evidence changed before delivery")
                             launches[thread] = dict(saved)
                     if not launches:
                         continue
+                    version = getattr(self.rpc, "inline_evidence_version", None)
+                    prompts = {thread: compatible_prompt(job["prompt"], version)
+                               for thread, job in launches.items()}
                     if not self.protected:
                         conn.executemany("UPDATE dispatches SET state = 'sent', sends = sends + 1 WHERE id = ?",
                                          ((job["id"],) for job in launches.values()))
@@ -1337,7 +1554,6 @@ class Run:
                     self.deliveries.update((job["id"], (thread, None)) for thread, job in launches.items())
                 buffer_batch = len(launches) > 1
                 try:
-                    prompts = {thread: job["prompt"] for thread, job in launches.items()}
                     if self.team_members:
                         # A saved, unsent legacy V1 prompt had the isolated scope on its third line.
                         for thread, prompt in prompts.items():
@@ -1444,7 +1660,6 @@ class Run:
             for participant in snapshot["participants"]:
                 if participant["alias"] in self.peer_titles:
                     participant["title"] = self.peer_titles[participant["alias"]]
-            unresolved = self.unresolved_handoffs(conn, snapshot["tasks"])
             # Stream in dispatch order. Summaries need every applied verdict but
             # only the current attempt's work, never the archived prompt bodies.
             attempts = {task["id"]: task["attempt"] for task in snapshot["tasks"]}
@@ -1477,19 +1692,40 @@ class Run:
                         revisions[key] += 1
                     if current:
                         latest.setdefault(key, {})[stage] = verdict
+                        if stage == "recheck":
+                            latest[key]["late_reviewer"] = job["actor"]
                 elif current and stage == "work":
                     latest.setdefault(key, {})[stage] = json.loads(job["output"])
+            # Only the report reads both copies. Never let a damaged board
+            # summary replace the submission seen by the independent reviewer.
+            conflicts = set()
             for route in snapshot["tasks"]:
-                applied = latest.get(route["id"], {})
+                work = latest.get(route["id"], {}).get("work")
                 # A formal revision can exhaust the round budget before the
                 # next claim. Keep the rejected draft in the board history only.
-                route["submission"] = applied.get("work") if route["state"] in ("review", "accepted") else None
+                route["submission"] = work if route["state"] in ("review", "accepted") else None
                 if route["submission"] is None:
                     # The manual board retains prior revision feedback across
                     # claims. Do not present it as the new attempt's evidence.
                     route.update(result=None, evidence=None, reviewer=None, review_note=None)
+                    continue
+                evidence = encode(work["evidence"])
+                matches = route["evidence"] == evidence
+                if not matches:
+                    try:
+                        matches = json.loads(route["evidence"]) == work["evidence"]
+                    except (TypeError, ValueError, RecursionError):
+                        pass
+                if not matches or route["result"] != work["findings"]:
+                    conflicts.add(route["id"])
+                route.update(result=work["findings"], evidence=evidence)
+            unresolved = self.unresolved_handoffs(conn, snapshot["tasks"], conflicts=conflicts)
+            for route in snapshot["tasks"]:
+                applied = latest.get(route["id"], {})
                 route["review"] = applied.get("review") if route["submission"] else None
                 route["late_review"] = applied.get("recheck") if route["submission"] else None
+                if route["late_review"]:
+                    route["late_reviewer"] = applied["late_reviewer"]
                 current_review = route["late_review"] or route["review"]
                 route["checks"] = current_review["checks"] if current_review else []
                 # Earlier invalid outputs remain in the dispatch log after a

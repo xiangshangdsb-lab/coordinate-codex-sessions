@@ -10,8 +10,8 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.17](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.17/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
-| DeepSeek Harness | [DSH-Codex Task v2.2.27](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.27/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
+| Codex | [Codex Team v1.6.18](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.18/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| DeepSeek Harness | [DSH-Codex Task v2.2.28](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.28/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
 
@@ -29,11 +29,11 @@
 
 ## 本次更新
 
-调研任务板减少了长提示的重复写入。已保存的答复可以分批处理，每次发送、启动确认和答复核验仍分别落盘。恢复旧任务时会一次查找原回合和纠正回合。证据不足会暂停，请保留运行目录并稍后再查原任务。
+每个调研任务与独立复核仍各自收到完整目标、验收条件和引用。只有同一来源的发现和单条观察完全相同时，才用一个明确标注两种用途的字段传递同一段长原文。无需跨会话读取或共享缓存。
 
-两版的本地用量统计仍默认关闭。开启后会复用同一批请求的数据库连接。宿主没有提供可核实的原始数据时，用量保持未知。
+新任务板减少了回滚日志写入，恢复时核对待发提示与已验证答复。退回的交接不再作为当前证据传递，报告区分原始审阅者和后续复核者。本地用量统计仍默认关闭。
 
-[本次实测与限制](references/persistence.md) · [用量开关与恢复](references/delivery-usage.md) · [六组基准](references/efficiency.md) · [本次更新与验收范围](CHANGELOG.md#持久化开销与恢复核验)
+[本次实测与限制](references/inline-context.md) · [上版持久化基准](references/persistence.md) · [用量开关与恢复](references/delivery-usage.md) · [本次更新与验收范围](CHANGELOG.md#调研上下文与并发验收)
 
 [更新细节与校验值](CHANGELOG.md) · [安装、升级与恢复](references/guide.md) · [开发分工](references/development.md) · [调研](references/automatic.md) · [DSH 使用说明](references/dsh.md)
 

@@ -70,6 +70,40 @@ def connect(path, mode="rw"):
     return conn
 
 
+def begin_write(conn, schema=None):
+    """Acquire only. Optional schema is static, idempotent initialization DDL."""
+    sql = "BEGIN IMMEDIATE"
+    execute = conn.execute
+    if schema is not None:
+        sql += ";\n" + schema
+        execute = conn.executescript
+    budget = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    if budget <= 2000 or not hasattr(sqlite3, "SQLITE_BUSY"):
+        execute(sql)
+        return
+    # Under sustained traffic the native backoff can repeatedly miss short
+    # openings. Poll more often only after a long wait, within the same budget.
+    deadline = time.monotonic() + budget / 1000
+    step = 2000
+    try:
+        conn.execute(f"PRAGMA busy_timeout={step}")
+        while True:
+            try:
+                execute(sql)
+                return
+            except sqlite3.OperationalError as exc:
+                if conn.in_transaction or getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
+                    raise
+                remaining = int((deadline - time.monotonic()) * 1000)
+                if remaining < 1:
+                    raise
+                if step != min(3, remaining):
+                    step = min(3, remaining)
+                    conn.execute(f"PRAGMA busy_timeout={step}")
+    finally:
+        conn.execute(f"PRAGMA busy_timeout={budget}")
+
+
 def event(conn, kind, actor=None, task_id=None, **detail):
     conn.execute(
         "INSERT INTO events(at, kind, actor, task_id, detail) VALUES (?, ?, ?, ?, ?)",
@@ -523,9 +557,9 @@ def run(args):
             return status(conn, args)
     with closing(connect(args.db, "rwc" if args.command == "init" else "rw")) as conn, conn:
         if args.command == "init":
-            conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+            begin_write(conn, SCHEMA)
         else:
-            conn.execute("BEGIN IMMEDIATE")
+            begin_write(conn)
             project(conn)
         return args.action(conn, args)
 

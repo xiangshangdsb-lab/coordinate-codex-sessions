@@ -175,6 +175,9 @@ def _error_summary(error):
 
 
 class PeerRPC:
+    # The text transport accepts self-contained research evidence. No external
+    # reference resolution, host cache or shared conversation is required.
+    inline_evidence_version = 1
     supports_dispatch_events = True
     dispatch_event = None
     usage = None
@@ -516,7 +519,19 @@ class PeerRPC:
         pipe = self.process.stdin
 
         def write():
-            pipe.write(json.dumps(message) + "\n")
+            # Keep turn/start one JSON line even for Unicode line separators.
+            # A replacement-mode stream must never silently rewrite surrogates.
+            utf8 = (message.get("method") == "turn/start"
+                    and getattr(pipe, "encoding", None) in ("utf-8", "UTF-8", "utf8"))
+            line = json.dumps(message, ensure_ascii=not utf8, separators=(",", ":"))
+            if utf8 and not line.isascii():
+                try:
+                    line.encode("utf-8", "strict")
+                except UnicodeEncodeError:
+                    line = json.dumps(message, separators=(",", ":"))
+                else:
+                    line = line.replace("\u0085", "\\u0085").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+            pipe.write(line + "\n")
             pipe.flush()
 
         try:
