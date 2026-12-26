@@ -1,3 +1,4 @@
+import errno
 import json
 from contextlib import closing
 from pathlib import Path
@@ -16,6 +17,82 @@ from peer_rpc import PeerRPC, PeerRPCError
 
 
 class InteractionCleanup(unittest.TestCase):
+    def test_request_removed_during_open_keeps_live_sibling_visible(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            message = {"method": peer_interaction.FILE_CHANGE, "params": {"itemId": "patch"}}
+            with closing(peer_interaction.RequestOwner(directory)) as owner:
+                other = peer_interaction.publish_request(directory, message, owner=owner)
+                with closing(peer_interaction.RequestOwner(directory)) as abandoned:
+                    ticket = peer_interaction.publish_request(directory, message, owner=abandoned)
+                target = directory / f"{ticket}.request.json"
+                open_file = Path.open
+
+                def removed_before_open(path, *args, **kwargs):
+                    if path == target:
+                        peer_interaction.retire(directory, ticket)
+                        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+                    return open_file(path, *args, **kwargs)
+
+                with patch.object(Path, "open", new=removed_before_open):
+                    self.assertEqual([request["id"] for request in peer_interaction.pending_requests(directory)], [other])
+                with self.assertRaises(FileNotFoundError):
+                    peer_interaction.respond(directory, ticket, {"decision": "accept"})
+                self.assertFalse((directory / f"{ticket}.response.json").exists())
+                peer_interaction.respond(directory, other, {"decision": "decline"})
+                self.assertEqual(peer_interaction.get_response(directory, other, message), {"decision": "decline"})
+
+    def test_response_removed_during_open_is_absent(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            message = {"method": peer_interaction.FILE_CHANGE, "params": {"itemId": "patch"}}
+            ticket = peer_interaction.publish_request(directory, message)
+            peer_interaction.respond(directory, ticket, {"decision": "decline"})
+            target = directory / f"{ticket}.response.json"
+            open_file = Path.open
+
+            def removed_before_open(path, *args, **kwargs):
+                if path == target:
+                    peer_interaction.retire(directory, ticket)
+                    raise PermissionError(errno.EACCES, "Permission denied", str(path))
+                return open_file(path, *args, **kwargs)
+
+            with patch.object(Path, "open", new=removed_before_open):
+                self.assertIsNone(peer_interaction.get_response(directory, ticket, message))
+            self.assertEqual(peer_interaction.pending_requests(directory), [])
+
+    def test_unreadable_interaction_preserves_original_permission_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            message = {"method": peer_interaction.FILE_CHANGE, "params": {"itemId": "patch"}}
+            ticket = peer_interaction.publish_request(directory, message)
+            peer_interaction.respond(directory, ticket, {"decision": "decline"})
+            open_file, stat_file = Path.open, Path.stat
+            for kind in ("request", "response"):
+                target = directory / f"{ticket}.{kind}.json"
+                denied = PermissionError(errno.EACCES, "Original access denial", str(target))
+                for metadata_error in (None, PermissionError(errno.EACCES, "Cannot inspect metadata"),
+                                       OSError(errno.EIO, "Metadata unavailable")):
+                    with self.subTest(kind=kind, metadata_error=metadata_error):
+                        def denied_open(path, *args, **kwargs):
+                            if path == target:
+                                raise denied
+                            return open_file(path, *args, **kwargs)
+
+                        def inspect_path(path, *args, **kwargs):
+                            if path == target and metadata_error is not None:
+                                raise metadata_error
+                            return stat_file(path, *args, **kwargs)
+
+                        with patch.object(Path, "open", new=denied_open), \
+                                patch.object(Path, "stat", new=inspect_path), \
+                                self.assertRaises(PermissionError) as caught:
+                            if kind == "request":
+                                peer_interaction.pending_requests(directory)
+                            else:
+                                peer_interaction.get_response(directory, ticket, message)
+                        self.assertIs(caught.exception, denied)
+
     def test_concurrent_status_probes_cannot_revive_a_dead_owner(self):
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
@@ -240,7 +317,7 @@ class InteractionCleanup(unittest.TestCase):
                 rpc = PeerRPC(root, codex=sys.executable, team_members=True,
                               register_v1_roots=False, interaction_dir=directory)
                 rpc.roots.update(("finished", "waiting"))
-                stalled, release, published, closed = (Event() for _ in range(4))
+                stalled, release, settled, closed = (Event() for _ in range(4))
 
                 def send(line):
                     message = json.loads(line)
@@ -265,6 +342,13 @@ class InteractionCleanup(unittest.TestCase):
                 process.wait.side_effect = lambda timeout=None: closed.wait(timeout=timeout)
                 process.poll.side_effect = lambda: 0 if closed.is_set() else None
                 link = peer_interaction.os.link
+                publish_request = peer_interaction.publish_request
+
+                def finish_publication(*args, **kwargs):
+                    try:
+                        return publish_request(*args, **kwargs)
+                    finally:
+                        settled.set()
 
                 def delayed_link(source, destination):
                     if delayed == "after publication":
@@ -274,28 +358,36 @@ class InteractionCleanup(unittest.TestCase):
                         raise TimeoutError("The regression did not release the filesystem write")
                     if delayed == "before publication":
                         link(source, destination)
-                    published.set()
 
                 try:
                     started = time.monotonic()
-                    with patch("peer_interaction.os.link", side_effect=delayed_link):
-                        with self.assertRaisesRegex(PeerRPCError, "deadline expired") as caught:
-                            rpc.run_turns({"finished": "finish", "waiting": "ask"}, timeout=0.25)
-                        self.assertTrue(stalled.is_set(), "The interaction never reached the filesystem")
-                        self.assertTrue(closed.is_set(), "The timed out owner was left running")
-                        self.assertLess(time.monotonic() - started, 1.0)
-                        self.assertEqual(caught.exception.completed_replies, {"finished": "keep me"})
-                        release.set()
-                        self.assertTrue(published.wait(timeout=1))
-                        # Cleanup is asynchronous: the caller must honor its deadline
-                        # even while a filesystem call has not returned yet.
-                        until = time.monotonic() + 1
-                        while time.monotonic() < until:
+                    with patch("peer_interaction.os.link", side_effect=delayed_link), \
+                            patch("peer_interaction.publish_request", side_effect=finish_publication):
+                        try:
+                            with self.assertRaisesRegex(PeerRPCError, "deadline expired") as caught:
+                                rpc.run_turns({"finished": "finish", "waiting": "ask"}, timeout=0.25)
+                            self.assertTrue(stalled.is_set(), "The interaction never reached the filesystem")
+                            self.assertTrue(closed.is_set(), "The timed out owner was left running")
+                            self.assertLess(time.monotonic() - started, 1.0)
+                            self.assertEqual(caught.exception.completed_replies, {"finished": "keep me"})
+                            # A closed owner is already inactive while publication
+                            # is blocked, even if its request is visible on disk.
                             requests = peer_interaction.pending_requests(directory)
-                            if [request["id"] for request in requests] == [other]:
-                                break
-                            time.sleep(0.01)
+                            self.assertEqual([request["id"] for request in requests], [other])
+                            if delayed == "after publication":
+                                orphan, = set(directory.glob("*.request.json")) - {directory / f"{other}.request.json"}
+                                with self.assertRaisesRegex(ValueError, "no longer active"):
+                                    peer_interaction.respond(directory, orphan.stem.removesuffix(".request"),
+                                                             {"decision": "accept"})
+                        finally:
+                            release.set()
+                            if stalled.is_set():
+                                self.assertTrue(settled.wait(timeout=1), "The publisher did not finish cleanup")
+                        # The final state follows publish_request's entire finally,
+                        # not just the link, while the deadline was checked above.
+                        requests = peer_interaction.pending_requests(directory)
                         self.assertEqual([request["id"] for request in requests], [other])
+                        self.assertEqual(list(directory.glob("*.request.json")), [directory / f"{other}.request.json"])
                         self.assertEqual(list(directory.glob("*.response.json")), [])
                 finally:
                     release.set()

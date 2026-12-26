@@ -198,7 +198,19 @@ def _decode_json(data):
 
 
 def _read(path):
-    with path.open("rb") as stream:
+    try:
+        stream = path.open("rb")
+    except PermissionError:
+        # Windows can deny an open racing with deletion. Treat it as missing
+        # only when a fresh lookup confirms that the path has disappeared.
+        try:
+            path.stat()
+        except FileNotFoundError:
+            raise
+        except OSError:
+            pass
+        raise
+    with stream:
         data = stream.read(MAX_JSON + 1)
     if len(data) > MAX_JSON:
         raise ValueError("Peer interaction exceeds 256 KiB")
