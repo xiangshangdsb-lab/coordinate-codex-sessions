@@ -10,8 +10,8 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.12](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.12/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
-| DeepSeek Harness | [DSH-Codex Task v2.2.22](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.22/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
+| Codex | [Codex Team v1.6.13](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.13/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| DeepSeek Harness | [DSH-Codex Task v2.2.23](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.23/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
 
@@ -29,9 +29,9 @@
 
 ## 本次更新
 
-DSH 全部互审通过后，关闭连接时发生中断也能按原事务恢复，避免重新执行整批工作。调研中被拒绝的答复会按现有大小与编码限制留档，单路线和批量行为一致。
+规划和汇总恢复时，历史暂时查不到也会继续等待已经确认运行的原任务，避免重复派发。审批请求绑定实际连接，连接结束或进程退出后，迟到落盘的旧请求也会停止显示和接受回答。
 
-错误的模型 difficulty 配置会给出明确字段提示。此前的上下文精简、历史读取、文件分页内存和长任务恢复优化均已包含。验收范围见[本次更新记录](CHANGELOG.md#关闭恢复与失败证据)。
+嵌套过深的计划或组员配置 JSON 会返回明确输入错误，且不会开始派工。此前的互审事务恢复、失败答复留档和上下文、内存优化均已包含。验收范围见[本次更新记录](CHANGELOG.md#恢复可见性与请求生命周期)。
 
 [更新细节与校验值](CHANGELOG.md) · [安装、升级与恢复](references/guide.md) · [开发分工](references/development.md) · [调研](references/automatic.md) · [DSH 使用说明](references/dsh.md)
 

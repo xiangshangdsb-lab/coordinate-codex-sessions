@@ -17,6 +17,7 @@ class RPCProgress(unittest.TestCase):
         self.directory = Path(folder.name) / "interactions"
         self.rpc = PeerRPC(Path(folder.name), codex=sys.executable, team_members=True,
                            register_v1_roots=False, interaction_dir=self.directory)
+        self.addCleanup(self.rpc.close)
         self.rpc._send = Mock()
         self.now = 100.0
         clock = patch("peer_rpc.time")

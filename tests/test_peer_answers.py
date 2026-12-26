@@ -1,4 +1,5 @@
 from pathlib import Path
+from contextlib import closing
 import sys
 import unittest
 from unittest.mock import patch
@@ -368,7 +369,7 @@ class PeerAnswers(unittest.TestCase):
                         }})
 
                 receive = rpc._receive
-                with patch.object(rpc, "_send", side_effect=accept) as send, patch.object(
+                with closing(rpc), patch.object(rpc, "_send", side_effect=accept) as send, patch.object(
                     rpc, "_receive", side_effect=respond_after_publish
                 ):
                     self.assertEqual(rpc.run_turns({"root": "Check RPC"}, timeout=2), {"root": "done"})
@@ -376,7 +377,7 @@ class PeerAnswers(unittest.TestCase):
                 self.assertEqual(pauses[0]["method"], method)
                 self.assertEqual(pauses[0]["params"], request["params"])
                 self.assertEqual(send.call_args_list[-1].args[0], {"id": "server-7", "result": choice})
-                self.assertEqual(list(directory.iterdir()), [])
+                self.assertTrue(all(path.name.endswith(".owner.lock") for path in directory.iterdir()))
 
     def test_child_events_with_the_root_turn_id_do_not_supply_the_root_answer(self):
         rpc = PeerRPC(Path.cwd(), codex=sys.executable, team_members=True)

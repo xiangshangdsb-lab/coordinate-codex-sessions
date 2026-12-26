@@ -233,6 +233,7 @@ class PeerRPC:
         self.interaction_dir = Path(interaction_dir) if interaction_dir is not None else None
         self.pending_interactions = {}
         self._interaction_retry_at = {}
+        self._interaction_owner = None
 
     def __enter__(self):
         if self.process is not None:
@@ -353,6 +354,9 @@ class PeerRPC:
         self.close()
 
     def close(self, deadline=None, *, abort=False):
+        owner, self._interaction_owner = self._interaction_owner, None
+        if owner is not None:
+            owner.close()
         process = self.process
         if process is None:
             return
@@ -565,7 +569,10 @@ class PeerRPC:
         if self.interaction_dir is None:
             self._send({"id": request_id, "result": peer_interaction.canceled(method)}, deadline=deadline)
             return
-        ticket = self._bounded_io(lambda: peer_interaction.publish_request(self.interaction_dir, message),
+        if self._interaction_owner is None:
+            self._interaction_owner = peer_interaction.RequestOwner(self.interaction_dir)
+        owner = self._interaction_owner
+        ticket = self._bounded_io(lambda: peer_interaction.publish_request(owner.directory, message, owner=owner),
                                   deadline, "Forwarding a peer interaction")
         self.pending_interactions[request_id] = (ticket, message)
 
