@@ -15,21 +15,23 @@ from worker_models import options, reject_misplaced_profile
 
 
 def edit_receipt(record, child, result, code):
+    record.pop("truncated_fields", None)
     record.update(status=result["status"], workers=result.get("workers", []),
                   changed_files=result.get("changed_files", []), evidence=result.get("evidence", {}),
                   result_file=str(child / "result.json"))
     if code or record["status"] != "applied":
-        record.update(status="failed", error=(result.get("error") or "Edit wave did not finish")[:4000])
+        record.update(status="failed", error=result.get("error") or "Edit wave did not finish")
     else:
         record.pop("error", None)
         record["verification"] = "Run the requested project tests from DSH before final delivery."
 
 
 def research_receipt(record, result, result_path, report_path, failure=None):
+    record.pop("truncated_fields", None)
     record.update(status=result["status"], workers=result.get("peers", []),
                   result_file=str(result_path), report_file=str(report_path))
     if failure:
-        record.update(status="failed", error=failure[:4000])
+        record.update(status="failed", error=failure)
     else:
         record.pop("error", None)
         record.update(conclusion=result["synthesis"]["conclusion"], limits=result["synthesis"]["limits"])
@@ -153,8 +155,8 @@ def reconcile_edit(root, directory, receipt):
     updated = dict(receipt)
     edit_receipt(updated, child, result, 0)
     write_json(directory / "receipt.json", updated)
+    receipt.clear()
     receipt.update(updated)
-    receipt.pop("error", None)
 
 
 def reconcile_research(root, directory, child, receipt):
@@ -192,8 +194,8 @@ def reconcile_research(root, directory, child, receipt):
     updated = dict(receipt)
     research_receipt(updated, result, result_path, report_path)
     write_json(directory / "receipt.json", updated)
+    receipt.clear()
     receipt.update(updated)
-    receipt.pop("error", None)
 
 
 def try_lock(stack, directory):
@@ -266,6 +268,7 @@ def current_run(root, directory):
             # A manual resume can be newer than the stored failure.
             receipt.update(status="running")
             receipt.pop("error", None)
+            receipt.pop("truncated_fields", None)
             if bridge_active:
                 queue = directory / "interactions"
             elif receipt.get("mode") == "research":
@@ -291,6 +294,7 @@ def status(root, directory):
                 elif receipt.get("mode") == "edit":
                     reconcile_edit(root, directory, receipt)
             except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
+                receipt.pop("truncated_fields", None)
                 receipt.update(status="interrupted", error=f"Could not verify recovered work: {error}")
     # Unavailable progress must not hide pending approvals or change the outcome.
     try:
@@ -341,7 +345,11 @@ def main():
             with run_lock(directory):
                 result = start(root, directory, json.loads(raw.decode("utf-8-sig")))
     except (Exception, KeyboardInterrupt) as error:
-        result = {"status": "failed", "error": (str(error) or type(error).__name__)[:4000]}
+        # Input errors may echo arbitrary request data. Keep the on-disk cap.
+        message = str(error) or type(error).__name__
+        result = {"status": "failed", "error": message[:4000]}
+        if len(message) > 4000:
+            result["truncated_fields"] = ["error"]
         if owned:
             previous = directory / "receipt.json"
             if previous.is_file():
@@ -350,6 +358,8 @@ def main():
             write_json(directory / "receipt.json", result)
     # Preserve the full record on disk; bound the copy sent through DSH's tool channel.
     view = dict(result)
+    if isinstance(view.get("error"), str):
+        view["error"] = view["error"][:4000]
     if "conclusion" in view:
         view["conclusion"] = view["conclusion"][:6000]
         view["limits"] = [str(item)[:500] for item in view["limits"][:16]]
@@ -358,6 +368,13 @@ def main():
                             for k, v in view["evidence"].items()}
         view["changed_files"] = view["changed_files"][:32]
         view["changed_file_count"] = len(result["changed_files"])
+    # The tool consumer must distinguish complete evidence from a preview.
+    clipped = [key for key in ("conclusion", "limits", "evidence", "changed_files", "error")
+               if key in result and view[key] != result[key]]
+    if clipped:
+        view["truncated_fields"] = clipped
+        if "limits" in clipped:
+            view["limit_count"] = len(result["limits"])
     print(json.dumps(view, ensure_ascii=False), flush=True)
     return int(result["status"] in {"failed", "interrupted"})
 

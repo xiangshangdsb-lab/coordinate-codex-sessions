@@ -147,6 +147,7 @@ def draft(task, proposal, before):
 
 
 PROMPT_VERSION = 5
+MAX_AUTHOR_ATTEMPTS = 2
 
 
 def prompt_version(context):
@@ -469,7 +470,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
     round_number = 0
     while True:
         pending = [label for label in ids if label not in proposals]
-        exhausted = {label: feedback[label] for label in pending if attempts[label] >= 2}
+        exhausted = {label: feedback[label] for label in pending if attempts[label] >= MAX_AUTHOR_ATTEMPTS}
         if exhausted:
             raise ValueError("Unresolved assignments: " + json.dumps(exhausted, ensure_ascii=False))
         round_number += 1
@@ -558,6 +559,13 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
             write_json(directory / f"reviews-{round_number}.json", evidence)
             if not malformed:
                 break
+            if review_attempt == 0 and (cp is None or not cp.has_recorded_batch):
+                # No other verdict can rescue an exhausted author's rejection.
+                # Older checkpoints may already contain a signed correction.
+                exhausted = {label: row["review"] for label, row in evidence.items()
+                             if not row["approved"] and attempts[label] >= MAX_AUTHOR_ATTEMPTS}
+                if exhausted:
+                    raise ValueError("Unresolved assignments: " + json.dumps(exhausted, ensure_ascii=False))
             pending_reviews = list(malformed)
             if version >= 4 and review_attempt == 0:
                 for label in pending_reviews:

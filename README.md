@@ -10,8 +10,8 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.14](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.14/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
-| DeepSeek Harness | [DSH-Codex Task v2.2.24](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.24/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
+| Codex | [Codex Team v1.6.15](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.15/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| DeepSeek Harness | [DSH-Codex Task v2.2.25](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.25/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
 
@@ -29,9 +29,9 @@
 
 ## 本次更新
 
-调研工作、互审和复查会记住已经观察到的原任务，短暂查不到历史或重启后也会继续等待，减少重复派工。审批交互文件出错时，同批已完成且验证通过的结果仍会保留。
+调研规划和汇总已确认在跑时，重启后会等原回合。大量任务指定给同一人时，其他人跳过无法认领的任务。Codex Team 在最终否决已确定时省去无效补问。DSH 会标出只显示了部分内容的字段。
 
-权限回执严格核对字段类型，保留合法默认值和旧格式兼容。嵌套过深的开发计划或交互回答会返回明确错误。此前的上下文、内存和恢复优化均已包含，验收范围见[本次更新记录](CHANGELOG.md#调研恢复与权限回执)。
+[六组实测与复现方法](references/efficiency.md) · [本次更新与验收范围](CHANGELOG.md#调研重派与调度开销)
 
 [更新细节与校验值](CHANGELOG.md) · [安装、升级与恢复](references/guide.md) · [开发分工](references/development.md) · [调研](references/automatic.md) · [DSH 使用说明](references/dsh.md)
 

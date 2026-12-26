@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from install_codex import FILES
 from install_dsh import runtime_files
 
-V1, V2 = "v1.6.14", "v2.2.24"
+V1, V2 = "v1.6.15", "v2.2.25"
 DSH_README = f"""# DSH-Codex Task {V2}
 
 在解压目录运行 `python -X utf8 scripts/install_dsh.py` 安装或升级。重新打开 DSH，在项目聊天中给出目标。
@@ -39,6 +39,7 @@ DSH_TESTS = (
     "tests/test_research_input_json.py",
     "tests/test_research_turn_visibility.py", "tests/test_rpc_io_recovery.py",
     "tests/test_permission_evidence.py",
+    "tests/test_research_scaling.py", "tests/test_retry_work.py", "tests/test_resume_lock.py",
 )
 
 

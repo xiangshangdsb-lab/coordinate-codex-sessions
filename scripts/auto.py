@@ -202,19 +202,50 @@ class InvalidStageOutput(ValueError):
     """The stage used both answer attempts without meeting its output contract."""
 
 
+def _observed_turn(path, root, labels):
+    if path is None:
+        return {}
+    try:
+        record = load(path)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(record, dict) or record.get("thread") != root or record.get("marker") not in labels:
+        raise ValueError("Observed turn does not match this stage and peer")
+    if "check_correction" in record and (record["check_correction"] is not True or record["marker"] != labels[0]):
+        raise ValueError("Invalid correction marker")
+    return record
+
+
 def structured_turn(rpc, root, marker, prompt, schema, validate, remaining, lookup_existing=True, *,
-                    skip_initial_lookup=False):
+                    skip_initial_lookup=False, observation_path=None):
     correction = ""
-    for attempt in range(2):
-        label = f"{marker}-{attempt + 1}"
-        check_history = lookup_existing and not (skip_initial_lookup and attempt == 0)
-        previous = rpc.find_turn(root, label, timeout=remaining()) if check_history else None
-        while previous and previous["status"] == "inProgress" and previous.get("live") is not False:
+    labels = (marker + "-1", marker + "-2")
+    observed = _observed_turn(observation_path, root, labels)
+    # The observation only prevents resending. Answers still come from verified
+    # host history. Once a correction is running, do not rewind to attempt one.
+    first = labels.index(observed["marker"]) if observed else 0
+    correction_history = None
+    for attempt in range(first, len(labels)):
+        label = labels[attempt]
+        seen = label == observed.get("marker")
+        check_history = seen or (lookup_existing and not (skip_initial_lookup and attempt == 0))
+        previous = correction_history
+        if previous is None and check_history:
+            previous = rpc.find_turn(root, label, timeout=remaining())
+        while ((previous is None and seen) or
+               (previous and previous["status"] == "inProgress" and previous.get("live") is not False)):
+            if not seen and observation_path is not None:
+                observed = {"thread": root, "marker": label}
+                write_json(observation_path, observed)
+            seen = True
+            if previous is None and attempt == 0 and observed.get("check_correction") is True:
+                correction_history = rpc.find_turn(root, labels[1], timeout=remaining())
+                if correction_history is not None:
+                    break
             time.sleep(min(1, remaining()))
-            observed = rpc.find_turn(root, label, timeout=remaining())
-            # A missing history page does not cancel an already observed turn.
-            if observed is not None:
-                previous = observed
+            previous = rpc.find_turn(root, label, timeout=remaining())
+        if attempt == 0 and correction_history is not None:
+            continue
         if previous and previous["status"] in ("failed", "interrupted"):
             diagnosis = f"{previous['status']}: {previous.get('error') or 'No host diagnostic'}"
             raise PeerRPCError(f"Peer {root} turn {diagnosis}", failed_turns={root: diagnosis})
@@ -224,6 +255,10 @@ def structured_turn(rpc, root, marker, prompt, schema, validate, remaining, look
         if previous:
             raw = previous.get("output")
         else:
+            # A lost correction receipt can outlive the first history page.
+            # Intent permits checking both markers, never assuming delivery.
+            if attempt == 1 and observation_path is not None and not observed.get("check_correction"):
+                write_json(observation_path, {"thread": root, "marker": labels[0], "check_correction": True})
             try:
                 outputs = rpc.run_turns({root: label + "\n" + prompt + "\n" + correction},
                                         timeout=remaining(), output_schema=schema)
@@ -263,6 +298,7 @@ def create_plan(rpc, request, directory, remaining, *, name_root=False):
 
     from peer_rpc import NoRolloutError
     peer_path = directory / "planner.json"
+    observation_path = directory / "planner-turn.json"
     planner = None
     if peer_path.is_file():
         try:
@@ -271,13 +307,16 @@ def create_plan(rpc, request, directory, remaining, *, name_root=False):
             pass  # The service did not persist this planner before its first turn.
     recovered = bool(planner)
     if not planner:
+        if observation_path.exists():
+            raise NoRolloutError("Cannot replace a planner with an observed turn")
         root_options = {}
         if name_root:
             from auto_run import research_title
             root_options["title"] = research_title(request["cwd"], "调研规划", request["goal"])
         planner = rpc.start_root(**root_options)
         write_json(peer_path, {"thread": planner})
-    return structured_turn(rpc, planner, "plan-" + directory.name, prompt, PLAN_SCHEMA, validate, remaining, recovered)
+    return structured_turn(rpc, planner, "plan-" + directory.name, prompt, PLAN_SCHEMA, validate, remaining, recovered,
+                           observation_path=observation_path)
 
 
 SUMMARY_SCHEMA = {
@@ -324,8 +363,9 @@ def synthesize(rpc, plan, result, directory, remaining, *, first_summary=False):
         if {item["route"] for item in data["basis"] if nonempty(item["finding"], "finding")} != ids:
             raise ValueError("The summary must cite every reviewed route using its recorded ID")
         return data
+    observation_path = directory / ("summary-retry-turn.json" if result.get("synthesis_retry") else "summary-turn.json")
     return structured_turn(rpc, lead, marker, prompt, SUMMARY_SCHEMA, validate, remaining,
-                           skip_initial_lookup=first_summary)
+                           skip_initial_lookup=first_summary, observation_path=observation_path)
 
 
 def report(result):

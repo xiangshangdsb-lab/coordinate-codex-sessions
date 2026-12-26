@@ -39,6 +39,7 @@ MAX_ROUTES = 128
 MAX_BATCH_SECONDS = 210
 RECOVERY_RESERVE_THRESHOLD = 120
 UNKNOWN_TURN_GRACE_SECONDS = 20
+DISPATCH_METADATA = "id, task_id, attempt, stage, actor, state, inputs, sends"
 
 ISOLATED_RESEARCH_SCOPE = (
     "Analyze only the entrusted task and project files. Use read-only actions. Do not edit the project, "
@@ -441,7 +442,7 @@ class Run:
         # Claims still go through board.claim, which checks resources and
         # assignees. Avoid loading every prior report and resource per tick.
         tasks = {row["id"]: dict(row, depends=[]) for row in conn.execute(
-            "SELECT id, state, owner, token, lease_until, attempt FROM tasks ORDER BY rowid")}
+            "SELECT id, state, owner, token, lease_until, attempt, assignee FROM tasks ORDER BY rowid")}
         for target, source in conn.execute(
                 "SELECT task_id, prerequisite FROM dependencies ORDER BY task_id, prerequisite"):
             tasks[target]["depends"].append(source)
@@ -520,8 +521,10 @@ class Run:
         )
         return sum(json.loads(row["output"])["verdict"] == "revise" for row in rows)
 
-    def pending(self, conn):
-        return [dict(row) for row in conn.execute("SELECT * FROM dispatches WHERE state IN ('ready','sent','buffered') ORDER BY id")]
+    def pending(self, conn, *, metadata_only=False):
+        columns = DISPATCH_METADATA if metadata_only else "*"
+        return [dict(row) for row in conn.execute(
+            f"SELECT {columns} FROM dispatches WHERE state IN ('ready','sent','buffered') ORDER BY id")]
 
     def revision_context(self, conn, task):
         previous = conn.execute(
@@ -541,7 +544,8 @@ class Run:
         with transaction(self.db) as conn:
             if board.project(conn)["state"] != "active":
                 return []
-            pending = self.pending(conn)
+            # A previous batch can be polled many times before any send.
+            pending = self.pending(conn, metadata_only=True)
             if pending:
                 return pending
             tasks = self.scheduling_tasks(conn).values()
@@ -604,10 +608,15 @@ class Run:
                         "previous_version": self.revision_context(conn, task),
                     })
                     idle.remove(worker)
+            claimed = set()
             for alias in self.aliases:
                 if alias not in idle:
                     continue
                 for task in tasks:
+                    # This transaction's snapshot predates earlier claims in the
+                    # same batch. Only try candidates this peer could still own.
+                    if task["id"] in claimed or task["assignee"] not in (None, alias):
+                        continue
                     if task["state"] != "ready" and not (
                         task["state"] == "active" and task["lease_until"] <= time.time()
                     ):
@@ -623,6 +632,7 @@ class Run:
                         if exc.code != "task_unavailable":
                             raise
                         continue
+                    claimed.add(leased["id"])
                     self.new_dispatch(conn, leased, "work", alias, {
                         "cross_route_context": self.work_context(conn, leased, index),
                         "previous_version": self.revision_context(conn, leased),
@@ -736,7 +746,8 @@ class Run:
 
     def apply(self, dispatch, output=None, error=None, *, buffer=False, connection=None, live_only=False):
         with (transaction(self.db) if connection is None else nullcontext(connection)) as conn:
-            current = conn.execute("SELECT * FROM dispatches WHERE id = ?", (dispatch["id"],)).fetchone()
+            current = conn.execute(
+                f"SELECT {DISPATCH_METADATA} FROM dispatches WHERE id = ?", (dispatch["id"],)).fetchone()
             if current["state"] not in ("ready", "sent", "buffered"):
                 return
             if isinstance(output, str):
@@ -879,7 +890,9 @@ class Run:
             with transaction(self.db) as conn:
                 if board.project(conn)["state"] != "active":
                     return
-                jobs = conn.execute("SELECT * FROM dispatches WHERE state = 'buffered' ORDER BY id").fetchall()
+                jobs = conn.execute(
+                    f"SELECT {DISPATCH_METADATA}, output, error FROM dispatches WHERE state = 'buffered' ORDER BY id"
+                ).fetchall()
                 if not jobs:
                     return
                 if len(jobs) == 1 and not unknown:
@@ -1023,7 +1036,7 @@ class Run:
         with transaction(self.db, write=False) as conn:
             if board.project(conn)["state"] != "active":
                 return []
-            pending = self.pending(conn)
+            pending = self.pending(conn, metadata_only=True)
             peers = {row["alias"]: row["thread_id"] for row in conn.execute("SELECT alias, thread_id FROM participants")}
         errors = []
         unknown = []
@@ -1082,6 +1095,15 @@ class Run:
                         task = board.task(conn, job["task_id"], include_token=True)
                         if not self.ensure_dispatch_current(conn, job, task):
                             del launches[thread]
+                        elif "prompt" not in job:
+                            # Only an actual cold delivery/retry needs the saved
+                            # prompt. Never regenerate it from newer context.
+                            saved = conn.execute(
+                                f"SELECT {DISPATCH_METADATA}, prompt FROM dispatches WHERE id = ?", (job["id"],)
+                            ).fetchone()
+                            if saved is None or any(saved[key] != value for key, value in job.items()):
+                                raise AutoRunError("The pending dispatch changed before delivery")
+                            launches[thread] = dict(saved)
                     if not launches:
                         continue
                     conn.executemany("UPDATE dispatches SET state = 'sent', sends = sends + 1 WHERE id = ?",
@@ -1169,9 +1191,8 @@ class Run:
                 if previous["verdict"] == "revise":
                     self.reopen_for_revision(conn, row["task_id"], row["actor"], previous["note"])
             counts = dict(conn.execute("SELECT state, count(*) FROM tasks GROUP BY state").fetchall())
-            if counts == {"accepted": len(self.routes)} and not self.pending(conn) and not self.unresolved_handoffs(
-                conn, self.scheduling_tasks(conn).values()
-            ):
+            if (counts == {"accepted": len(self.routes)} and not self.pending(conn, metadata_only=True)
+                    and not self.unresolved_handoffs(conn, self.scheduling_tasks(conn).values())):
                 board.finish(conn, SimpleNamespace(actor=self.aliases[0],
                     summary="Every route has recorded work and an acceptance verdict from a different peer.",
                     evidence="See versioned submissions and review checks in the shared task board and dispatch log."))
