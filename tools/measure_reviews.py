@@ -11,7 +11,7 @@ import develop
 import dsh_work
 
 
-def sample_wave(driver, workers, length):
+def sample_wave(driver, workers, length, *, replacement=None):
     labels = [f"owner{i}" for i in range(workers)]
     tasks = [{"id": key, "files": [key + ".txt"], "goal": "Update " + key} for key in labels]
     plan = driver.parse_plan({"goal": "Revise rules", "tasks": tasks})
@@ -19,7 +19,8 @@ def sample_wave(driver, workers, length):
     roots = [f"fixture-{i}" for i in range(workers)]
     author_outputs = {
         peer: json.dumps({"outcome": "edit", "summary": "One replacement", "edits": [
-            {"path": task["files"][0], "before": "old", "after": "x" * length},
+            {"path": task["files"][0], "before": "old",
+             "after": replacement(task["id"]) if replacement else "x" * length},
         ]}) for peer, task in zip(roots, tasks)
     }
     reviews = dict.fromkeys(roots, json.dumps({"approved": True, "reason": "Checked"}))

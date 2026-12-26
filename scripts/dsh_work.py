@@ -139,8 +139,9 @@ def assignment_payload(plan, task, field, **details):
                       ensure_ascii=False, separators=(",", ":"))
 
 
-def author_prompt(plan, task, before, feedback):
-    inputs = {rel: sha(before[rel]) for rel in task["files"] + task.get("read_files", [])}
+def author_prompt(plan, task, before, feedback, *, baseline=None):
+    inputs = {rel: baseline[rel] if baseline is not None else sha(before[rel])
+              for rel in task["files"] + task.get("read_files", [])}
     checking = task.get("role") == "check"
     details = {"baseline_sha256": inputs}
     if feedback:
@@ -243,7 +244,11 @@ def combination_hash(proposals, baseline, after, read_files):
                         "after_sha256": after, "read_files": read_files})
 
 
-def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=None, bindings=None):
+def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=None, bindings=None, baseline=None):
+    # Only reuse hashes of this wave's immutable input bytes. Transaction
+    # validation still reads and checks the actual workspace at writeback.
+    if baseline is None:
+        baseline = {rel: sha(data) for rel, data in before.items()}
     rpc.review_enabled = True
     tasks = plan["tasks"]
     ids = [task["id"] for task in tasks]
@@ -278,8 +283,8 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=Non
                 raise ValueError("Unresolved assignments: " + json.dumps(
                     {label: feedback[label] for label in exhausted}, ensure_ascii=False))
             author_round += 1
-            prompts = {roots[label]: author_prompt(plan, tasks[label], before, feedback.get(label, ""))
-                       for label in pending}
+            prompts = {roots[label]: author_prompt(plan, tasks[label], before, feedback.get(label, ""),
+                                                   baseline=baseline) for label in pending}
             replies = collect_answers(rpc, prompts, deadline, PROPOSAL, directory, "authors", author_round)
             retry = []
             for label in pending:
@@ -296,7 +301,6 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=Non
             if pending:
                 continue
 
-        baseline = {rel: sha(data) for rel, data in before.items()}
         after_by_task = {label: {rel: sha(data) for rel, data in edits.items()}
                          for label, edits in changes.items()}
         after = {rel: digest for edits in after_by_task.values() for rel, digest in edits.items()}
@@ -308,7 +312,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=Non
         attempted_combinations.add(combination)
         result["review_read_files"] = read_files
         result["evidence"] = {}
-        batch = ReviewBatch(proposals)
+        batch = ReviewBatch(proposals, tasks=plan["tasks"])
         candidates = {}
         for label, answer in proposals.items():
             own = {"proposal": answer, "baseline_sha256": baseline, "after_sha256": after_by_task[label]}
@@ -360,6 +364,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=Non
         if requests or rejected:
             if requests:
                 plan = add_review_inputs(plan, requests, before, directory, workspace, bindings)
+                baseline.update((rel, sha(data)) for rel, data in before.items() if rel not in baseline)
             pending = rejected
             continue
         if remaining:
@@ -449,23 +454,25 @@ def run(args, root, directory, result, *, interaction_dir=None, host_mode=None):
         workspace = bind_workspace(root)
         bindings = {}
         before = freeze(root, directory, plan, workspace=workspace, bindings=bindings)
+        baseline = {rel: sha(data) for rel, data in before.items()}
         result.update(status="working", goal=plan["goal"], workspace=str(root))
         write_json(directory / "progress.json", result)
         deadline = time.monotonic() + args.timeout
         with PeerRPC(root, codex=args.codex, worker_profile=profile, deadline=deadline, workspace=workspace,
                      team_members=True, team_presets=PRESETS, inherit_permissions=True, host_mode=host_mode,
                      interaction_dir=interaction_dir or directory / "interactions", register_v1_roots=False) as rpc:
-            updated = collaborate(rpc, plan, before, directory, deadline, result, workspace=workspace, bindings=bindings)
+            updated = collaborate(rpc, plan, before, directory, deadline, result, workspace=workspace,
+                                  bindings=bindings, baseline=baseline)
             permissions = getattr(rpc, "permissions", {})
             for worker in result["workers"]:
                 if worker["thread_id"] in permissions:
                     worker["host_permissions"] = permissions[worker["thread_id"]]
-        result["changed_files"] = [{"path": rel, "before_sha256": sha(before[rel]), "after_sha256": sha(data)}
+        result["changed_files"] = [{"path": rel, "before_sha256": baseline[rel], "after_sha256": sha(data)}
                                    for rel, data in updated.items()]
         result["status"] = "reviewed"
         write_json(directory / "progress.json", result)
         journal = {"phase": "reviewed", "attempted": 0, "workspace": str(root),
-                   "baseline": {rel: sha(data) for rel, data in before.items()}, "bindings": bindings,
+                   "baseline": baseline, "bindings": bindings,
                    "workspace_identity": workspace.root,
                    "approvals": result["evidence"], "review_receipts": True,
                    "review_read_files": result["review_read_files"],

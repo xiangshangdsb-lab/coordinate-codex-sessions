@@ -202,7 +202,7 @@ def research_child(root, directory, receipt):
 def research_progress(child):
     """Expose only compact, live board information. Never replace the owner's requests."""
     data = snapshot(child)
-    if data["run_dir"] != str(child) or data["status"] not in {
+    if "route_error" in data or data["run_dir"] != str(child) or data["status"] not in {
             "starting", "planning", "running", "integrating", "reconnecting"}:
         return {}
     progress = {"phase": data["status"]}

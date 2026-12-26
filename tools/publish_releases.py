@@ -13,14 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "精简派工，及时报告写回失败",
-     "精简派工与互审输入，复用同一批已读取文件的摘要。保留独立复核、完整写回校验及旧任务续跑。"
-     "复核漏答时只向缺答方补问，拦截被退回后原样重提的组合。\n\n"
-     "用 `--status --compact --wait 30` 查看当前阶段和待办。若写回失败，能区分尚在回滚与已撤回，避免反复空等。"),
-    (V2, "精简任务说明，修复续跑后的确认请求",
-     "减少重复的任务说明、调研资料和文件摘要计算。保留每份候选和完整核验依据，模型参数放错位置时提前提示。"
-     "调研显示阶段和路线统计。手动续跑后，确认请求和答复都跟随当前任务。\n\n"
-     "本版可单独安装。升级后重新打开 DSH，让项目聊天加载新规则。"),
+    (V1, "减少多人互审输入和调研查询",
+     "主审提案保留全文，其他独立任务的长改动按需读取。旧任务沿用原有提示和签名。"
+     "调研批量读取任务状态，支持 `--status DIR --wait 30` 等待用户决定或结果。"),
+    (V2, "精简互审和调研，修复重复插件注册",
+     "减少无关联改动的重复发送和共用文件的重复摘要计算。继续逐项检查复核证据与工作区文件。"
+     "安装时检查已有插件的直接标识，字段顺序不同也能识别同名配置。"),
 ]
 
 
@@ -52,7 +50,7 @@ def packages():
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#正式版验收与用量)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#多人互审与调研调度)\n")
         yield tag, path, title, notes, digest
 
 

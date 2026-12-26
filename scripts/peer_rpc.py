@@ -494,7 +494,7 @@ class PeerRPC:
                 # Only retransmissions of the same in-flight request share a ticket.
                 # JSON comparison distinguishes true from 1 even inside nested grants.
                 _, original = self.pending_interactions[message["id"]]
-                if json.dumps(original, sort_keys=True) != json.dumps(message, sort_keys=True):
+                if not peer_interaction.same_json(original, message):
                     raise PeerRPCError("Conflicting server requests share a pending interaction ID")
                 return
             if method == "item/tool/call":

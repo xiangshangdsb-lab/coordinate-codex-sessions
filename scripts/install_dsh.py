@@ -80,6 +80,37 @@ def overlay(skill, modules, codex):
             f"      name: {edit_routing}\n")
 
 
+def profile_item_ids(text):
+    """Read direct id fields of block-list entries, in any field order."""
+    # A column belongs to a sequence item until its mapping is dedented.
+    # Remember parent columns across nested settings, but ignore config.id.
+    columns = []
+    bare_dash = None
+    for line in text.splitlines():
+        value = line.lstrip(" \t")
+        if not value or value.startswith("#"):
+            continue
+        indent = len(line) - len(value)
+        while columns and columns[-1] > indent:
+            columns.pop()
+        if bare_dash is not None and indent > bare_dash:
+            columns.append(indent)
+        bare_dash = None
+        if re.fullmatch(r"-(?:[ \t]+(?:#.*)?)?", value):
+            bare_dash = indent
+            continue
+        item = re.match(r"-[ \t]+", value)
+        if item:
+            indent += item.end()
+            columns.append(indent)
+            value = value[item.end():]
+        if not columns or indent != columns[-1]:
+            continue
+        field = re.fullmatch(r"""(['"]?)id\1[ \t]*:[ \t]+(['"]?)([a-z0-9-]+)\2(?:[ \t]+#.*)?[ \t]*""", value)
+        if field:
+            yield field.group(3)
+
+
 def merge_profile(data, addition, previous_hash=None):
     """Replace only our delimited top-level additive Cordis patch, retaining user bytes elsewhere."""
     bom = b"\xef\xbb\xbf" if data.startswith(b"\xef\xbb\xbf") else b""
@@ -93,8 +124,8 @@ def merge_profile(data, addition, previous_hash=None):
     outside = re.sub(pattern, "", original)
     owned_ids = ("tool-coordinate-codex-sessions", "coordinate-codex-project-routing",
                  "coordinate-codex-edit-routing")
-    for name in owned_ids:
-        if re.search(rf"""(?m)^[ \t]*-[ \t]+id:[ \t]*(['"]?){re.escape(name)}\1[ \t]*(?:\#.*)?\r?$""", outside):
+    for name in profile_item_ids(outside):
+        if name in owned_ids:
             raise ValueError(f"The DSH profile already defines {name} outside the managed block.")
     if BEGIN in original:
         match = re.search(pattern, original)

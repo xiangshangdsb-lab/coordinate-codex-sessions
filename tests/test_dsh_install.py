@@ -247,6 +247,43 @@ with patch.object(dsh_work, "load", return_value={}), patch.object(
             with self.assertRaises(ValueError):
                 merge_profile(invalid, "- insert: []\n")
 
+    def test_plugin_id_after_name_is_not_registered_again(self):
+        for existing in (False, True):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as folder:
+                home = Path(folder)
+                profile = home / "profiles/desktop/cordis.patch.yml"
+                if existing:
+                    install(home)
+                else:
+                    profile.parent.mkdir(parents=True)
+                with profile.open("ab") as stream:
+                    stream.write(b"- insert:\r\n    - name: /plugins/custom.cjs\r\n"
+                                 b"      config:\r\n        setting: true\r\n"
+                                 b'      id: "tool-coordinate-codex-sessions"  # custom\r\n')
+
+                def snapshot():
+                    return {path: path.read_bytes() for path in home.rglob("*") if path.is_file()}
+
+                before = snapshot()
+                with self.assertRaisesRegex(ValueError, "outside the managed block"):
+                    install(home)
+                self.assertEqual(snapshot(), before)
+
+    def test_plugin_id_fields_ignore_nested_config_and_noncomment_hashes(self):
+        original = (b"- insert:\n    - name: custom\n      config:\n"
+                    b"        id: coordinate-codex-project-routing\n"
+                    b"      id: custom\n    - id: coordinate-codex-edit-routing#other\n")
+        merged = merge_profile(original, "- insert: []\n")
+        self.assertTrue(merged.startswith(original))
+        self.assertEqual(merge_profile(merged, "- insert: []\n"), merged)
+
+    def test_direct_plugin_id_after_nested_list_and_quoted_key(self):
+        for item in (b"    - name: local", b"    -  # local plugin\n      name: local"):
+            prefix = b"- insert:\n" + item + b"\n      config:\n        tags:\n          - beta\n"
+            for key in (b"id", b"'id'", b'"id"'):
+                with self.subTest(item=item, key=key), self.assertRaisesRegex(ValueError, "outside the managed block"):
+                    merge_profile(prefix + b"      " + key + b": coordinate-codex-edit-routing\n", "- insert: []\n")
+
     def test_external_routing_ids_are_preserved_on_both_fresh_install_and_upgrade(self):
         managed = merge_profile(b"", "- insert: []\n")
         for prefix in (b"", managed):

@@ -146,7 +146,7 @@ def draft(task, proposal, before):
     return changes
 
 
-PROMPT_VERSION = 4
+PROMPT_VERSION = 5
 
 
 def prompt_version(context):
@@ -154,7 +154,7 @@ def prompt_version(context):
     if "prompt_version" not in context:
         return 1
     version = context["prompt_version"]
-    if type(version) is not int or version not in (2, 3, PROMPT_VERSION):
+    if type(version) is not int or version not in (2, 3, 4, PROMPT_VERSION):
         raise ValueError("Unsupported dispatch prompt_version")
     return version
 
@@ -503,7 +503,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
         # Review the entire new candidate set, including unchanged proposals.
         updated = {rel: data for label in ids for rel, data in changes[label].items()}
         snapshot = snapshot_fingerprints(baseline, {rel: sha(data) for rel, data in updated.items()})
-        batch = ReviewBatch(proposals)
+        batch = ReviewBatch(proposals, tasks=tasks if version >= 5 else ())
         if version >= 3:
             # Compare the full proposals, including evidence. Different edit context
             # or an updated explanation can justify a review of the same file bytes.

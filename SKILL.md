@@ -31,6 +31,6 @@ description: Codex Team 在 Codex 中用中文关键词「子主会话」调用�
 
 ## 调查或沿用已有聊天
 
-只读调查用 `python -X utf8 <技能目录>/scripts/auto.py --workspace . --goal "调查目标及验收条件"`，默认两人。等报告完成，核对证据、结论和限制。见[自动运行说明](references/automatic.md)。
+只读调查用 `python -X utf8 <技能目录>/scripts/auto.py --workspace . --goal "调查目标及验收条件"`，默认两人。需要监看时用同一脚本的 `--status <运行目录> --wait 30` 等待输入或结果。报告完成后核对证据、结论和限制。见[自动运行说明](references/automatic.md)。
 
 指定[已有聊天](references/workflow.md)时先核对状态、归属和可达性，沿用证据并等待在途工作。确需且获准更换时记录交接双方 ID。

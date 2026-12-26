@@ -1,7 +1,7 @@
 """Launch an unattended group of Codex peers, or resume a specific run."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import json
 import math
@@ -385,6 +385,7 @@ def arguments(argv, *, presets=PRESETS):
     group.add_argument("--plan", help="UTF-8 JSON plan file, or - to read UTF-8 JSON from stdin")
     group.add_argument("--resume", type=Path, help="Continue the exact recorded run")
     group.add_argument("--status", type=Path, help="Inspect a recorded run without starting Codex")
+    parser.add_argument("--wait", type=int, help="With --status, wait up to 0–300 seconds for input or completion")
     parser.add_argument("--retry-synthesis", action="store_true",
                         help="With --resume, allow one extra summary round after invalid answers")
     parser.add_argument("--workspace", type=Path, help="Workspace used for --goal")
@@ -397,6 +398,8 @@ def arguments(argv, *, presets=PRESETS):
     parser.add_argument("--difficulty", choices=presets)
     parser.add_argument("--peer-profiles", help="For --goal, a JSON array of individual worker profiles in alias order")
     args = parser.parse_args(argv)
+    if args.wait is not None and (not args.status or not 0 <= args.wait <= 300):
+        parser.error("--wait requires --status and 0 to 300 seconds")
     if args.timeout < 1 or (args.routes is not None and not 1 <= args.routes <= MAX_ROUTES):
         parser.error(f"Timeout must be positive; routes must be in 1–{MAX_ROUTES}")
     if not args.goal and any(x is not None for x in (args.peers, args.routes, args.workspace)):
@@ -410,20 +413,38 @@ def arguments(argv, *, presets=PRESETS):
     return args
 
 
-def snapshot(directory):
+def snapshot(directory, *, wait=0):
     if not (directory / "request.json").is_file():
         raise ValueError("Directory does not contain a recorded collaboration run")
-    result = {"run_dir": str(directory), "status": "starting"}
-    if (directory / "progress.json").is_file():
-        result.update(load(directory / "progress.json"))
-    if (directory / "board.sqlite3").is_file():
-        import sqlite3
-        from contextlib import closing
-        with closing(sqlite3.connect((directory / "board.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
-            if db.execute("select 1 from sqlite_master where name='tasks'").fetchone():
-                result["route_counts"] = dict(db.execute("select state,count(*) from tasks group by state"))
-    if result["status"] in {"starting", "planning", "running", "integrating", "reconnecting"}:
+    progress = directory / "progress.json"
+    deadline = time.monotonic() + wait if wait else None
+    while True:
+        result = {"run_dir": str(directory), "status": "starting"}
+        if progress.is_file():
+            record = load(progress)
+            if not isinstance(record, dict) or not isinstance(record.get("status"), str):
+                raise ValueError("Invalid research progress")
+            result.update(record)
+        if result["status"] not in {"starting", "planning", "running", "integrating", "reconnecting"}:
+            break
         result["requests"] = pending_requests(directory / "interactions")
+        if not wait or result["requests"]:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.5, remaining))
+
+    # Only read the board once, after waiting. A busy or damaged board must
+    # not mask a pending decision or silently look like an empty queue.
+    board_path = directory / "board.sqlite3"
+    if board_path.is_file():
+        try:
+            with closing(sqlite3.connect(board_path.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+                if db.execute("select 1 from sqlite_master where name='tasks'").fetchone():
+                    result["route_counts"] = dict(db.execute("select state,count(*) from tasks group by state"))
+        except sqlite3.Error as error:
+            result["route_error"] = diagnostic_text(error)
     return result
 
 
@@ -538,7 +559,8 @@ def main(argv=None, *, team_members=False, interaction_dir=None, host_mode=None)
 
     try:
         if args.status:
-            return 0, snapshot(args.status.resolve(strict=True))
+            current = snapshot(args.status.resolve(strict=True), wait=args.wait)
+            return int("route_error" in current), current
         if args.resume:
             directory = args.resume.resolve(strict=True)
             request = load(directory / "request.json")

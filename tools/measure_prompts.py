@@ -18,8 +18,14 @@ import develop
 import dsh_work
 
 
-def wave(driver, count, length):
-    directory, batches = sample_wave(driver, count, length)
+def rule_table(owner):
+    # Distinct bounded edits, no shared paths. Count the initial prompts only,
+    # not optional reads (tool calls and replies depend on the real reviewer).
+    return "".join(f"{owner} item={i:03d} limit={10+i:03d} units\n" for i in range(60))
+
+
+def wave(driver, count, length, *, replacement=None):
+    directory, batches = sample_wave(driver, count, length, replacement=replacement)
     # Normalize only the synthetic scratch prefix so both revisions use the same path.
     prefix = json.dumps(directory, ensure_ascii=False)[1:-1]
     for prompts, schema in batches:
@@ -57,6 +63,7 @@ def scenarios():
     for count in (2, 4, 8):
         for driver in (develop, dsh_work):
             yield f"{driver.__name__}-{count}", list(wave(driver, count, 100))
+            yield f"{driver.__name__}-table-{count}", list(wave(driver, count, 0, replacement=rule_table))
     for count in (2, 16, 64):
         yield f"research-{count}", research(count)
 

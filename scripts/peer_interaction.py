@@ -18,6 +18,11 @@ SUPPORTED = {MCP, USER_INPUT, PERMISSIONS, COMMAND, FILE_CHANGE, *LEGACY}
 MAX_JSON = 256 * 1024
 
 
+def same_json(left, right):
+    """Match nested protocol values without Python's True == 1 coercion."""
+    return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+
+
 def _validate(method, params, response):
     if not isinstance(response, dict):
         raise ValueError("A peer response must be a JSON object")
@@ -46,7 +51,9 @@ def _validate(method, params, response):
                 or response.get("scope", "turn") not in ("turn", "session")
                 or ("strictAutoReview" in response and not isinstance(response["strictAutoReview"], bool))
                 or not isinstance(granted, dict)
-                or any(key not in requested or requested[key] != value for key, value in granted.items())):
+                or not isinstance(requested, dict)
+                or any(key not in requested or not same_json(requested[key], value)
+                       for key, value in granted.items())):
             raise ValueError("Permission grants must be drawn from the server request and use an offered scope")
     elif method in {COMMAND, FILE_CHANGE, *LEGACY}:
         decision = response.get("decision")
@@ -54,7 +61,8 @@ def _validate(method, params, response):
         legacy = ("approved", "approved_for_session", "abort")
         choices = params.get("availableDecisions")
         if choices is not None:
-            allowed = decision in choices or (not choices and decision == "cancel")
+            allowed = isinstance(choices, list) and (
+                any(same_json(decision, choice) for choice in choices) or (not choices and decision == "cancel"))
         elif method in LEGACY:
             allowed = decision in legacy or (
                 isinstance(decision, dict) and set(decision) == {"denied"}

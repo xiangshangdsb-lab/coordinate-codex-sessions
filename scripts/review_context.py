@@ -23,7 +23,17 @@ REVIEW_INSTRUCTIONS = (
 class ReviewBatch:
     """Keep full proposals for approval hashes and only shorten the prompts."""
 
-    def __init__(self, proposals):
+    def __init__(self, proposals, *, tasks=()):
+        # No task scopes on legacy replays: the original inline budget is part
+        # of their dispatch signatures. Check-only roles can span the whole wave.
+        self.scopes = {
+            task["id"]: {p.casefold() for p in (*task["files"], *task.get("read_files", ()))}
+            for task in tasks if task.get("role", "edit") == "edit" and task["files"]
+        }
+        peers = max(1, len(proposals) - 1)
+        self.inline_limit = 16000 // peers
+        independent_limit = max(1024, 4096 // peers)
+        self.previews = {}
         self.proposals = proposals
         self.bodies = {}
         self.digests = {}
@@ -32,23 +42,34 @@ class ReviewBatch:
             digest = hashlib.sha256(body.encode()).hexdigest()
             self.bodies[digest] = body
             self.digests[label] = digest
+            # Retain long evidence-only replies at their previous budget.
+            if (len(body) > self.inline_limit
+                    or (label in self.scopes and proposal["edits"] and len(body) > independent_limit)):
+                preview = {"truncated": True, "summary": proposal["summary"][:600],
+                           "outcome": proposal["outcome"],
+                           "paths": sorted({edit["path"] for edit in proposal["edits"]}),
+                           "sha256": digest, "characters": len(body)}
+                # Do not add a tool round trip for marginal savings. Preserve
+                # the original upper bound for very large neighboring edits.
+                if (len(body) > self.inline_limit
+                        or 2 * len(json.dumps(preview, ensure_ascii=False)) <= len(body)):
+                    self.previews[label] = preview
 
     def neighbors(self, label, read_files=()):
         result = {}
         required = {path.casefold() for path in read_files}
-        budget = 16000 // max(1, len(self.proposals) - 1)
+        own = self.scopes.get(label)
         for key, proposal in self.proposals.items():
             if key == label:
                 continue
-            digest = self.digests[key]
-            length = len(self.bodies[digest])
-            paths = sorted({edit["path"] for edit in proposal["edits"]})
-            if length <= budget or any(path.casefold() in required for path in paths):
-                result[key] = proposal
+            preview = self.previews.get(key)
+            other = self.scopes.get(key)
+            independent = own is not None and other is not None and own.isdisjoint(other)
+            if (preview and (independent or preview["characters"] > self.inline_limit)
+                    and not any(path.casefold() in required for path in preview["paths"])):
+                result[key] = preview
             else:
-                result[key] = {"truncated": True, "summary": proposal["summary"][:600],
-                               "outcome": proposal["outcome"], "paths": paths,
-                               "sha256": digest, "characters": length}
+                result[key] = proposal
         return result
 
     def read(self, arguments):

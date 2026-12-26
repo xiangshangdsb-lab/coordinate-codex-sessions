@@ -63,7 +63,7 @@ class DevelopmentEfficiency(unittest.TestCase):
         self.assertEqual(journal["candidate_sha256"], hashes["candidate_sha256"])
         self.assertEqual({row["candidate_sha256"] for row in result["evidence"].values()},
                          {journal["candidate_sha256"]})
-        self.assertEqual(develop.load(self.run / "dispatch.json")["data"]["context"]["prompt_version"], 4)
+        self.assertEqual(develop.load(self.run / "dispatch.json")["data"]["context"]["prompt_version"], 5)
 
     def test_unchanged_rejection_cannot_be_approved_by_replaying_the_same_wave(self):
         # b reviews a. The revised proposal only changes JSON key order.

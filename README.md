@@ -27,7 +27,11 @@
 
 多会话会消耗额外额度。工作能拆开时，每批安排 2–8 位组员，各自起草，由另一人复核。主聊天负责在项目里跑测试。**文件已写入不代表测试已通过。** 要关闭 Codex 自动分工，可运行 `python -X utf8 scripts/install_codex.py --remove-routing`。
 
-## 本版更新
+## 仓库更新
+
+[Codex Team v1.6.8](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/raw/refs/heads/main/dist/v1.6.8/codex-team.zip) 和 [DSH-Codex Task v2.2.18](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/raw/refs/heads/main/dist/v2.2.18/dsh-codex-task.zip) 是主分支构建，使用上方同一安装命令。多人互审可按需读取其他独立任务的长改动，调研减少了重复查询，安装器会识别更多形式的重复插件配置。[用量与测试范围](CHANGELOG.md#多人互审与调研调度)
+
+## 正式版更新
 
 这次精简了组员收到的任务说明，减少重复计算。Codex 可以区分准备改动、互审和等待确认。写入失败时能看出改动是否已撤回。DSH 能跟踪调研进度，续跑时会找到当前需要回答的问题。
 

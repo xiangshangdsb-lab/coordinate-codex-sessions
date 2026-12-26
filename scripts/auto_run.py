@@ -1,5 +1,6 @@
 """Drive a group of independent Codex root chats through a shared task board."""
 
+from collections import Counter
 from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import json
@@ -325,7 +326,7 @@ class Run:
     def submission(value):
         return {**value, "disposition": route_disposition(value)}
 
-    def work_context(self, conn, task, index=None):
+    def work_context(self, conn, task, index=None, *, states=None):
         # Share the target index only inside one transaction. Across transactions
         # reuse only decoded reports, keyed to the exact dispatch and payload.
         if index is None:
@@ -360,7 +361,10 @@ class Run:
         items = index.get(task["id"], ())
         if not items:
             return []
-        states = dict(conn.execute("SELECT id, state FROM tasks"))
+        if states is None:
+            states = {}
+        if not states:
+            states.update(conn.execute("SELECT id, state FROM tasks"))
         return [{**item, "review_state": states[item["from_route"]]} for item in items]
 
     @staticmethod
@@ -418,6 +422,34 @@ class Run:
         ))
         conn.execute("UPDATE dispatches SET prompt = ? WHERE id = ?", (prompt, dispatch_id))
 
+    @staticmethod
+    def scheduling_tasks(conn):
+        # Claims still go through board.claim, which checks resources and
+        # assignees. Avoid loading every prior report and resource per tick.
+        tasks = {row["id"]: dict(row, depends=[]) for row in conn.execute(
+            "SELECT id, state, owner, token, lease_until, attempt FROM tasks ORDER BY rowid")}
+        for target, source in conn.execute(
+                "SELECT task_id, prerequisite FROM dependencies ORDER BY task_id, prerequisite"):
+            tasks[target]["depends"].append(source)
+        return tasks
+
+    @staticmethod
+    def current_reviews(conn, tasks):
+        # Read just the latest applied verdict and candidate ID for each
+        # accepted route's current attempt, including superseding rechecks.
+        accepted = [task["id"] for task in tasks if task["state"] == "accepted"]
+        if not accepted:
+            return {}
+        placeholders = ",".join("?" for _ in accepted)
+        rows = conn.execute(
+            "SELECT r.task_id, r.id, r.inputs, r.output, current.work_id FROM ("
+            "SELECT d.task_id, max(CASE WHEN d.stage = 'work' THEN d.id END) AS work_id, "
+            "max(CASE WHEN d.stage IN ('review','recheck') THEN d.id END) AS review_id "
+            "FROM dispatches d JOIN tasks t ON t.id = d.task_id AND t.attempt = d.attempt "
+            f"WHERE d.state = 'applied' AND d.task_id IN ({placeholders}) GROUP BY d.task_id"
+            ") AS current JOIN dispatches r ON r.id = current.review_id", accepted)
+        return {row["task_id"]: row for row in rows}
+
     def unresolved_handoffs(self, conn, tasks, index=None):
         unresolved = []
         if index is None:
@@ -426,6 +458,8 @@ class Run:
         # unsettled approvals through the chain even if an intermediate
         # submission itself has not changed and still says "accepted".
         unsettled = set()
+        previous_reviews = self.current_reviews(conn, tasks)
+        states = {}  # No claims or state transitions during this read-only pass.
         for task in tasks:
             if task["state"] != "accepted":
                 unsettled.add(task["id"])
@@ -434,19 +468,14 @@ class Run:
             waiting = unsettled.intersection(task["depends"])
             for source in sorted(waiting):
                 unresolved.append({"target_route": task["id"], "from_route": source, "reason": "prerequisite_pending"})
-            previous = conn.execute(
-                "SELECT id, inputs, output FROM dispatches WHERE task_id = ? AND attempt = ? "
-                "AND stage IN ('review','recheck') AND state = 'applied' ORDER BY id DESC LIMIT 1",
-                (task["id"], task["attempt"]),
-            ).fetchone()
-            context = self.work_context(conn, task, index)
+            previous = previous_reviews.get(task["id"])
+            context = self.work_context(conn, task, index, states=states)
             current = self.input_versions(context)
             considered = json.loads(previous["inputs"]) if previous else {}
             if isinstance(considered, list):
                 # Some early runs stored only the names, without source versions.
                 considered = dict.fromkeys(considered)
-            candidate = self.work_candidate(conn, task)
-            if (not previous or not candidate or candidate["id"] >= previous["id"]
+            if (not previous or previous["work_id"] is None or previous["work_id"] >= previous["id"]
                     or json.loads(previous["output"])["verdict"] != "accept"):
                 unresolved.append({"target_route": task["id"], "reason": "current_candidate_not_approved"})
             for item in context:
@@ -498,8 +527,7 @@ class Run:
             pending = self.pending(conn)
             if pending:
                 return pending
-            rows = list(conn.execute("SELECT id FROM tasks ORDER BY rowid"))
-            tasks = [board.task(conn, row[0], include_token=True) for row in rows]
+            tasks = self.scheduling_tasks(conn).values()
             idle = set(self.aliases)
             index = {}
             late_targets = {item["target_route"] for item in self.unresolved_handoffs(conn, tasks, index)}
@@ -629,15 +657,20 @@ class Run:
         if not task["depends"] and not match_handoffs:
             return True
         index = {}
-        pending = set(task["depends"])
-        checked = set()
-        while pending:
-            source = pending.pop()
-            prerequisite = board.task(conn, source)
-            if prerequisite["state"] != "accepted" or self.unresolved_handoffs(conn, [prerequisite], index):
+        if task["depends"]:
+            tasks = self.scheduling_tasks(conn)
+            pending = set(task["depends"])
+            checked = set()
+            while pending:
+                source = pending.pop()
+                prerequisite = tasks[source]
+                if prerequisite["state"] != "accepted":
+                    return False
+                checked.add(source)
+                pending.update(set(prerequisite["depends"]) - checked)
+            required = [row for key, row in tasks.items() if key in checked]
+            if self.unresolved_handoffs(conn, required, index):
                 return False
-            checked.add(source)
-            pending.update(set(prerequisite["depends"]) - checked)
 
         previous = json.loads(job["inputs"])
         if isinstance(previous, list):
@@ -1102,7 +1135,7 @@ class Run:
                     self.reopen_for_revision(conn, row["task_id"], row["actor"], previous["note"])
             counts = dict(conn.execute("SELECT state, count(*) FROM tasks GROUP BY state").fetchall())
             if counts == {"accepted": len(self.routes)} and not self.pending(conn) and not self.unresolved_handoffs(
-                conn, [board.task(conn, row[0]) for row in conn.execute("SELECT id FROM tasks ORDER BY rowid")]
+                conn, self.scheduling_tasks(conn).values()
             ):
                 board.finish(conn, SimpleNamespace(actor=self.aliases[0],
                     summary="Every route has recorded work and an acceptance verdict from a different peer.",
@@ -1117,11 +1150,36 @@ class Run:
                 if participant["alias"] in self.peer_titles:
                     participant["title"] = self.peer_titles[participant["alias"]]
             unresolved = self.unresolved_handoffs(conn, snapshot["tasks"])
-            revisions = {route["id"]: self.revision_count(conn, route["id"]) for route in snapshot["tasks"]}
-            rows = [dict(row) for row in conn.execute("SELECT * FROM dispatches ORDER BY id")]
+            # Stream in dispatch order. Summaries need every applied verdict but
+            # only the current attempt's work, never the archived prompt bodies.
+            attempts = {task["id"]: task["attempt"] for task in snapshot["tasks"]}
+            revisions = Counter()
+            latest, errors = {}, {}
+            discussion, pending = [], []
+            for job in conn.execute(
+                "SELECT task_id, attempt, stage, actor, state, error, "
+                "CASE WHEN state = 'applied' THEN output END AS output FROM dispatches ORDER BY id"
+            ):
+                key, stage = job["task_id"], job["stage"]
+                current = attempts.get(key) == job["attempt"]
+                if current:
+                    errors[key] = job["error"]
+                if job["state"] in ("sent", "buffered"):
+                    pending.append(job["actor"])
+                if job["state"] != "applied":
+                    continue
+                if stage in ("review", "recheck"):
+                    verdict = json.loads(job["output"])
+                    discussion.append({"route_id": key, "attempt": job["attempt"], "reviewer": job["actor"],
+                                       "stage": stage, **verdict})
+                    if verdict["verdict"] == "revise":
+                        revisions[key] += 1
+                    if current:
+                        latest.setdefault(key, {})[stage] = verdict
+                elif current and stage == "work":
+                    latest.setdefault(key, {})[stage] = json.loads(job["output"])
             for route in snapshot["tasks"]:
-                matching = [job for job in rows if job["task_id"] == route["id"] and job["attempt"] == route["attempt"]]
-                applied = {job["stage"]: json.loads(job["output"]) for job in matching if job["state"] == "applied"}
+                applied = latest.get(route["id"], {})
                 # A formal revision can exhaust the round budget before the
                 # next claim. Keep the rejected draft in the board history only.
                 route["submission"] = applied.get("work") if route["state"] in ("review", "accepted") else None
@@ -1135,22 +1193,16 @@ class Run:
                 route["checks"] = current_review["checks"] if current_review else []
                 # Earlier invalid outputs remain in the dispatch log after a
                 # successful correction. They are no longer outstanding errors.
-                route["last_dispatch_error"] = matching[-1]["error"] if matching else None
+                route["last_dispatch_error"] = errors.get(route["id"])
                 route["review_rounds_exhausted"] = revisions[route["id"]] >= self.max_rounds
                 route["unresolved_handoffs"] = [item for item in unresolved if item["target_route"] == route["id"]]
                 route["disposition"] = approved_disposition(route)
-            discussion = [{
-                "route_id": job["task_id"], "attempt": job["attempt"], "reviewer": job["actor"], "stage": job["stage"],
-                **json.loads(job["output"]),
-            } for job in rows if job["stage"] in ("review", "recheck") and job["state"] == "applied"]
         if unresolved and status in ("completed", "finished", "blocked"):
             status = "blocked"
             message = "At least one route lacks current approval for its submission or cross-route evidence."
         details = {}
-        if status == "peer_failed":
-            pending = [job["actor"] for job in rows if job["state"] in ("sent", "buffered")]
-            if pending:
-                details["unconfirmed_peers"] = pending
+        if status == "peer_failed" and pending:
+            details["unconfirmed_peers"] = pending
         return {
             **details, "status": "completed" if status == "finished" else status, "message": message, "board": str(self.db),
             "goal": self.plan["goal"], "peers": snapshot["participants"], "routes": snapshot["tasks"], "discussion": discussion,

@@ -142,3 +142,25 @@ class RPCProgress(unittest.TestCase):
         second, = peer_interaction.pending_requests(self.directory)
         self.assertNotEqual(first["id"], second["id"])
         self.assertEqual(self.rpc.approval_requests, {peer_interaction.FILE_CHANGE: 2})
+
+    def test_structured_approval_requires_the_offered_json_types(self):
+        permissions = {"network": {"enabled": True, "ports": [1, 2]}}
+        offered = {"allow": {"ports": [1, 2], "enabled": True}}
+        for method, params, key, value, invalid in (
+            (peer_interaction.PERMISSIONS, {"permissions": permissions}, "permissions", permissions,
+             {"network": {"enabled": 1, "ports": [1, 2]}}),
+            (peer_interaction.COMMAND, {"availableDecisions": [offered, "cancel"]}, "decision",
+             {"allow": {"enabled": True, "ports": [1, 2]}}, {"allow": {"ports": [True, 2], "enabled": True}}),
+        ):
+            with self.subTest(method=method):
+                ticket = peer_interaction.publish_request(self.directory, {"method": method, "params": params})
+                with self.assertRaises(ValueError):
+                    peer_interaction.respond(self.directory, ticket, {key: invalid})
+                self.assertTrue(any(item["id"] == ticket for item in peer_interaction.pending_requests(self.directory)))
+                peer_interaction.respond(self.directory, ticket, {key: value})
+
+    def test_malformed_decision_list_cannot_be_treated_as_a_substring(self):
+        ticket = peer_interaction.publish_request(self.directory, {
+            "method": peer_interaction.COMMAND, "params": {"availableDecisions": "acceptForSession"}})
+        with self.assertRaises(ValueError):
+            peer_interaction.respond(self.directory, ticket, {"decision": "accept"})

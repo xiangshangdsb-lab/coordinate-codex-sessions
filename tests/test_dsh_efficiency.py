@@ -111,6 +111,88 @@ class DispatchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "baseline"):
                 work.check_approvals(directory, journal)
 
+    def test_reordered_rejected_proposal_avoids_another_full_review(self):
+        calls = []
+
+        def turns(prompts, timeout, schema):
+            calls.append(set(prompts))
+            if schema == work.PROPOSAL:
+                answer = {"summary": "Existing behavior verified", "edits": [], "outcome": "satisfied"}
+                return dict.fromkeys(prompts, json.dumps(answer, sort_keys=len(calls) > 1))
+            replies = dict.fromkeys(prompts, '{"approved":true,"reason":"Verified"}')
+            replies["ui"] = '{"approved":false,"reason":"Missing boundary evidence"}'
+            return replies
+
+        with self.assertRaisesRegex(ValueError, "Missing boundary evidence"):
+            self.dispatch(turns)
+        self.assertEqual(calls, [set(self.tasks), set(self.tasks), {"cart"}])
+
+    def test_changed_evidence_without_new_edits_reopens_full_review(self):
+        calls = []
+
+        def turns(prompts, timeout, schema):
+            calls.append(set(prompts))
+            if schema == work.PROPOSAL:
+                summary = "Validated zero and negative quantities" if len(calls) > 1 else "Checked cart"
+                return dict.fromkeys(prompts, json.dumps(dict(outcome="satisfied", summary=summary, edits=[])))
+            replies = dict.fromkeys(prompts, '{"approved":true,"reason":"Verified"}')
+            if len(calls) == 2:
+                replies["ui"] = '{"approved":false,"reason":"Check boundary quantities"}'
+            return replies
+
+        self.assertEqual(self.dispatch(turns), {})
+        self.assertEqual(calls, [set(self.tasks), set(self.tasks), {"cart"}, set(self.tasks)])
+
+    def test_shared_inputs_are_hashed_once_and_new_dependencies_join_the_next_review(self):
+        for task in self.plan["tasks"]:
+            task["read_files"] = ["rules.md"]
+        shared = self.before["rules.md"]
+        extra = b"additional policy"
+        calls, reviews = [], []
+
+        def turns(prompts, timeout, schema):
+            calls.append(set(prompts))
+            payloads = {key: json.loads(value.split("\n", 1)[1]) for key, value in prompts.items()}
+            if schema == work.PROPOSAL:
+                for body in payloads.values():
+                    self.assertEqual(body["baseline_sha256"]["rules.md"], expected["rules.md"])
+                # Revised evidence with unchanged edits must still be independently reviewed.
+                text = "Boundaries checked" if reviews else "Existing behavior verified"
+                return dict.fromkeys(prompts, json.dumps(dict(outcome="satisfied", summary=text, edits=[])))
+            reviews.append(payloads)
+            replies = dict.fromkeys(prompts, '{"approved":true,"reason":"Verified"}')
+            if len(reviews) == 1:
+                replies["ui"] = '{"approved":false,"reason":"Missing boundary evidence"}'
+                replies["check"] = json.dumps(dict(approved=False, reason='read_files: ["extra.md"]'))
+            return replies
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            directory = root / "wave"
+            plan = root / "plan.json"
+            work.write_json(plan, self.plan)
+            for path, data in self.before.items():
+                (root / path).write_bytes(data)
+            (root / "extra.md").write_bytes(extra)
+            expected = {path: work.sha(data) for path, data in self.before.items()}
+            with patch.object(work, "PeerRPC") as transport, patch.object(work, "sha", wraps=work.sha) as digest, \
+                    redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()):
+                rpc = transport.return_value.__enter__.return_value
+                rpc.profiles = {}
+                rpc.start_root.side_effect = list(self.tasks)
+                rpc.run_turns.side_effect = turns
+                code = work.main(["--workspace", str(root), "--run-dir", str(directory), "--plan", str(plan)])
+                self.assertEqual(code, 0, output.getvalue())
+            self.assertEqual(calls, [set(self.tasks), set(self.tasks), {"cart"}, set(self.tasks)])
+            self.assertEqual(reviews[0]["ui"]["baseline_sha256"], expected)
+            expected["extra.md"] = work.sha(extra)
+            self.assertEqual(work.load(directory / "transaction.json")["baseline"], expected)
+            for body in reviews[1].values():
+                self.assertEqual(body["baseline_sha256"], expected)
+            self.assertNotEqual(reviews[0]["ui"]["combination_sha256"], reviews[1]["ui"]["combination_sha256"])
+            self.assertEqual([sum(call.args[0] == data for call in digest.call_args_list)
+                              for data in (shared, extra)], [1, 1])
+
     def test_misplaced_budget_settings_are_not_silently_ignored(self):
         for scope in ("plan", "task"):
             for key, value in (("model", "custom"), ("effort", "low"), ("difficulty", "routine"),
