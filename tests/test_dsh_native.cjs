@@ -55,7 +55,11 @@ test("routing is assembled for concrete root project chats, including ordinary g
   let section;
   routing.apply({ systemPrompt: { section: value => { section = value; } } });
   const render = header => section.text({ agent: { session: { header } } });
-  assert.match(render({ cwd: __dirname }), /codex_delegate/);
+  const prompt = render({ cwd: __dirname });
+  for (const key of ["codex_delegate", "codex_route", "read_files", "run_id", "request_id",
+                     "phase", "route_counts", "DSH_CHECK_RECEIPT", "verification=process_exit"]) {
+    assert.ok(prompt.includes(key), "Missing project instruction for " + key);
+  }
   assert.equal(render({ cwd: __dirname, parentSession: "parent" }), "");
   assert.equal(render({ cwd: path.parse(__dirname).root }), "");
   assert.equal(render({ cwd: "." }), "");

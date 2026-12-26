@@ -12,7 +12,7 @@ from uuid import uuid4
 from auto import identifier, load, nonempty, run_lock, save_peer_evidence, write_json
 from auto_run import decode_peer_json, diagnostic_text
 import develop_files as files
-from develop_checkpoint import Checkpoint, load_context
+from develop_checkpoint import Checkpoint, dispatch_status, load_context
 from develop_files import as_text, decode, edited, encode, install_one, local_name, sha, snapshot
 from file_transaction import settle_reviewed
 from peer_files import bind_workspace
@@ -408,7 +408,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
     def dispatch(prompts, timeout, schema):
         if cp is None:
             return rpc.run_turns(prompts, timeout, schema)
-        return cp.run(rpc, prompts, timeout, schema)
+        return cp.run(rpc, prompts, timeout, schema, stage="review" if schema is REVIEW else "author")
 
     reviewers = {row["task"]: row["reviewer_thread_id"] for row in result["workers"]}
     by_id = {task["id"]: task for task in tasks}
@@ -705,6 +705,69 @@ def compact_status(receipt):
     return summary
 
 
+def read_status(directory, root, wait, compact):
+    path = directory / "result.json"
+    progress = directory / "progress.json"
+    deadline = time.monotonic() + wait if wait else None
+
+    def pause():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.5, remaining))
+        return True
+
+    def read_receipt():
+        final = path.is_file()
+        receipt = load(path if final else progress)
+        if not isinstance(receipt, dict) or not isinstance(receipt.get("status"), str):
+            raise ValueError("Expected a development receipt with a status")
+        if receipt.get("workspace") != str(root):
+            raise ValueError("Run directory is bound to a different workspace")
+        return final, receipt
+
+    # The launcher announces the directory before it finishes taking the snapshot.
+    if wait and directory.is_dir():
+        while not path.is_file() and not progress.is_file():
+            if not pause():
+                break
+    final, receipt = read_receipt()
+    if wait and not final and receipt["status"] == "working":
+        # Poll only for a decision or completion. Never reload drafts on each tick.
+        while not path.is_file() and not pending_requests(directory / "interactions"):
+            if not pause():
+                break
+        final, receipt = read_receipt()
+
+    if not final:
+        journal_path = directory / "transaction.json"
+        if receipt["status"] in ("working", "reviewed") and receipt.get("review_sha256"):
+            receipt["status"] = "working"
+            if journal_path.is_file():
+                journal = load(journal_path)
+                if not isinstance(journal, dict):
+                    raise ValueError("Expected a transaction object")
+                phase = journal.get("phase")
+                if journal.get("workspace") == str(root) and phase in ("reviewed", "applying", "committed"):
+                    check_approvals(directory, journal)
+                    receipt.update(status="reviewed", transaction_phase=phase)
+        receipt["requests"] = pending_requests(directory / "interactions")
+    attach_native_agents(directory, receipt)
+    if not compact:
+        return receipt
+    summary = compact_status(receipt)
+    if (not final and receipt["status"] == "working" and not receipt.get("review_sha256")
+            and (directory / "dispatch.json").is_file()):
+        try:
+            batch = dispatch_status(directory, str(root), fixed_workers(receipt["workers"]))
+            if batch:
+                summary["dispatch"] = batch
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            # An unreadable optional summary must never conceal an approval request.
+            summary["dispatch_error"] = diagnostic_text(error)
+    return summary
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, required=True)
@@ -715,6 +778,7 @@ def main(argv=None):
     action.add_argument("--status", action="store_true", help="Read the latest receipt without starting or resuming work")
     action.add_argument("--refresh-agents", action="store_true", help="Recheck pending native agents without dispatch")
     parser.add_argument("--compact", action="store_true", help="Summarize --status and keep pending requests intact")
+    parser.add_argument("--wait", type=int, help="With --status, wait up to 0–300 seconds for input or completion")
     parser.add_argument("--codex", default="codex")
     parser.add_argument("--model")
     parser.add_argument("--effort")
@@ -725,6 +789,8 @@ def main(argv=None):
     try:
         if args.compact and not args.status:
             raise ValueError("--compact requires --status")
+        if args.wait is not None and (not args.status or not 0 <= args.wait <= 300):
+            raise ValueError("--wait requires --status and 0 to 300 seconds")
         root = args.workspace.resolve(strict=True)
         if not root.is_dir() or args.timeout <= 0:
             raise ValueError("Expected an existing workspace and positive timeout")
@@ -737,29 +803,7 @@ def main(argv=None):
             print(json.dumps(receipt, ensure_ascii=False), flush=True)
             return int(receipt["status"] != "checked")
         if args.status:
-            path = directory / "result.json"
-            final = path.is_file()
-            receipt = load(path if final else directory / "progress.json")
-            if not isinstance(receipt, dict) or not isinstance(receipt.get("status"), str):
-                raise ValueError("Expected a development receipt with a status")
-            if receipt.get("workspace") != str(root):
-                raise ValueError("Run directory is bound to a different workspace")
-            if not final:
-                journal_path = directory / "transaction.json"
-                if receipt.get("status") in ("working", "reviewed") and receipt.get("review_sha256"):
-                    receipt["status"] = "working"
-                    if journal_path.is_file():
-                        journal = load(journal_path)
-                        if not isinstance(journal, dict):
-                            raise ValueError("Expected a transaction object")
-                        phase = journal.get("phase")
-                        if journal.get("workspace") == str(root) and phase in ("reviewed", "applying", "committed"):
-                            check_approvals(directory, journal)
-                            receipt.update(status="reviewed", transaction_phase=phase)
-                receipt["requests"] = pending_requests(directory / "interactions")
-            attach_native_agents(directory, receipt)
-            if args.compact:
-                receipt = compact_status(receipt)
+            receipt = read_status(directory, root, args.wait, args.compact)
             print(json.dumps(receipt, ensure_ascii=False, separators=(",", ":") if args.compact else None), flush=True)
             return 1 if receipt.get("status") == "failed" else 0
         if not args.resume:

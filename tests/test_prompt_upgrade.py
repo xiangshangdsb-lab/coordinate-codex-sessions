@@ -44,10 +44,10 @@ class PromptUpgrade(unittest.TestCase):
                  json.dumps("drafts/" + key) for key in "ab"}
 
         class StableCheckpoint(develop.Checkpoint):
-            def run(self, rpc, prompts, timeout, schema):
+            def run(self, rpc, prompts, timeout, schema, **kwargs):
                 for path, fixed in paths.items():
                     prompts = {k: v.replace(path, fixed) for k, v in prompts.items()}
-                return super().run(rpc, prompts, timeout, schema)
+                return super().run(rpc, prompts, timeout, schema, **kwargs)
 
         with patch.object(develop, "Checkpoint", StableCheckpoint):
             self.resume()

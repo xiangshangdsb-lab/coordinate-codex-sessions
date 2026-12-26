@@ -15,8 +15,8 @@ from build_release import DSH_TESTS, V1, V2, package_files
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.4", V1),
-    ("dsh-codex-task", "v2.2.14", V2),
+    ("codex-team", "v1.6.5", V1),
+    ("dsh-codex-task", "v2.2.15", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
 NOTES = "\ufeff# 自定义说明  \r\n".encode()

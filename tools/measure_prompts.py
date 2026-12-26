@@ -57,7 +57,8 @@ def scenarios():
     for count in (2, 4, 8):
         for driver in (develop, dsh_work):
             yield f"{driver.__name__}-{count}", list(wave(driver, count, 100))
-    yield "research-16", research(16)
+    for count in (2, 16, 64):
+        yield f"research-{count}", research(count)
 
 
 def main():

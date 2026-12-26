@@ -1,14 +1,14 @@
 """Execute one workspace-bound request from the DSH coordination tool."""
 
 import argparse
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 import io
 import json
 from pathlib import Path
 import sqlite3
 import sys
 
-from auto import SUMMARY_SCHEMA, load, nonempty, report, run_lock, validate_shape, write_json
+from auto import SUMMARY_SCHEMA, load, nonempty, report, run_lock, snapshot, validate_shape, write_json
 from auto_run import Run, transaction
 from peer_interaction import pending_requests, respond
 from worker_models import options, reject_misplaced_profile
@@ -176,50 +176,105 @@ def try_lock(stack, directory):
     return True
 
 
-def status(root, directory):
-    path = directory / "receipt.json"
-    receipt = load(path)
+def bound_receipt(root, directory):
+    receipt = load(directory / "receipt.json")
     if Path(receipt["workspace"]) != root or receipt["run_id"] != directory.name:
         raise ValueError("This receipt belongs to another workspace or run")
-    child = directory / "work"
+    return receipt
+
+
+def research_child(root, directory, receipt):
+    # The bridge creates exactly one run. Never guess between several results.
+    children = list((directory / "analysis").glob("*/request.json"))
+    if len(children) != 1:
+        return None
+    request = children[0]
+    expected = str(request.parent / "result.json")
+    try:
+        if (receipt.get("result_file", expected) == expected and request.resolve() == request
+                and load(request)["cwd"] == str(root)):
+            return request.parent
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def research_progress(child):
+    """Expose only compact, live board information. Never replace the owner's requests."""
+    data = snapshot(child)
+    if data["run_dir"] != str(child) or data["status"] not in {
+            "starting", "planning", "running", "integrating", "reconnecting"}:
+        return {}
+    progress = {"phase": data["status"]}
+    counts = data.get("route_counts")
+    states = {"ready", "active", "review", "accepted", "blocked"}
+    if (isinstance(counts, dict) and counts and counts.keys() <= states
+            and all(type(n) is int and n >= 0 for n in counts.values())):
+        progress["route_counts"] = counts
+    return progress
+
+
+@contextmanager
+def current_run(root, directory):
+    """Select the active request queue once, keeping any recovery locks until use."""
     # A completed child may be newer than the parent after a stop or a manual resume.
     recoverable = {"running", "failed", "interrupted"}
-    if receipt["status"] in recoverable:
-        with ExitStack() as locks:
-            active = not try_lock(locks, directory)
-            has_child = False
-            if not active:
-                receipt = load(path)
-                if receipt["status"] not in recoverable:
-                    return receipt
-                if receipt.get("mode") == "research":
-                    # The bridge creates exactly one run. Never guess between several results.
-                    children = [p.parent for p in (directory / "analysis").glob("*/request.json")]
-                    child = children[0] if len(children) == 1 else None
-                has_child = child is not None and child.is_dir()
-                active = has_child and not try_lock(locks, child)
-            if active:
-                # A manual resume can be newer than the stored failure.
-                receipt.update(status="running")
-                receipt.pop("error", None)
-            else:
-                if has_child:
-                    try:
-                        if receipt.get("mode") == "research":
-                            reconcile_research(root, directory, child, receipt)
-                        elif receipt.get("mode") == "edit":
-                            reconcile_edit(root, directory, receipt)
-                    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
-                        receipt.update(status="interrupted", error=f"Could not verify recovered work: {error}")
-                if receipt["status"] == "running":
-                    receipt.update(status="interrupted", error="The DSH bridge stopped before issuing a final receipt.")
-        if receipt["status"] in {"running", "interrupted"} and receipt.get("mode") == "edit":
-            progress = child / "progress.json"
-            if progress.is_file():
-                item = load(progress)
-                receipt.update(workers=item.get("workers", []), phase=item.get("status"))
+    receipt = bound_receipt(root, directory)
+    with ExitStack() as locks:
+        bridge_active = False
+        if receipt["status"] in recoverable:
+            bridge_active = not try_lock(locks, directory)
+            if not bridge_active:
+                receipt = bound_receipt(root, directory)
+        if receipt["status"] not in recoverable:
+            yield receipt, None, None
+            return
+        child = (research_child(root, directory, receipt) if receipt.get("mode") == "research"
+                 else directory / "work")
+        if child and not child.is_dir():
+            child = None
+        queue = None
+        if bridge_active or (child and not try_lock(locks, child)):
+            # A manual resume can be newer than the stored failure.
+            receipt.update(status="running")
+            receipt.pop("error", None)
+            if bridge_active:
+                queue = directory / "interactions"
+            elif receipt.get("mode") == "research":
+                # CLI research resumes use the child's queue. Edit recovery
+                # only settles the transaction, without starting any workers.
+                queue = child / "interactions"
+        elif receipt["status"] == "running":
+            receipt.update(status="interrupted", error="The DSH bridge stopped before issuing a final receipt.")
+        yield receipt, child, queue
+
+
+def status(root, directory):
+    with current_run(root, directory) as (receipt, child, queue):
         if receipt["status"] == "running":
-            receipt["requests"] = pending_requests(directory / "interactions")[:8]
+            requests = pending_requests(queue) if queue else []
+            receipt["requests"] = requests[:8]
+            if len(requests) > 8:
+                receipt["request_count"] = len(requests)
+        elif child:
+            try:
+                if receipt.get("mode") == "research":
+                    reconcile_research(root, directory, child, receipt)
+                elif receipt.get("mode") == "edit":
+                    reconcile_edit(root, directory, receipt)
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
+                receipt.update(status="interrupted", error=f"Could not verify recovered work: {error}")
+    # Unavailable progress must not hide pending approvals or change the outcome.
+    try:
+        if child and receipt["status"] in {"running", "interrupted"} and receipt.get("mode") == "edit":
+            item = load(child / "progress.json")
+            if (isinstance(item, dict) and item.get("run_dir", str(child)) == str(child)
+                    and item.get("workspace", str(root)) == str(root)):
+                receipt.update(workers=item.get("workers", []), phase=item.get("status"))
+        elif child and receipt["status"] == "running" and receipt.get("mode") == "research":
+            receipt.update(research_progress(child))
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        pass
     return receipt
 
 
@@ -240,12 +295,14 @@ def main():
         if args.status:
             result = status(root, directory)
         elif args.respond:
-            if status(root, directory)["status"] != "running":
-                raise ValueError("This run is no longer waiting for peer input")
             raw = sys.stdin.buffer.read(256 * 1024 + 1)
             if len(raw) > 256 * 1024:
                 raise ValueError("DSH response exceeds 256 KiB")
-            respond(directory / "interactions", args.respond, json.loads(raw))
+            response = json.loads(raw)
+            with current_run(root, directory) as (_, _, queue):
+                if not queue:
+                    raise ValueError("This run is no longer waiting for peer input")
+                respond(queue, args.respond, response)
             result = {"status": "submitted", "request_id": args.respond}
         else:
             directory.mkdir(mode=0o700, parents=True, exist_ok=False)

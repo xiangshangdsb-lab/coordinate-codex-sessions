@@ -115,3 +115,110 @@ class DevelopmentEfficiency(unittest.TestCase):
         develop.write_json(self.run / "result.json", [])
         for flags in ([], ["--compact"]):
             self.assertEqual(self.invoke("--status", *flags, expected=1)["status"], "failed")
+
+    def test_live_batch_names_the_task_under_review_without_exposing_replies(self):
+        self.rpc.supports_dispatch_events = True
+        def reply(prompts, timeout, schema):
+            review = schema is develop.REVIEW
+            replies = self.verdicts if review else self.proposals
+            self.rpc.dispatch_event("b", "verified", replies["b"])
+            brief = self.invoke("--status", "--compact")
+            self.assertEqual(brief["dispatch"], {
+                "stage": "review" if review else "author", "received": 1, "total": 3,
+                "waiting_for": ["b", "c"] if review else ["a", "c"]})
+            self.assertNotIn("approved_count", brief)
+            self.assertNotIn("Checked", json.dumps(brief))
+            return replies
+        self.rpc.run_turns.side_effect = reply
+        self.invoke("--plan", "-")
+        self.assertNotIn("dispatch", self.invoke("--status", "--compact"))
+
+    def test_wait_returns_on_input_without_starting_or_responding_to_a_turn(self):
+        from peer_interaction import publish_request
+        self.rpc.run_turns.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.invoke("--plan", "-")
+        def ask(seconds):
+            publish_request(self.run / "interactions", {"method": "item/tool/requestUserInput",
+                            "params": {"questions": [{"id": "pick", "question": "Which branch?"}]}})
+        with patch.object(develop.time, "sleep", side_effect=ask) as pause:
+            brief = self.invoke("--status", "--compact", "--wait", "30")
+            self.assertEqual(brief["requests"], self.invoke("--status", "--wait", "30")["requests"])
+            pause.assert_called_once()
+        self.assertEqual(len(brief["requests"]), 1)
+        self.assertEqual(self.rpc.run_turns.call_count, 1)
+
+    def test_wait_stops_at_deadline_or_when_final_receipt_appears(self):
+        self.rpc.run_turns.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.invoke("--plan", "-")
+        with patch.object(develop.time, "monotonic", side_effect=[0, 0, 1]), \
+                patch.object(develop.time, "sleep") as pause:
+            self.assertEqual(self.invoke("--status", "--wait", "1")["status"], "working")
+            pause.assert_called_once()
+        final = dict(status="failed", workspace=str(self.root), error="interrupted")
+        def finish(seconds):
+            develop.write_json(self.run / "result.json", final)
+        with patch.object(develop.time, "sleep", side_effect=finish) as pause:
+            self.assertEqual(self.invoke("--status", "--wait", "30", expected=1), final)
+            self.assertEqual(self.invoke("--status", "--wait", "30", expected=1), final)
+            pause.assert_called_once()
+
+    def test_invalid_wait_never_starts_a_wave_or_waits_across_workspaces(self):
+        for args in (["--plan", "-", "--wait", "1"], ["--status", "--wait", "301"],
+                     ["--status", "--wait", "-1"]):
+            self.assertIn("--wait", self.invoke(*args, expected=1)["error"])
+        self.assertFalse(self.run.exists())
+        self.run.mkdir()
+        develop.write_json(self.run / "progress.json", {"status": "working", "workspace": "elsewhere"})
+        with patch.object(develop.time, "sleep") as pause:
+            self.assertIn("workspace", self.invoke("--status", "--wait", "30", expected=1)["error"])
+            pause.assert_not_called()
+
+    def test_verified_answers_do_not_rewrite_unchanged_checkpoint_at_batch_end(self):
+        import develop_checkpoint
+        checkpoint = develop_checkpoint.Checkpoint(self.base, {})
+        self.rpc.supports_dispatch_events = True
+        def verified(prompts, timeout, schema):
+            for key in prompts:
+                self.rpc.dispatch_event(key, "verified", self.proposals[key])
+            return self.proposals
+        self.rpc.run_turns.side_effect = verified
+        with patch.object(checkpoint, "_save", wraps=checkpoint._save) as save:
+            self.assertEqual(checkpoint.run(self.rpc, dict.fromkeys("abc", "task"), 30,
+                                           develop.PROPOSAL), self.proposals)
+            self.assertEqual(save.call_count, 4)  # Register batch, then persist each verified reply.
+        data = develop.load(self.base / "dispatch.json")["data"]
+        self.assertEqual(data["batches"][0]["answers"], self.proposals)
+
+    def test_wait_can_start_before_the_first_progress_receipt(self):
+        self.run.mkdir()
+        receipt = dict(status="working", workspace=str(self.root))
+        def started(seconds):
+            develop.write_json(self.run / "progress.json", receipt)
+        with patch.object(develop.time, "monotonic", side_effect=[0, 0, 1]), \
+                patch.object(develop.time, "sleep", side_effect=started) as pause:
+            self.assertEqual(self.invoke("--status", "--wait", "1")["status"], "working")
+            pause.assert_called_once()
+
+    def test_optional_progress_never_hides_pending_input_or_guesses_legacy_roles(self):
+        import develop_checkpoint
+        from peer_interaction import publish_request
+        self.rpc.run_turns.side_effect = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.invoke("--plan", "-")
+        publish_request(self.run / "interactions", {"method": "item/tool/requestUserInput",
+                        "params": {"questions": [{"id": "pick", "question": "Which branch?"}]}})
+        path = self.run / "dispatch.json"
+        record = develop.load(path)
+        record["data"]["batches"][0].pop("stage")
+        develop.write_json(path, record)
+        status = self.invoke("--status", "--compact")
+        self.assertIn("dispatch_error", status)
+        self.assertEqual(len(status["requests"]), 1)
+        record["sha256"] = develop_checkpoint._digest(record["data"])
+        develop.write_json(path, record)
+        legacy = self.invoke("--status", "--compact")
+        self.assertNotIn("dispatch", legacy)
+        self.assertNotIn("dispatch_error", legacy)
+        self.assertEqual(status["requests"], legacy["requests"])

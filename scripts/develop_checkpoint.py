@@ -33,6 +33,38 @@ def load_context(directory):
     return _read(directory)['context']
 
 
+def dispatch_status(directory, workspace, workers):
+    """Summarize the last persisted batch without returning peer IDs or drafts."""
+    data = _read(directory)
+    context = data['context']
+    if context.get('workspace') != workspace or context.get('workers') != workers:
+        raise ValueError('Dispatch checkpoint does not match this run')
+    if not data['batches']:
+        return None
+    batch = data['batches'][-1]
+    if not isinstance(batch, dict):
+        raise ValueError('Invalid dispatch batch')
+    stage = batch.get('stage')
+    if stage not in ('author', 'review'):
+        return None  # An older checkpoint cannot reliably identify the assignment.
+    field = 'reviewer_thread_id' if stage == 'review' else 'thread_id'
+    roots = {row[field]: row['task'] for row in workers}
+    active = set(batch['markers'])
+    answers, failed = batch['answers'], batch['failed']
+    if (not active <= roots.keys() or not isinstance(answers, dict) or not isinstance(failed, dict)
+            or not answers.keys() <= active or not failed.keys() <= active):
+        raise ValueError('Invalid dispatch participants')
+    summary = {'stage': stage, 'total': len(active),
+               'received': sum(bool(text) for text in answers.values()),
+               'waiting_for': [task for root, task in roots.items()
+                               if root in active and root not in answers and root not in failed]}
+    if failed:
+        summary['failed'] = len(failed)
+    if len(answers) > summary['received']:
+        summary['empty'] = len(answers) - summary['received']
+    return summary
+
+
 def _marker():
     return '[codex-team dispatch ' + secrets.token_hex(24) + ']'
 
@@ -58,7 +90,7 @@ class Checkpoint:
         auto.write_json(self.path, {'sha256': _digest(self.data), 'data': self.data},
                         ensure_ascii=True)
 
-    def run(self, rpc, prompts, timeout, schema):
+    def run(self, rpc, prompts, timeout, schema, *, stage=None):
         deadline = time.monotonic() + timeout
         batches = self.data['batches']
         number = self.index
@@ -78,6 +110,8 @@ class Checkpoint:
             batch = {'signature': signature, 'markers': {root: [_marker()] for root in prompts},
                      'sent': {} if events else dict.fromkeys(prompts),
                      'answers': {}, 'failed': {}, 'errors': []}
+            if stage is not None:
+                batch['stage'] = stage
             batches.append(batch)
             self._save()
 
@@ -195,9 +229,11 @@ class Checkpoint:
                 raise
             # A normal return is a finished batch. Older transports omit
             # completed peers without a final instead of raising MissingPeerAnswers.
-            for root in pending:
-                answers[root] = result.get(root)
-            self._save()
+            # Verified events may have already persisted every final answer.
+            completed = {root: result.get(root) for root in pending}
+            if any(root not in answers or answers[root] != value for root, value in completed.items()):
+                answers.update(completed)
+                self._save()
 
         result = replies()
         if len(result) != len(prompts):

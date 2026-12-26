@@ -58,6 +58,7 @@ class _PendingCheck:
 
 
 _ROLLOUT_PATH_POLL = 0.15
+_ROLLOUT_CONTEXT_POLL = 0.05
 _REQUEST_TIMEOUT = 45
 _MCP_PREFLIGHT_TIMEOUT = 90
 _STARTUP_TIMEOUT = 90
@@ -462,7 +463,7 @@ class PeerRPC:
         self._send({"id": self.request_id, "method": method, "params": params}, deadline=deadline)
         return self.request_id
 
-    def _receive(self, deadline, operation="Codex RPC", *, poll=False):
+    def _receive(self, deadline, operation="Codex RPC", *, poll=False, wake_at=None):
         if self.stream_closed:
             raise PeerRPCError(f"{operation}: the Codex app-server closed its protocol stream")
         try:
@@ -473,6 +474,8 @@ class PeerRPC:
                     wait = min(remaining, 0.05) if poll else (
                         min(remaining, 0.2) if self.pending_interactions else remaining
                     )
+                    if wake_at is not None:
+                        wait = min(wait, max(0.0, wake_at - time.monotonic()))
                     message = self.messages.get(timeout=wait)
                     break
                 except Empty:
@@ -487,6 +490,13 @@ class PeerRPC:
             raise PeerRPCError(f"{operation}: the Codex app-server closed its protocol stream")
         method = message.get("method")
         if "id" in message:
+            if method and message["id"] in self.pending_interactions:
+                # Only retransmissions of the same in-flight request share a ticket.
+                # JSON comparison distinguishes true from 1 even inside nested grants.
+                _, original = self.pending_interactions[message["id"]]
+                if json.dumps(original, sort_keys=True) != json.dumps(message, sort_keys=True):
+                    raise PeerRPCError("Conflicting server requests share a pending interaction ID")
+                return
             if method == "item/tool/call":
                 result = self._bounded_io(lambda: self._tool_response(message["params"]),
                                           deadline, "Reading the peer workspace")
@@ -926,7 +936,11 @@ class PeerRPC:
                         check.lookup = None
                         path = self.rollout_paths[root] = _rollout_path(result)
                         # A completed turn can precede publication of its rollout path.
-                        check.retry_at = time.monotonic() + _ROLLOUT_PATH_POLL
+                        check.retry_at = 0.0 if path else time.monotonic() + _ROLLOUT_PATH_POLL
+                    # A busy sibling can emit many items before the rollout is flushed.
+                    # On disconnect there is no next poll, so try once more immediately.
+                    if path and not recovering and time.monotonic() < min(check.retry_at, check.cutoff):
+                        continue
                     if path and time.monotonic() < check.cutoff and self._check_rollout_permissions(key, path, check.cutoff):
                         permission_checks[key] = None
                         if self.dispatch_event and not recovering:
@@ -935,6 +949,10 @@ class PeerRPC:
                                 self.dispatch_event(root, "verified", text)
                     elif time.monotonic() >= check.cutoff or recovering:
                         permission_checks[key] = f"Peer {root} turn {turn_id}: effective permissions could not be verified"
+                    elif path:
+                        # Leave a final verification window even under a short deadline.
+                        now = time.monotonic()
+                        check.retry_at = now + min(_ROLLOUT_CONTEXT_POLL, max(0.01, (check.cutoff - now) / 2))
                 except PeerRPCError as error:
                     permission_checks[key] = str(error)
                 if key in permission_checks:
@@ -997,7 +1015,8 @@ class PeerRPC:
                     break
                 operation = "turn/start" if requests else "turn/completed"
                 if pending_checks:
-                    self._receive(deadline, operation, poll=True)
+                    wake_at = min((c.retry_at for c in pending_checks.values() if c.lookup is None), default=None)
+                    self._receive(deadline, operation, poll=True, wake_at=wake_at)
                 else:
                     self._receive(deadline, operation)
             for _ in range(2):
@@ -1106,7 +1125,7 @@ class PeerRPC:
                 if path and self._check_rollout_permissions(key, path, cutoff):
                     return
                 # The completion response can precede a buffered rollout write.
-                interval = 0.05 if path else _ROLLOUT_PATH_POLL
+                interval = _ROLLOUT_CONTEXT_POLL if path else _ROLLOUT_PATH_POLL
                 time.sleep(min(interval, max(0.0, cutoff - time.monotonic())))
             raise ValueError("Codex did not expose the effective permissions for this peer turn")
         except (OSError, ValueError) as exc:

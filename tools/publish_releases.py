@@ -13,17 +13,13 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "精简派工与复核，拦截原样重提",
-     "缩小复核提示中的逐文件哈希范围，完整候选、全部依赖和写回校验保持不变。"
-     "新运行拒绝反复复核已退回且内容完全相同的提案组合，仍可补充证据。"
-     "旧运行继续按原签名恢复。\n\n"
-     "可用 `--status --compact` 跟进进度，待处理请求保留原文。"
-     "调研消除重复的输出结构，辅助文件工具支持按需分页。"),
-    (V2, "精简 DSH 提示并校验模型配置",
-     "派工与复核不再重复发送当前职责。格式错误会返回给相应的原会话纠正。"
-     "模型或思考强度参数放错位置时，在启动工作会话前提示修正。"
-     "保留默认配置、完整回执及事务核验。\n\n"
-     "两版的输入量对照采用离线样例，实际用量取决于项目、模型和工具交互。"),
+    (V1, "看清互审进度，减少重复查询",
+     "用 `--status --compact` 查看准备改动和互审分别收到了几份答复。"
+     "加上 `--wait 30` 可在本地等候输入或结果，最多 30 秒。"
+     "保留旧记录续跑和完整验收回执。减少重复落盘、日志读取和调研复核中的无关路线。"),
+    (V2, "看清调研进度，修正续跑后的确认请求",
+     "调研显示当前阶段和各状态的路线数量。手动续跑时，将确认请求和答复交给正在运行的任务。"
+     "同一待处理请求重发时保留一次。精简项目指令和调研复核提示，保留项目测试与回执核验。"),
 ]
 
 
@@ -55,7 +51,7 @@ def packages():
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#派工与复核效率)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#进度与续跑)\n")
         yield tag, path, title, notes, digest
 
 
