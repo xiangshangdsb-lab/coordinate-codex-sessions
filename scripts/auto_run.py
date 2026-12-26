@@ -489,7 +489,8 @@ class Run:
 
     def dispatch_history(self, conn, task, stage):
         return conn.execute(
-            "SELECT * FROM dispatches WHERE task_id = ? AND attempt = ? AND stage = ? ORDER BY id",
+            "SELECT id, state, inputs, error FROM dispatches "
+            "WHERE task_id = ? AND attempt = ? AND stage = ? ORDER BY id",
             (task["id"], task["attempt"], stage),
         ).fetchall()
 
@@ -510,7 +511,9 @@ class Run:
 
     def revision_context(self, conn, task):
         previous = conn.execute(
-            "SELECT stage, output FROM dispatches WHERE task_id = ? AND state = 'applied' ORDER BY id DESC",
+            "SELECT stage, output FROM dispatches WHERE id IN ("
+            "SELECT max(id) FROM dispatches WHERE task_id = ? AND state = 'applied' GROUP BY stage"
+            ") ORDER BY id DESC",
             (task["id"],),
         ).fetchall()
         versions = {}
