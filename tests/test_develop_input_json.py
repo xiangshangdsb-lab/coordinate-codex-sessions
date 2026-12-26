@@ -18,7 +18,7 @@ class DevelopmentInputJSON(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.directory = Path(temporary.name)
+        self.directory = Path(temporary.name).resolve()
         self.root = self.directory / "project"
         self.root.mkdir()
         (self.root / "a.txt").write_bytes(b"original")
