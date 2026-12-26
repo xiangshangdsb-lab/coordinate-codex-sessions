@@ -677,7 +677,8 @@ def run(args, root, directory, result):
             if context != saved:
                 raise ValueError("Dispatch workspace identity, file bindings, baseline or profile changed")
         deadline = time.monotonic() + args.timeout
-        with PeerRPC(root, codex=args.codex, worker_profile=profile, deadline=deadline,
+        with PeerRPC(root, codex=args.codex, worker_profile=profile, run_directory=directory,
+                     deadline=deadline,
                      team_members=True, workspace=workspace, inherit_permissions=True, register_v1_roots=True,
                      interaction_dir=directory / "interactions") as rpc:
             try:

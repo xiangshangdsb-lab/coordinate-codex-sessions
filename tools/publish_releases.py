@@ -13,13 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "少发重复汇总，减少无效认领",
-     "规划和汇总重启后继续核对已观察到的原回合，减少历史缺页导致的重复请求。"
-     "任务板跳过不符合指派条件的认领，轮询无需反复载入整段提示。"
-     "最终否决已确定时省去无效补问，保留独立复核和旧检查点回放。"),
-    (V2, "调研恢复与长回执提示",
-     "调研规划和汇总沿用已观察到的回合，大批指定任务减少无效认领，必要的重试仍使用完整原文。"
-     "工具通过 truncated_fields 标明结论、限制、复核意见、文件清单或错误中只显示了预览的字段。"),
+    (V1, "送达不明时保留原请求，按需核对宿主用量",
+     "继承权限的调研与开发请求写出后断线，恢复时按原标记核对回合，证据不足时停止重发。"
+     "可用 COORDINATE_HOST_USAGE=1 选择本地统计。仅计可核对的原始响应，普通宿主可能始终显示未知。"),
+    (V2, "调研送达恢复与可选用量统计",
+     "调研派工、规划和汇总在失联后保留原请求，避免因历史缺页重复执行。开发仍只恢复已复核的写入事务。"
+     "可用 COORDINATE_HOST_USAGE=1 在子运行目录统计可核对的原始响应。覆盖可能不完整，不能据此推算账单。"),
 ]
 
 
@@ -51,7 +50,7 @@ def packages():
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#调研重派与调度开销)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#用量核验与送达恢复)\n")
         yield tag, path, title, notes, digest
 
 

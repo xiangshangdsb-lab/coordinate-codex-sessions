@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import secrets
 import time
 
@@ -69,6 +70,29 @@ def _marker():
     return '[codex-team dispatch ' + secrets.token_hex(24) + ']'
 
 
+def _validate_delivery(batch, prompts):
+    # An invalid "sent" container must never look like proof that no send began.
+    for field in ('markers', 'sent', 'answers', 'failed'):
+        table = batch.get(field)
+        if not isinstance(table, dict) or not table.keys() <= prompts.keys():
+            raise ValueError('Invalid dispatch ' + field)
+    if any(v is not None and (not isinstance(v, str) or not v.strip()) for v in batch['sent'].values()):
+        raise ValueError('Invalid dispatch turn ID')
+    if (not isinstance(batch.get('errors'), list)
+            or any(v is not None and not isinstance(v, str) for v in batch['answers'].values())):
+        raise ValueError('Invalid dispatch replies')
+    seen = set()
+    for root in prompts:
+        markers = batch['markers'].get(root)
+        if not isinstance(markers, list) or len(markers) not in (1, 2):
+            raise ValueError('Invalid dispatch attempts')
+        for marker in markers:
+            if (not isinstance(marker, str) or marker in seen
+                    or not re.fullmatch(r'\[codex-team dispatch [0-9a-f]{48}\]', marker)):
+                raise ValueError('Invalid dispatch marker')
+            seen.add(marker)
+
+
 class Checkpoint:
     def __init__(self, directory, context, *, resume=False):
         self.path = Path(directory) / 'dispatch.json'
@@ -106,8 +130,9 @@ class Checkpoint:
             batch = batches[number]
             if (not self.resume or not isinstance(batch, dict)
                     or batch.get('signature') != signature
-                    or set(batch['markers']) != set(prompts)):
+                    or (stage is not None and batch.get('stage', stage) != stage)):
                 raise ValueError('Dispatch replay mismatch at batch %d' % number)
+            _validate_delivery(batch, prompts)
         else:
             if number != len(batches):
                 raise ValueError('Dispatch batch sequence is incomplete')
@@ -125,15 +150,44 @@ class Checkpoint:
         failed = batch['failed']
         markers = batch['markers']
         sent = batch['sent']
+        previous_event = getattr(rpc, 'dispatch_event', None) if events else None
 
         def dispatch_event(root, stage, value):
+            if rpc.dispatch_event is not dispatch_event:
+                return  # A late callback cannot rewrite a closed batch.
+            if root not in pending:
+                raise PeerRPCError('Unexpected dispatch participant')
             # Absence means no write has been attempted. Null is the ambiguous
             # send/ack window and always requires a marker lookup.
-            if stage == 'verified':
-                answers[root] = value
+            if stage == 'sending':
+                if root in sent:
+                    return
+                sent[root] = None
+            elif stage in ('started', 'verified') and isinstance(value, str) and value.strip():
+                table = answers if stage == 'verified' else sent
+                if table.get(root) == value:
+                    return
+                if table.get(root) is not None:
+                    reason = 'Conflicting dispatch ' + stage
+                    raise PeerRPCError(reason, failed_turns={root: reason})
+                table[root] = value
             else:
-                sent[root] = value if stage == 'started' else None
+                raise PeerRPCError('Invalid dispatch event')
             self._save()
+            if previous_event:
+                previous_event(root, stage, value)
+
+        def merge_answers(result, *, complete):
+            changed = False
+            for root in pending:
+                if root in answers:
+                    # A partial batch result may omit an already verified reply.
+                    if result.get(root) is not None and result[root] != answers[root]:
+                        failed[root] = 'Conflicting verified replies'
+                elif complete or root in result:
+                    answers[root] = result.get(root)
+                    changed = True
+            return changed
 
         def replies():
             return {root: answers[root] for root in prompts if answers.get(root) is not None}
@@ -145,8 +199,7 @@ class Checkpoint:
             return left
 
         def record_error(exc):
-            # Interruptions still fail the current invocation. A later explicit
-            # resume must confirm the original marker and turn before resending.
+            # An interrupted turn can still be looked up on an explicit resume.
             failed.update((root, reason) for root, reason in exc.failed_turns.items()
                           if root not in exc.interrupted_turns)
             for root in exc.unverified_replies:
@@ -161,10 +214,16 @@ class Checkpoint:
 
         pending = [root for root in prompts if root not in answers]
         if replay and pending:
+            # A stopped peer may already have used inherited tools. A legacy
+            # retry with a new, unsent marker still has an earlier attempt.
+            protected = (getattr(rpc, 'team_members', False) is True
+                         or getattr(rpc, 'inherit_permissions', False) is True)
             retry = []
             blocked = []
             for root in pending:
                 if root not in sent:
+                    if protected and len(markers[root]) > 1:
+                        blocked.append(root + ' prior turn has uncertain effects')
                     continue
                 try:
                     turn = rpc.find_turn(root, markers[root][-1], timeout=remaining())
@@ -172,9 +231,19 @@ class Checkpoint:
                     record_error(exc)
                     raise
                 status = turn.get('status') if isinstance(turn, dict) else None
-                if sent[root] and (not isinstance(turn, dict) or turn.get('turn_id') != sent[root]):
+                turn_id = turn.get('turn_id') if isinstance(turn, dict) else None
+                if not isinstance(turn_id, str) or not turn_id.strip():
+                    blocked.append(root + ' historical turn ID unavailable')
+                    continue
+                if sent[root] is not None and turn_id != sent[root]:
                     blocked.append(root + ' historical turn ID mismatch')
                     continue
+                if sent[root] is None:
+                    # History can be the first acknowledgement after a lost RPC.
+                    # Bind this marker to one turn even if it is still running.
+                    sent[root] = turn_id
+                    if status != 'failed' and (status != 'completed' or not isinstance(turn.get('output', ''), str)):
+                        self._save()
                 if status == 'completed':
                     output = turn.get('output', '')
                     if not isinstance(output, str):
@@ -187,7 +256,9 @@ class Checkpoint:
                     self._save()
                 elif (status == 'interrupted' or
                       (status == 'inProgress' and turn.get('live') is False)):
-                    if len(markers[root]) == 1:
+                    if protected:
+                        blocked.append(root + ' stopped turn has uncertain effects')
+                    elif len(markers[root]) == 1:
                         retry.append(root)
                     else:
                         blocked.append(root + ' already retried')
@@ -218,26 +289,22 @@ class Checkpoint:
                     result = rpc.run_turns(outgoing, remaining(), schema)
                 finally:
                     if events:
-                        rpc.dispatch_event = None
+                        rpc.dispatch_event = previous_event
             except MissingPeerAnswers as exc:
-                for root in pending:
-                    answers[root] = exc.replies.get(root)
+                result = exc.replies
                 batch['errors'].append(str(exc))
-                self._save()
-                raise MissingPeerAnswers(str(exc), replies()) from exc
             except PeerRPCError as exc:
-                for root in pending:
-                    if root in exc.completed_replies:
-                        answers[root] = exc.completed_replies[root]
+                merge_answers(exc.completed_replies, complete=False)
                 record_error(exc)
                 raise
             # A normal return is a finished batch. Older transports omit
             # completed peers without a final instead of raising MissingPeerAnswers.
             # Verified events may have already persisted every final answer.
-            completed = {root: result.get(root) for root in pending}
-            if any(root not in answers or answers[root] != value for root, value in completed.items()):
-                answers.update(completed)
+            if merge_answers(result, complete=True) or failed:
                 self._save()
+            if failed:
+                raise PeerRPCError('Conflicting verified replies', failed_turns=dict(failed),
+                                   completed_replies=replies())
 
         result = replies()
         if len(result) != len(prompts):

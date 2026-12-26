@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import math
 import os
@@ -216,8 +217,185 @@ def _observed_turn(path, root, labels):
     return record
 
 
+def _stage_answer(raw, schema, validate):
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("Completed turn has no final answer")
+    data = decode_peer_json(raw)
+    validate_shape(data, schema)
+    return validate(data)
+
+
+def _signature(root, marker, prompt, schema):
+    return sha256(encode([root, marker, prompt, schema]).encode()).hexdigest()
+
+
+def _protected_turn(rpc, root, marker, prompt, schema, validate, remaining, path, *, fresh):
+    """A missing history page never authorizes repeating work with inherited tools."""
+    labels = (marker + "-1", marker + "-2")
+    signature = _signature(root, marker, prompt, schema)
+    record = _observed_turn(path, root, labels)
+    legacy = not fresh and not record
+    if record:
+        if "version" not in record:
+            if record.keys() - {"thread", "marker", "check_correction"}:
+                raise ValueError("Invalid legacy delivery record")
+            legacy = True
+        elif (type(record["version"]) is not int or record["version"] != 2
+              or record.get("signature") != signature
+              or record.get("state") not in ("prepared", "sending", "started", "observed", "answered", "failed", "invalid")
+              or (record["state"] == "prepared" and (record["marker"] != labels[0] or
+                  record.keys() != {"thread", "marker", "version", "signature", "state"}))
+              or ("legacy" in record and record["legacy"] is not True)
+              or (record["state"] == "answered" and not isinstance(record.get("answer_sha256"), str))
+              or ("turn_id" in record and (not isinstance(record["turn_id"], str) or not record["turn_id"].strip()))
+              or (record["state"] in ("started", "observed") and "turn_id" not in record)):
+            raise ValueError("Delivery record does not match this request")
+    legacy = legacy or record.get("legacy") is True
+    index = labels.index(record["marker"]) if record else 0
+    if record.get("state") == "invalid":
+        raise InvalidStageOutput("The saved correction did not pass validation")
+    if record.get("state") == "failed":
+        raise PeerRPCError("Recorded peer turn failed", failed_turns={root: "failed"})
+
+    def save(state, turn_id=None, answer=None):
+        nonlocal record
+        updated = {"version": 2, "thread": root, "marker": labels[index], "signature": signature, "state": state}
+        if turn_id is not None:
+            updated["turn_id"] = turn_id
+        if legacy:
+            updated["legacy"] = True
+        if answer is not None:
+            updated["answer_sha256"] = sha256(encode(answer).encode()).hexdigest()
+        if updated != record:
+            write_json(path, updated)
+            record = updated
+
+    def send(label, correction):
+        def sent(thread, kind, value):
+            if rpc.dispatch_event is not sent:
+                return
+            if thread != root:
+                raise PeerRPCError("Stage delivery thread mismatch")
+            if kind == "started":
+                if not isinstance(value, str) or not value.strip() or record.get("turn_id", value) != value:
+                    raise PeerRPCError("Stage delivery acknowledgement mismatch")
+                if record.get("state") != "answered":
+                    save("started", value)
+            elif kind == "verified" and record.get("turn_id"):
+                # A later transport error can follow an already verified answer.
+                # Pin its digest, never its content or an unverified preview.
+                try:
+                    answer = _stage_answer(value, schema, validate)
+                except (TypeError, ValueError, KeyError):
+                    return
+                if record["state"] == "answered" and sha256(encode(answer).encode()).hexdigest() != record["answer_sha256"]:
+                    raise PeerRPCError("Verified delivery output mismatch")
+                save("answered", record["turn_id"], answer)
+
+        events = getattr(rpc, "supports_dispatch_events", False) is True
+        original = getattr(rpc, "dispatch_event", None) if events else None
+        if original is not None:
+            raise PeerRPCError("Stage delivery observer already installed")
+        budget = remaining()
+        # A crash after this write (even before the pipe write) is ambiguous.
+        save("sending")
+        if events:
+            rpc.dispatch_event = sent
+        try:
+            answers = rpc.run_turns({root: label + "\n" + prompt + "\n" + correction},
+                                    timeout=budget, output_schema=schema)
+        except MissingPeerAnswers as error:
+            answers = error.replies
+        except PeerRPCError as error:
+            if root in error.failed_turns and record["state"] != "answered":
+                save("failed", record.get("turn_id"))
+            raise
+        finally:
+            if events:
+                rpc.dispatch_event = original
+        return answers.get(root)
+
+    def lookup(label):
+        try:
+            return rpc.find_turn(root, label, timeout=remaining())
+        except PeerRPCError as exc:
+            # Do not allow a later page to replace a rejected receipt.
+            if root in exc.failed_turns and record.get("state") != "answered":
+                save("failed", record.get("turn_id"))
+            raise
+
+    # Older hosts did not record the send boundary. They may already have
+    # attempted a correction, even when the first history page is unavailable.
+    recovering = (bool(record) or legacy) and record.get("state") != "prepared"
+    if legacy and index == 0 and record.get("state") != "answered":
+        previous = lookup(labels[1])
+        if previous is not None:
+            index = 1
+        else:
+            previous = lookup(labels[0])
+    elif recovering:
+        previous = lookup(labels[index])
+    else:
+        previous = None
+
+    correction = ""
+    while True:
+        label = labels[index]
+        if recovering:
+            while True:
+                if not previous and record.get("state") == "observed":
+                    time.sleep(min(1, remaining()))
+                    previous = lookup(label)
+                    continue
+                if not previous:
+                    raise PeerRPCError(f"Unknown delivery for {label}. Resume to check history. No resend.")
+                turn_id = previous.get("turn_id")
+                if (not isinstance(turn_id, str) or not turn_id.strip()
+                        or (record.get("marker") == label and record.get("turn_id", turn_id) != turn_id)):
+                    raise PeerRPCError(f"Stage delivery ID mismatch for {label}")
+                status = previous.get("status")
+                if record.get("state") == "answered" and status != "completed":
+                    raise PeerRPCError("Completed delivery cannot be reopened")
+                if status in ("failed", "interrupted"):
+                    save("failed", turn_id)
+                    raise PeerRPCError(f"Peer {root} turn {status}", failed_turns={root: status})
+                if status == "completed":
+                    raw = previous.get("output")
+                    break
+                if status != "inProgress" or previous.get("live") is False:
+                    save("started", turn_id)
+                    raise PeerRPCError(f"Unresolved delivery for {label}. No resend.")
+                save("observed", turn_id)
+                time.sleep(min(1, remaining()))
+                previous = lookup(label)
+        else:
+            raw = send(label, correction)
+            turn_id = record.get("turn_id")
+        try:
+            answer = _stage_answer(raw, schema, validate)
+        except (TypeError, ValueError, KeyError) as error:
+            if record.get("state") == "answered":
+                raise PeerRPCError("Completed delivery output mismatch") from error
+            correction = f"Correct the response against the supplied schema and requirements: {error}"
+            if index == 1:
+                save("invalid", turn_id)
+                raise InvalidStageOutput(correction) from error
+            if legacy:
+                save("started", turn_id)
+                raise PeerRPCError(f"Unknown legacy correction delivery for {label}. No resend.") from error
+            index, recovering = 1, False
+        else:
+            if record.get("state") == "answered" and sha256(encode(answer).encode()).hexdigest() != record["answer_sha256"]:
+                raise PeerRPCError("Completed delivery output mismatch")
+            save("answered", turn_id, answer)
+            return answer
+
+
 def structured_turn(rpc, root, marker, prompt, schema, validate, remaining, lookup_existing=True, *,
-                    skip_initial_lookup=False, observation_path=None):
+                    skip_initial_lookup=False, observation_path=None, protected=False, fresh=False):
+    if (protected or getattr(rpc, "team_members", False) is True
+            or getattr(rpc, "inherit_permissions", False) is True) and observation_path is not None:
+        return _protected_turn(rpc, root, marker, prompt, schema, validate, remaining, observation_path, fresh=fresh)
     correction = ""
     labels = (marker + "-1", marker + "-2")
     observed = _observed_turn(observation_path, root, labels)
@@ -266,11 +444,7 @@ def structured_turn(rpc, root, marker, prompt, schema, validate, remaining, look
                 outputs = error.replies
             raw = outputs.get(root)
         try:
-            if not isinstance(raw, str) or not raw.strip():
-                raise ValueError("Completed turn has no final answer")
-            data = decode_peer_json(raw)
-            validate_shape(data, schema)
-            return validate(data)
+            return _stage_answer(raw, schema, validate)
         except (TypeError, ValueError, KeyError) as error:
             correction = f"Correct the response against the supplied schema and requirements: {error}"
     raise InvalidStageOutput(correction)
@@ -299,11 +473,18 @@ def create_plan(rpc, request, directory, remaining, *, name_root=False):
     from peer_rpc import NoRolloutError
     peer_path = directory / "planner.json"
     observation_path = directory / "planner-turn.json"
+    protected = (request.get("team_members") is True or getattr(rpc, "team_members", False) is True
+                 or getattr(rpc, "inherit_permissions", False) is True)
     planner = None
     if peer_path.is_file():
         try:
-            planner = rpc.resume_root(load(peer_path)["thread"])
+            original = load(peer_path)["thread"]
+            planner = rpc.resume_root(original)
+            if protected and (not planner or planner != original):
+                raise PeerRPCError("Planner delivery thread mismatch")
         except NoRolloutError:
+            if protected:
+                raise
             pass  # The service did not persist this planner before its first turn.
     recovered = bool(planner)
     if not planner:
@@ -316,7 +497,7 @@ def create_plan(rpc, request, directory, remaining, *, name_root=False):
         planner = rpc.start_root(**root_options)
         write_json(peer_path, {"thread": planner})
     return structured_turn(rpc, planner, "plan-" + directory.name, prompt, PLAN_SCHEMA, validate, remaining, recovered,
-                           observation_path=observation_path)
+                           observation_path=observation_path, protected=protected, fresh=not recovered)
 
 
 SUMMARY_SCHEMA = {
@@ -328,13 +509,11 @@ SUMMARY_SCHEMA = {
     "required": ["conclusion", "basis", "limits"]}
 
 
-def synthesize(rpc, plan, result, directory, remaining, *, first_summary=False):
+def synthesize(rpc, plan, result, directory, remaining, *, first_summary=False, protected=False, new_stage=False):
     marker = "coordination-summary-" + directory.name
     if result.get("synthesis_retry"):
         marker += "-retry"
     lead = next(p["thread_id"] for p in result["peers"] if p["alias"] == plan["peers"][0]["alias"])
-    if lead not in rpc.roots:
-        rpc.resume_root(lead, **({"profile": plan["peers"][0]["profile"]} if "profile" in plan["peers"][0] else {}))
     rows = []
     for route in result["routes"]:
         submission = route.get("submission") or {}
@@ -364,8 +543,18 @@ def synthesize(rpc, plan, result, directory, remaining, *, first_summary=False):
             raise ValueError("The summary must cite every reviewed route using its recorded ID")
         return data
     observation_path = directory / ("summary-retry-turn.json" if result.get("synthesis_retry") else "summary-turn.json")
+    if lead not in rpc.roots:
+        guarded = protected or getattr(rpc, "team_members", False) is True or getattr(rpc, "inherit_permissions", False) is True
+        if guarded and (first_summary or new_stage) and not observation_path.exists():
+            # A preflight failure has not crossed the turn/start boundary.
+            write_json(observation_path, {"version": 2, "thread": lead, "marker": marker + "-1",
+                                         "signature": _signature(lead, marker, prompt, SUMMARY_SCHEMA), "state": "prepared"})
+        resumed = rpc.resume_root(lead, **({"profile": plan["peers"][0]["profile"]} if "profile" in plan["peers"][0] else {}))
+        if guarded and resumed != lead:
+            raise PeerRPCError("Summary delivery thread mismatch")
     return structured_turn(rpc, lead, marker, prompt, SUMMARY_SCHEMA, validate, remaining,
-                           skip_initial_lookup=first_summary, observation_path=observation_path)
+                           skip_initial_lookup=first_summary, observation_path=observation_path,
+                           protected=protected, fresh=first_summary or new_stage)
 
 
 def report(result):
@@ -504,7 +693,7 @@ def save_result(directory, result):
 
 
 def execute(request, directory, paths, deadline, remaining, *, interaction_dir=None, retry_synthesis=False,
-            prior_peers=(), new_run=False):
+            prior_peers=(), new_run=False, fresh_synthesis=False):
     from peer_rpc import PeerRPC, PeerRPCError
     from auto_run import run
     # Runs recorded before the opt-in used the isolated transport.
@@ -516,7 +705,8 @@ def execute(request, directory, paths, deadline, remaining, *, interaction_dir=N
     for attempt in (1, 2):
         result = None
         try:
-            transport = PeerRPC(Path(request["cwd"]), worker_profile=request.get("worker_profile"),
+            transport = PeerRPC(Path(request["cwd"]), run_directory=directory,
+                                worker_profile=request.get("worker_profile"),
                                 team_members=team_members, team_presets=research_presets(request),
                                 register_v1_roots=(team_members and request.get("v1_profiles") is True
                                                    and request.get("host_mode") is None),
@@ -554,13 +744,15 @@ def execute(request, directory, paths, deadline, remaining, *, interaction_dir=N
                 if result["status"] == "completed":
                     # The routes are already accepted. A stopped or malformed
                     # summary must not hide this evidence or claim completion.
+                    new_stage, fresh_synthesis = fresh_synthesis, False
                     result["synthesis_retry"] = retry_synthesis
                     save_result(directory, {**result, "status": "synthesis_pending",
                                             "message": "各路线已通过复核，综合结论尚未完成。"})
                     write_json(directory / "progress.json", {"status": "integrating", **paths})
                     try:
                         result["synthesis"] = synthesize(rpc, plan, result, directory, remaining,
-                                                         first_summary=first_summary)
+                                                         first_summary=first_summary, protected=team_members,
+                                                         new_stage=new_stage)
                     except InvalidStageOutput as error:
                         hint = ("已用完追加的汇总机会。" if retry_synthesis else
                                 "可用 --resume DIR --retry-synthesis 仅重试一次汇总阶段。")
@@ -696,7 +888,8 @@ def main(argv=None, *, team_members=False, interaction_dir=None, host_mode=None)
                             raise ValueError("The original plan and finished task board are required for synthesis")
                 write_json(directory / "progress.json", {"status": "starting", **paths})
                 result = execute(request, directory, paths, deadline, remaining, interaction_dir=interaction_dir,
-                                 retry_synthesis=retry_synthesis, prior_peers=prior_peers, new_run=args.resume is None)
+                                 retry_synthesis=retry_synthesis, prior_peers=prior_peers, new_run=args.resume is None,
+                                 fresh_synthesis=not resume_synthesis or args.retry_synthesis)
                 save_result(directory, result)
                 summary = {**paths, "status": result["status"], "message": result.get("message", ""),
                            "peers": result.get("peers", []), "historical": False}

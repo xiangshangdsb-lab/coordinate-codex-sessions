@@ -233,7 +233,6 @@ class TeamMemberTransport(unittest.TestCase):
             {"id": 1, "result": self.root},
             {"id": 2, "error": missing},
             {"id": 3, "result": {"turn": {"id": "first"}}},
-            {"id": 4, "error": missing},
             {"method": "turn/completed", "params": {
                 "threadId": child, "turn": {"id": "child", "status": "completed", "items": []},
             }},
@@ -243,6 +242,7 @@ class TeamMemberTransport(unittest.TestCase):
                     {"type": "agentMessage", "phase": "final_answer", "text": "reviewed"},
                 ]},
             }},
+            {"id": 4, "error": missing},
             {"id": 5, "result": {}},
         ]:
             rpc.messages.put(message)
@@ -274,11 +274,11 @@ class TeamMemberTransport(unittest.TestCase):
                     {"id": 1, "result": self.root},
                     {"id": 2, "error": missing},
                     {"id": 3, "result": {"turn": {"id": "first"}}},
-                    {"id": 4, "error": missing},
                     {"method": "turn/completed", "params": {
                         "threadId": self.ident,
                         "turn": {"id": "first", "status": "completed", "items": []},
                     }},
+                    {"id": 4, "error": missing},
                     {"id": 5, "error": missing},
                 ]:
                     rpc.messages.put(message)
