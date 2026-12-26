@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   test:
+    name: ${{ matrix.suite }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     outputs:
@@ -21,6 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        suite: [repository, packages]
     env:
       PYTHONUTF8: "1"
       PYTHONDONTWRITEBYTECODE: "1"
@@ -36,11 +38,14 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - name: Run offline Python tests
+        if: matrix.suite == 'repository'
         id: python_tests
         run: python -B tools/verify_matrix.py run
       - name: Run native integration tests
+        if: matrix.suite == 'repository'
         run: node --test tests/test_dsh_native.cjs tests/test_abort.cjs
       - name: Check installations, upgrades and the isolated DSH ZIP
+        if: matrix.suite == 'packages'
         id: bundled_tests
         run: python -B tools/check_upgrade.py --bundled-tests
 

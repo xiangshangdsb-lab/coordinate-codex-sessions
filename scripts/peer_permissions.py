@@ -10,6 +10,8 @@ from pathlib import Path
 import sqlite3
 from uuid import UUID
 
+from peer_interaction import same_json
+
 
 _MODES = {"danger-full-access": "dangerFullAccess", "read-only": "readOnly",
           "workspace-write": "workspaceWrite", "external-sandbox": "externalSandbox"}
@@ -117,24 +119,37 @@ class PermissionGrant:
         return params
 
     def verify(self, result):
-        sandbox = _sandbox(result.get("sandbox") or result.get("sandboxPolicy") or {})
+        reported = result.get("sandbox")
+        if reported is None:
+            reported = result.get("sandboxPolicy")
+        if not isinstance(reported, dict) or not isinstance(reported.get("type"), str):
+            raise ValueError("Codex did not confirm an effective sandbox object and type")
+        sandbox = _sandbox(reported)
         expected, actual = self.sandbox.get("type"), sandbox.get("type")
         if (expected and expected != actual) or actual not in _MODES.values():
             raise ValueError(f"Expected {expected or 'an effective sandbox'}; Codex reported {actual or 'unknown'}")
         for key, required in self.sandbox.items():
             default = [] if key == "writableRoots" else False
+            if key == "networkAccess" and actual == "externalSandbox":
+                default = "restricted"
             granted = sandbox.get(key, default)
             if key == "writableRoots":
+                if not isinstance(granted, list) or any(not isinstance(path, str) for path in granted):
+                    raise ValueError("Codex did not confirm the requested writableRoots")
                 required = {os.path.normcase(os.path.normpath(path)) for path in required}
                 granted = {os.path.normcase(os.path.normpath(path)) for path in granted}
-            if required != granted:
+                matches = required == granted
+            else:
+                matches = same_json(required, granted)
+            if not matches:
                 raise ValueError(f"Codex did not confirm the requested {key}")
         profile = _profile_id(result.get("activePermissionProfile"))
         if self.profile and profile != self.profile:
             raise ValueError(f"Expected permission profile {self.profile}; Codex reported {profile or 'unknown'}")
-        if result.get("approvalPolicy") != self.approval_policy or result.get("approvalsReviewer") is None:
+        reviewer = result.get("approvalsReviewer")
+        if not same_json(result.get("approvalPolicy"), self.approval_policy) or reviewer is None:
             raise ValueError("Codex did not confirm the coordinator's approval policy and reviewer")
-        if _reviewer(result["approvalsReviewer"]) != self.reviewer:
+        if not isinstance(reviewer, str) or not reviewer or _reviewer(reviewer) != self.reviewer:
             raise ValueError("Codex did not confirm the coordinator's approval reviewer")
 
     def verify_turn(self, path, root, turn_id):

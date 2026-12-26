@@ -6,6 +6,8 @@
 
 发布前在 Windows 和 Ubuntu 分别运行完整测试，再按用例 ID 核对结果。两个系统都跳过某项、清单不一致、证据缺失或有失败时，[发布工作流](../.github/workflows/verify.yml) 会阻止发布。GitHub Actions 中的 **Verify cross-platform test coverage** 会列出只在一个系统通过的用例。
 
+仓库测试与独立 ZIP、安装升级检查按套件分别运行；Windows 和 Ubuntu 各有两组作业，可以并行执行。每组保留 12 分钟上限，避免前一套件耗时挤占后一套件的验证时间。四份结果仍分别核对，全部作业通过且覆盖完整后才能发布。
+
 以下为 v1.6.4 与 v2.2.14 的发布记录。新构建见[更新记录](../CHANGELOG.md)。
 
 | 检查 | Windows | Ubuntu | 合并核验 |

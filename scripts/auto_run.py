@@ -26,6 +26,10 @@ CREATE TABLE IF NOT EXISTS dispatches (
     output TEXT, error TEXT
 );
 CREATE INDEX IF NOT EXISTS dispatch_task ON dispatches(task_id, attempt, stage, id);
+CREATE TABLE IF NOT EXISTS observed_turns (
+    dispatch_id INTEGER NOT NULL REFERENCES dispatches(id), thread_id TEXT NOT NULL,
+    PRIMARY KEY (dispatch_id, thread_id)
+);
 """
 
 MAX_STAGE_TRIES = 2
@@ -212,6 +216,7 @@ class Run:
                 self.peer_titles[alias] = research_title(plan["cwd"], f"{role} {alias}", detail or plan["goal"])
         self.fingerprint = hashlib.sha256(encode(plan).encode("utf-8")).hexdigest()
         self.running_since = {}
+        self.observed_turns = set()
         self._work_reports = {}
 
     def remaining(self):
@@ -244,6 +249,11 @@ class Run:
                     raise AutoRunError("That state directory contains an existing manual task board")
                 board.init(conn, SimpleNamespace(goal=self.plan["goal"], acceptance=self.plan["acceptance"], lead=self.aliases[0]))
                 conn.execute("INSERT INTO automation VALUES (1, ?)", (self.fingerprint,))
+            self.observed_turns = {tuple(row) for row in conn.execute(
+                "SELECT o.dispatch_id, o.thread_id FROM observed_turns o "
+                "JOIN dispatches d ON d.id = o.dispatch_id "
+                "JOIN participants p ON p.alias = d.actor AND p.thread_id = o.thread_id WHERE d.state = 'sent'"
+            )}
 
     def ensure_peers(self):
         with transaction(self.db, write=False) as conn:
@@ -283,7 +293,11 @@ class Run:
         evidence = conn.execute(
             "SELECT 1 FROM events WHERE actor = ? AND kind IN ('submit','review','late_handoff_review')", (alias,),
         ).fetchone()
-        if work or evidence or replacements >= MAX_ROOT_REPLACEMENTS:
+        observed = conn.execute(
+            "SELECT 1 FROM observed_turns o JOIN dispatches d ON d.id = o.dispatch_id "
+            "WHERE d.actor = ? AND d.state = 'sent' AND o.thread_id = ? LIMIT 1", (alias, old_thread),
+        ).fetchone()
+        if work or evidence or observed or replacements >= MAX_ROOT_REPLACEMENTS:
             raise TransportFault(f"Peer {alias} cannot be replaced without losing established collaboration history")
         if board.participant(conn, alias)["thread_id"] != old_thread:
             raise TransportFault(f"Peer {alias} has already been assigned a different chat")
@@ -799,6 +813,7 @@ class Run:
         return None
 
     def reconcile_turn(self, job, thread):
+        binding = job["id"], thread
         lookup_timeout = min(30, self.remaining())
         first_seen = self.running_since.get(job["id"])
         if first_seen is not None:
@@ -814,8 +829,13 @@ class Run:
                 raise
             self.mark_failed_turn(job, failures[thread])
             self.running_since.pop(job["id"], None)
+            self.observed_turns.discard(binding)
             return "peer_failed"
         if previous is None:
+            if binding in self.observed_turns:
+                # A missing page cannot undo proof that this dispatch reached the host.
+                self.running_since.setdefault(job["id"], time.monotonic())
+                return "running"
             self.running_since.pop(job["id"], None)
             return "missing"
         status = previous.get("status", "").replace("_", "").lower()
@@ -828,11 +848,16 @@ class Run:
         elif status in ("failed", "interrupted"):
             self.mark_failed_turn(job, f"{status}: {previous.get('error') or 'No host diagnostic'}")
             self.running_since.pop(job["id"], None)
+            self.observed_turns.discard(binding)
             return "peer_failed"
         elif status in ("inprogress", "running", "queued", "pending"):
             if previous.get("live") is False:
                 self.apply(job, error="The previous host stopped before this peer turn finished", buffer=True)
             else:
+                if binding not in self.observed_turns:
+                    with transaction(self.db) as conn:
+                        conn.execute("INSERT OR IGNORE INTO observed_turns VALUES (?, ?)", binding)
+                    self.observed_turns.add(binding)
                 if previous.get("live") is True:
                     # Confirmed work may legitimately exceed the unknown-state
                     # grace. It remains bounded by the invocation deadline.
@@ -844,6 +869,7 @@ class Run:
             self.apply(job, error=str(previous.get("error") or f"Peer turn ended with {status or 'unknown status'}"),
                        buffer=True)
         self.running_since.pop(job["id"], None)
+        self.observed_turns.discard(binding)
         return "handled"
 
     def apply_buffered(self, unknown=()):

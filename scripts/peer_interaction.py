@@ -190,12 +190,19 @@ def canceled(method):
     return {"decision": "abort" if method in LEGACY else "cancel"}
 
 
+def _decode_json(data):
+    try:
+        return json.loads(data)
+    except RecursionError as exc:
+        raise ValueError("Peer interaction JSON is nested too deeply") from exc
+
+
 def _read(path):
     with path.open("rb") as stream:
         data = stream.read(MAX_JSON + 1)
     if len(data) > MAX_JSON:
         raise ValueError("Peer interaction exceeds 256 KiB")
-    return json.loads(data)
+    return _decode_json(data)
 
 
 def _publish(path, value):
@@ -290,7 +297,7 @@ def main():
             answer = sys.stdin.buffer.read(MAX_JSON + 1)
             if len(answer) > MAX_JSON:
                 raise ValueError("Peer interaction exceeds 256 KiB")
-            respond(directory, args.respond, json.loads(answer))
+            respond(directory, args.respond, _decode_json(answer))
             result = {"status": "submitted", "request_id": args.respond}
         else:
             result = {"requests": pending_requests(directory)}
