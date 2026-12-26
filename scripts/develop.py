@@ -9,7 +9,7 @@ import sys
 import time
 from uuid import uuid4
 
-from auto import identifier, load, nonempty, run_lock, save_peer_evidence, write_json
+from auto import decode_input_json, identifier, load, nonempty, run_lock, save_peer_evidence, write_json
 from auto_run import decode_peer_json, diagnostic_text
 import develop_files as files
 from develop_checkpoint import Checkpoint, dispatch_status, load_context
@@ -640,7 +640,7 @@ def run(args, root, directory, result):
         elif str(args.plan) == "-":
             stream = getattr(sys.stdin, "buffer", sys.stdin)
             data = stream.read()
-            plan = parse_plan(json.loads(data.decode("utf-8-sig") if isinstance(data, bytes) else data))
+            plan = parse_plan(decode_input_json(data.decode("utf-8-sig") if isinstance(data, bytes) else data))
         else:
             plan = parse_plan(load(args.plan))
         if not args.resume:

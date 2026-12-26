@@ -494,7 +494,7 @@ class PeerRPC:
                         return
                     if not self.pending_interactions:
                         raise
-        except (Empty, PeerRPCError) as exc:
+        except Empty as exc:
             raise PeerRPCError(f"{operation}: timed out waiting for the Codex app-server") from exc
         if message is _END_OF_STREAM:
             self.stream_closed = True
@@ -572,8 +572,11 @@ class PeerRPC:
         if self._interaction_owner is None:
             self._interaction_owner = peer_interaction.RequestOwner(self.interaction_dir)
         owner = self._interaction_owner
-        ticket = self._bounded_io(lambda: peer_interaction.publish_request(owner.directory, message, owner=owner),
-                                  deadline, "Forwarding a peer interaction")
+        try:
+            ticket = self._bounded_io(lambda: peer_interaction.publish_request(owner.directory, message, owner=owner),
+                                      deadline, "Forwarding a peer interaction")
+        except (OSError, ValueError) as exc:
+            raise PeerRPCError(f"Forwarding a peer interaction: {exc}") from exc
         self.pending_interactions[request_id] = (ticket, message)
 
     def _reply_to_interactions(self, deadline, *, force=()):
@@ -584,10 +587,13 @@ class PeerRPC:
             # that scheduled this check. Never defer its response past that budget.
             if request_id not in force and now < retry_at < deadline:
                 continue
-            response = self._bounded_io(
-                lambda: peer_interaction.get_response(self.interaction_dir, ticket, message),
-                deadline, "Reading a coordinator response",
-            )
+            try:
+                response = self._bounded_io(
+                    lambda: peer_interaction.get_response(self.interaction_dir, ticket, message),
+                    deadline, "Reading a coordinator response",
+                )
+            except (OSError, ValueError) as exc:
+                raise PeerRPCError(f"Reading a coordinator response: {exc}") from exc
             if response is not None:
                 self._send({"id": request_id, "result": response}, deadline=deadline)
                 self._retire_interaction(request_id, deadline)
