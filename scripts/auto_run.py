@@ -191,6 +191,9 @@ class Run:
         self.db = self.state_dir / "board.sqlite3"
         self.rpc = rpc
         self.team_members = getattr(rpc, "team_members", False) is True
+        self.protected = self.team_members or getattr(rpc, "inherit_permissions", False) is True
+        self.deliveries = {}
+        self.verified = {}
         self.started = time.monotonic()
         self.deadline = self.started + timeout_seconds
         self.max_rounds = max_rounds
@@ -255,6 +258,25 @@ class Run:
                 "JOIN dispatches d ON d.id = o.dispatch_id "
                 "JOIN participants p ON p.alias = d.actor AND p.thread_id = o.thread_id WHERE d.state = 'sent'"
             )}
+            # Keep the original tables readable by older tools. A pre-upgrade
+            # 'sent' row can be ambiguous even when no receipt exists.
+            if self.protected or conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch_delivery'").fetchone():
+                self.protected = True
+                conn.execute("CREATE TABLE IF NOT EXISTS dispatch_delivery ("
+                             "dispatch_id INTEGER PRIMARY KEY REFERENCES dispatches(id), "
+                             "thread_id TEXT NOT NULL, turn_id TEXT, answer_sha256 BLOB)")
+                sent = conn.execute(
+                    "SELECT d.id, p.thread_id, r.thread_id, r.turn_id, r.answer_sha256 FROM dispatches d "
+                    "JOIN participants p ON p.alias=d.actor "
+                    "LEFT JOIN dispatch_delivery r ON r.dispatch_id=d.id WHERE d.state='sent'").fetchall()
+                for job_id, current, saved, turn_id, digest in sent:
+                    if saved is None:
+                        conn.execute("INSERT INTO dispatch_delivery(dispatch_id, thread_id) VALUES (?, ?)", (job_id, current))
+                        saved = current
+                    self.deliveries[job_id] = (saved, turn_id)
+                    if digest is not None:
+                        self.verified[job_id] = digest
 
     def ensure_peers(self):
         with transaction(self.db, write=False) as conn:
@@ -287,6 +309,9 @@ class Run:
             raise TransportFault(str(exc)) from exc
 
     def require_virgin_peer(self, conn, alias, old_thread):
+        if self.protected and conn.execute(
+                "SELECT 1 FROM dispatches WHERE actor = ? AND state = 'sent'", (alias,)).fetchone():
+            raise TransportFault(f"Peer {alias} cannot be replaced while delivery is unconfirmed")
         replacements = conn.execute(
             "SELECT count(*) FROM events WHERE actor = ? AND kind = 'peer_replaced_no_rollout'", (alias,),
         ).fetchone()[0]
@@ -336,6 +361,82 @@ class Run:
 
     def marker(self, dispatch_id):
         return f"Codex group dispatch {self.fingerprint[:16]}-{dispatch_id}"
+
+    @staticmethod
+    def begin_delivery(conn, job, thread):
+        # Commit just before each write. An interrupted batch can still contain
+        # untouched 'ready' siblings. Never infer non-delivery from silence.
+        changed = conn.execute(
+            "UPDATE dispatches SET state='sent', sends=1 WHERE id=? AND state='ready' AND sends=0 "
+            "AND actor=? AND (SELECT thread_id FROM participants WHERE alias=dispatches.actor)=?",
+            (job["id"], job["actor"], thread))
+        if changed.rowcount != 1:
+            raise TransportFault("Dispatch changed or delivery already attempted")
+        conn.execute("INSERT INTO dispatch_delivery(dispatch_id, thread_id) VALUES (?, ?)", (job["id"], thread))
+
+    def bind_turn(self, dispatch_id, thread, turn_id):
+        if not isinstance(turn_id, str) or not turn_id.strip():
+            raise TransportFault("Missing turn ID for a protected dispatch")
+        saved = self.deliveries.get(dispatch_id)
+        if saved == (thread, turn_id):
+            return
+        if saved != (thread, None):
+            raise TransportFault("Dispatch acknowledgment does not match this thread and turn")
+        with transaction(self.db) as conn:
+            changed = conn.execute(
+                "UPDATE dispatch_delivery SET turn_id=? WHERE dispatch_id=? AND thread_id=? AND turn_id IS NULL",
+                (turn_id, dispatch_id, thread))
+            if changed.rowcount != 1:
+                raise TransportFault("Dispatch acknowledgment changed before recovery")
+        self.deliveries[dispatch_id] = (thread, turn_id)
+
+    @staticmethod
+    def reply_digest(output):
+        if not isinstance(output, str) or not output.strip():
+            raise TransportFault("Missing verified reply for this dispatch")
+        return hashlib.sha256(output.encode("utf-8", "surrogatepass")).digest()
+
+    def pin_verified(self, dispatch_id, thread, output):
+        # Permission verification can precede a disconnect or native settlement.
+        # Remember the evidence without treating the dispatch as settled.
+        root, turn_id = self.deliveries.get(dispatch_id, (None, None))
+        if root != thread or not turn_id:
+            raise TransportFault("Verified reply has no matching acknowledgement")
+        digest = self.reply_digest(output)
+        if self.verified.get(dispatch_id) == digest:
+            return
+        with transaction(self.db) as conn:
+            changed = conn.execute(
+                "UPDATE dispatch_delivery SET answer_sha256=? WHERE dispatch_id=? "
+                "AND thread_id=? AND turn_id=? AND answer_sha256 IS NULL",
+                (digest, dispatch_id, thread, turn_id))
+            if changed.rowcount != 1:
+                raise TransportFault("Verified reply changed for this dispatch")
+        self.verified[dispatch_id] = digest
+
+    @contextmanager
+    def delivery_events(self, launches):
+        previous = getattr(self.rpc, "dispatch_event", None)
+
+        def record(thread, event, value):
+            if self.rpc.dispatch_event is not record:
+                return
+            if event == "sending":
+                with transaction(self.db) as conn:
+                    self.begin_delivery(conn, launches[thread], thread)
+                self.deliveries[launches[thread]["id"]] = (thread, None)
+            elif event == "started":
+                self.bind_turn(launches[thread]["id"], thread, value)
+            elif event == "verified":
+                self.pin_verified(launches[thread]["id"], thread, value)
+            if previous:
+                previous(thread, event, value)
+
+        self.rpc.dispatch_event = record
+        try:
+            yield
+        finally:
+            self.rpc.dispatch_event = previous
 
     @staticmethod
     def submission(value):
@@ -750,6 +851,9 @@ class Run:
                 f"SELECT {DISPATCH_METADATA} FROM dispatches WHERE id = ?", (dispatch["id"],)).fetchone()
             if current["state"] not in ("ready", "sent", "buffered"):
                 return
+            digest = self.verified.get(current["id"])
+            if current["state"] == "sent" and digest is not None and digest != self.reply_digest(output):
+                raise TransportFault("Reply differs from the verified answer for this dispatch")
             if isinstance(output, str):
                 output = output[:160_001]
                 try:
@@ -825,6 +929,9 @@ class Run:
 
     def reconcile_turn(self, job, thread):
         binding = job["id"], thread
+        delivery = self.deliveries.get(job["id"])
+        if delivery and delivery[0] != thread:
+            raise TransportFault("Dispatch belongs to another thread")
         lookup_timeout = min(30, self.remaining())
         first_seen = self.running_since.get(job["id"])
         if first_seen is not None:
@@ -847,9 +954,21 @@ class Run:
                 # A missing page cannot undo proof that this dispatch reached the host.
                 self.running_since.setdefault(job["id"], time.monotonic())
                 return "running"
+            if self.protected:
+                raise TransportFault("Delivery unconfirmed. Resume to check the original turn without resending")
             self.running_since.pop(job["id"], None)
             return "missing"
-        status = previous.get("status", "").replace("_", "").lower()
+        if not isinstance(previous, dict):
+            raise TransportFault("Invalid turn history. Resume to check the original turn")
+        # Pin the first known identity even if this history page is incomplete.
+        if delivery and (delivery[1] or previous.get("turn_id") is not None
+                         or getattr(self.rpc, "supports_dispatch_events", False) is True):
+            self.bind_turn(job["id"], thread, previous.get("turn_id"))
+        if not isinstance(previous.get("status"), str):
+            raise TransportFault("Invalid turn status. Resume to check the original turn")
+        status = previous["status"].replace("_", "").lower()
+        if job["id"] in self.verified and status != "completed":
+            raise TransportFault("Verified dispatch cannot be reopened")
         if status == "completed":
             output = previous.get("output")
             if isinstance(output, str) and output.strip():
@@ -863,6 +982,8 @@ class Run:
             return "peer_failed"
         elif status in ("inprogress", "running", "queued", "pending"):
             if previous.get("live") is False:
+                if self.protected:
+                    raise TransportFault("Stopped peer turn has uncertain effects and cannot be repeated")
                 self.apply(job, error="The previous host stopped before this peer turn finished", buffer=True)
             else:
                 if binding not in self.observed_turns:
@@ -877,6 +998,8 @@ class Run:
                     self.running_since.setdefault(job["id"], time.monotonic())
                 return "running"
         else:
+            if self.protected:
+                raise TransportFault("Unknown delivery status. Resume to check the original turn")
             self.apply(job, error=str(previous.get("error") or f"Peer turn ended with {status or 'unknown status'}"),
                        buffer=True)
         self.running_since.pop(job["id"], None)
@@ -1088,6 +1211,7 @@ class Run:
                     else:
                         self.apply(job, error="No persisted turn found after bounded dispatch retries")
             if launches:
+                tracked = self.protected and getattr(self.rpc, "supports_dispatch_events", False) is True
                 with transaction(self.db) as conn:
                     if board.project(conn)["state"] != "active":
                         return
@@ -1106,8 +1230,16 @@ class Run:
                             launches[thread] = dict(saved)
                     if not launches:
                         continue
-                    conn.executemany("UPDATE dispatches SET state = 'sent', sends = sends + 1 WHERE id = ?",
-                                     ((job["id"],) for job in launches.values()))
+                    if not self.protected:
+                        conn.executemany("UPDATE dispatches SET state = 'sent', sends = sends + 1 WHERE id = ?",
+                                         ((job["id"],) for job in launches.values()))
+                    elif not tracked:
+                        # A transport without per-write callbacks cannot prove
+                        # which members of a failed batch were never submitted.
+                        for thread, job in launches.items():
+                            self.begin_delivery(conn, job, thread)
+                if self.protected and not tracked:
+                    self.deliveries.update((job["id"], (thread, None)) for thread, job in launches.items())
                 buffer_batch = len(launches) > 1
                 try:
                     prompts = {thread: job["prompt"] for thread, job in launches.items()}
@@ -1118,8 +1250,9 @@ class Run:
                             if len(lines) >= 3 and lines[2] == ISOLATED_RESEARCH_SCOPE:
                                 lines[2] = TEAM_RESEARCH_SCOPE
                                 prompts[thread] = "\n".join(lines)
-                    outputs = self.rpc_call("run_turns", prompts,
-                                            timeout=self.batch_timeout(), output_schema=WORK_SCHEMA if stage == "work" else REVIEW_SCHEMA)
+                    with self.delivery_events(launches) if tracked else nullcontext():
+                        outputs = self.rpc_call("run_turns", prompts, timeout=self.batch_timeout(),
+                                                output_schema=WORK_SCHEMA if stage == "work" else REVIEW_SCHEMA)
                 except TransportFault as exc:
                     origin = exc.__cause__
                     if isinstance(origin, MissingPeerAnswers):
@@ -1159,14 +1292,15 @@ class Run:
                                     self.mark_failed_turn(launches[thread], diagnosis)
                             self.apply_buffered(unknown.values())
                             raise PeerTurnFailure(str(exc)) from exc
+                        attempted = [(job, thread) for thread, job in unknown.items()
+                                     if not tracked or job["id"] in self.deliveries]
                         try:
-                            states = self.collect_replies([(job, thread) for thread, job in unknown.items()],
-                                                          retry_missing=False).values()
+                            states = self.collect_replies(attempted, retry_missing=False).values()
                         except TransportFault:
                             raise exc
                         if "peer_failed" in states:
                             raise PeerTurnFailure(self.terminal_turn_error()) from exc
-                        if "missing" in states:
+                        if "missing" in states or len(attempted) != len(unknown):
                             raise exc
                         if "running" in states:
                             return
@@ -1211,9 +1345,9 @@ class Run:
             attempts = {task["id"]: task["attempt"] for task in snapshot["tasks"]}
             revisions = Counter()
             latest, errors = {}, {}
-            discussion, pending = [], []
+            discussion, pending, deliveries = [], [], []
             for job in conn.execute(
-                "SELECT task_id, attempt, stage, actor, state, error, "
+                "SELECT id, task_id, attempt, stage, actor, state, error, "
                 "CASE WHEN state = 'applied' THEN output END AS output FROM dispatches ORDER BY id"
             ):
                 key, stage = job["task_id"], job["stage"]
@@ -1222,6 +1356,12 @@ class Run:
                     errors[key] = job["error"]
                 if job["state"] in ("sent", "buffered"):
                     pending.append(job["actor"])
+                if self.protected and job["state"] == "sent":
+                    thread, turn_id = self.deliveries.get(job["id"], (None, None))
+                    state = "observed" if (job["id"], thread) in self.observed_turns else (
+                        "started" if turn_id else "unknown")
+                    deliveries.append({"request_id": self.marker(job["id"]), "actor": job["actor"],
+                                       "stage": stage, "state": state})
                 if job["state"] != "applied":
                     continue
                 if stage in ("review", "recheck"):
@@ -1257,6 +1397,9 @@ class Run:
             status = "blocked"
             message = "At least one route lacks current approval for its submission or cross-route evidence."
         details = {}
+        if deliveries:
+            details["pending_deliveries"] = deliveries
+            message += ". Pending delivery: " + ", ".join(item["request_id"] for item in deliveries)
         if status == "peer_failed" and pending:
             details["unconfirmed_peers"] = pending
         return {

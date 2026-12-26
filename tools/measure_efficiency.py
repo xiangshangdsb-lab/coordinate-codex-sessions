@@ -107,11 +107,18 @@ def research(folder, traffic, mode, count):
 
     class Peer(Host):
         team_members = True
+        supports_dispatch_events = mode == "undelivered"
+        dispatch_event = None
         waiting = None
         polls = 0
 
         def run_turns(self, prompts, **options):
             traffic.record(prompts, options["output_schema"])
+            # Only the deliberately unsent sibling missed the write boundary.
+            # Earlier runners ignore the hook and must query history instead.
+            if self.dispatch_event:
+                for thread in list(prompts)[:1] if traffic.counts["batches"] == 1 else prompts:
+                    self.dispatch_event(thread, "sending", None)
             if assigned or traffic.counts["batches"] > 1:
                 if mode == "undelivered" and traffic.counts["batches"] == 2:
                     require(prompts == self.waiting, "Retry changed the original request")

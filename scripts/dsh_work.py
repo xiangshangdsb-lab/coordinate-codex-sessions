@@ -467,7 +467,8 @@ def run(args, root, directory, result, *, interaction_dir=None, host_mode=None):
         result.update(status="working", goal=plan["goal"], workspace=str(root))
         write_json(directory / "progress.json", result)
         deadline = time.monotonic() + args.timeout
-        with PeerRPC(root, codex=args.codex, worker_profile=profile, deadline=deadline, workspace=workspace,
+        with PeerRPC(root, codex=args.codex, worker_profile=profile, run_directory=directory,
+                     deadline=deadline, workspace=workspace,
                      team_members=True, team_presets=PRESETS, inherit_permissions=True, host_mode=host_mode,
                      interaction_dir=interaction_dir or directory / "interactions", register_v1_roots=False) as rpc:
             updated = collaborate(rpc, plan, before, directory, deadline, result, workspace=workspace,

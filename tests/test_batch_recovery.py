@@ -114,12 +114,12 @@ class Transport(unittest.TestCase):
                 {"id": 1, "result": root},
                 {"id": 2, "error": name_failure},
                 {"id": 3, "result": {"turn": {"id": "t"}}},
-                {"id": 4, "error": name_failure},
-                {"id": 5, "error": name_failure},
                 {"method": "turn/completed", "params": {"threadId": ident, "turn": {
                     "id": "t", "status": "completed",
                     "items": [{"type": "agentMessage", "text": "business output"}],
                 }}},
+                {"id": 4, "error": name_failure},
+                {"id": 5, "error": name_failure},
             ):
                 rpc.messages.put(entry)
             with patch.object(rpc, "_send"):
