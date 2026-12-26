@@ -13,14 +13,14 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "减少状态查询和等待确认的重复读取",
-     "任务板批量读取状态，报告保留复核证据并省去未使用的事件历史。"
-     "密集进度消息不再反复读取同一确认请求；新请求及较短时限仍及时处理。"
-     "同时包含上一轮按需读取其他独立任务长改动的优化。"),
-    (V2, "精简复核输入，限制输出积压",
-     "复核说明只附当前编辑任务涉及的文件摘要，整批批准和写回仍验证全部冻结文件。"
-     "等待确认和状态查询减少重复读取，无界面验收按消费进度读取输出，避免整份日志积压。"
-     "同时包含上一轮互审、调研和插件注册优化。"),
+    (V1, "减少分页内存，保留仍在运行的调研任务",
+     "读取文件小片段时按块解码，保留整份文件的编码和摘要校验。"
+     "恢复后明确仍在运行的调研任务沿用整轮时限，不再套用未知状态的 20 秒保护。"
+     "继续使用原模型设置、独立复核及完整写回校验。"),
+    (V2, "找回中断后的失败原因，减少读取内存",
+     "桥接退出后可核实并找回子任务已保存的失败原因与复核证据，活动中的续跑仍优先。"
+     "共用文件分页读取减少整份 Unicode 文本分配，调研恢复继续等待已确认存活的原任务。"
+     "状态修复不会重新派工或修改项目文件。"),
 ]
 
 
@@ -52,7 +52,7 @@ def packages():
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#运行开销与复核输入)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#长任务恢复与文件读取)\n")
         yield tag, path, title, notes, digest
 
 

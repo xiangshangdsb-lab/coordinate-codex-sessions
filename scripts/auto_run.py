@@ -829,7 +829,12 @@ class Run:
             if previous.get("live") is False:
                 self.apply(job, error="The previous host stopped before this peer turn finished", buffer=True)
             else:
-                self.running_since.setdefault(job["id"], time.monotonic())
+                if previous.get("live") is True:
+                    # Confirmed work may legitimately exceed the unknown-state
+                    # grace. It remains bounded by the invocation deadline.
+                    self.running_since.pop(job["id"], None)
+                else:
+                    self.running_since.setdefault(job["id"], time.monotonic())
                 return "running"
         else:
             self.apply(job, error=str(previous.get("error") or f"Peer turn ended with {status or 'unknown status'}"),

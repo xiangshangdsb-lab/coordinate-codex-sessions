@@ -1,6 +1,7 @@
 """Bounded, read-only access to ordinary text files in one designated workspace."""
 
 from contextlib import ExitStack, contextmanager
+import codecs
 import ctypes
 import errno
 from hashlib import sha256
@@ -313,6 +314,28 @@ SPEC = [
 ]
 
 
+def _text_page(data, offset, limit):
+    encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    decoder = codecs.getincrementaldecoder(encoding)()
+    parts, total, binary = [], 0, False
+    chunk_size = 64 * 1024
+    try:
+        for start in range(0, max(1, len(data)), chunk_size):
+            text = decoder.decode(data[start:start + chunk_size], final=start + chunk_size >= len(data))
+            # Decode every byte, even after the requested page, so invalid or
+            # binary tails cannot make a partial file appear to be valid text.
+            binary |= "\0" in text
+            left, right = max(0, offset - total), max(0, offset + limit - total)
+            if left < len(text) and right > left:
+                parts.append(text[left:right])
+            total += len(text)
+    except UnicodeError as error:
+        raise ValueError("File requires a different reader or text encoding") from error
+    if binary:
+        raise ValueError("File contains binary data")
+    return "".join(parts), total
+
+
 def handle(name, arguments, cwd):
     if name not in _PAGE_SIZES or not isinstance(arguments, dict):
         raise ValueError("Unsupported workspace operation")
@@ -354,15 +377,8 @@ def handle(name, arguments, cwd):
             data, _ = directory.read(parts[-1], limit)
         if data is None:
             raise ValueError("Path must be an ordinary text file")
-        encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
-        try:
-            contents = data.decode(encoding)
-        except UnicodeError as error:
-            raise ValueError("File requires a different reader or text encoding") from error
-        if "\0" in contents:
-            raise ValueError("File contains binary data")
-        result["text"] = contents[offset:offset + page_size]
+        result["text"], total = _text_page(data, offset, page_size)
         result["sha256"] = sha256(data).hexdigest()
-        end, total = offset + len(result["text"]), len(contents)
+        end = offset + len(result["text"])
     result["next_offset"] = end if end < total else None
     return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
