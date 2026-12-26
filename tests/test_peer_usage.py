@@ -1,4 +1,5 @@
 """Only literal, attributable host completions may contribute to observed usage."""
+from contextlib import closing
 from itertools import permutations
 import json
 from pathlib import Path
@@ -167,6 +168,200 @@ class UsageTests(unittest.TestCase):
                 self.ledger.bind("thread", "other")
             self.assertEqual(self.ledger.summary()["coverage"], "unavailable")
             self.assertEqual(open_db.call_count, 1)
+
+    def test_replayed_and_foreign_events_do_not_need_a_writer_lock(self):
+        self.ledger.bind("thread", "turn")
+        self.ledger.observe(raw())
+        self.ledger.observe(dict(raw("unknown"), usage=None))
+        self.ledger.observe(raw("conflict"))
+        self.ledger.observe(raw("conflict", cachedInputTokens=1))
+        # Another process owns the reserved writer slot. Reads remain possible.
+        with closing(sqlite3.connect(self.directory / "usage.sqlite3")) as other:
+            other.execute("BEGIN IMMEDIATE")
+            ledger = UsageLedger(self.directory)
+            ledger.bind("thread", "turn")
+            ledger.observe(raw())
+            ledger.observe(dict(raw(), usage=None))
+            ledger.observe(dict(raw("unknown"), usage=None))
+            ledger.observe(raw("conflict"))
+            ledger.observe(raw(turn="foreign"))
+            ledger.expect("thread")
+            ledger.observe(raw(turn="foreign"))
+            ledger.bind("thread", "turn")
+            ledger.expect("thread")
+            ledger.observe(raw("early", turn="new"))
+            self.assertEqual(ledger.summary()["coverage"], "partial")
+        ledger.bind("thread", "new")
+        ledger.observe(raw("late"))
+        report = ledger.summary()
+        self.assertEqual((report["responses"], report["tokens"]["total"], report["conflicts"]), (3, 45, 1))
+
+    def test_reuse_does_not_defer_commit_or_leave_an_open_connection(self):
+        opened = []
+        connect = sqlite3.connect
+
+        def track(*args, **kwargs):
+            opened.append(connect(*args, **kwargs))
+            return opened[-1]
+
+        with self.assertRaisesRegex(RuntimeError, "disconnect"):
+            with self.ledger.session(), patch("peer_usage.sqlite3.connect", side_effect=track):
+                self.ledger.bind("thread", "turn")
+                path = self.directory / "usage.sqlite3"
+                with closing(connect(path)) as reader:
+                    self.assertEqual(reader.execute("SELECT count(*) FROM turns").fetchone()[0], 1)
+                    self.ledger.observe(raw())
+                    self.assertEqual(reader.execute("SELECT count(*) FROM responses").fetchone()[0], 1)
+                    self.ledger.observe(raw(cachedInputTokens=2))
+                    self.assertEqual(reader.execute("SELECT conflict FROM responses").fetchone()[0], 1)
+                    self.assertEqual(len(opened), 1)
+                    for option in ("journal_mode", "synchronous"):
+                        self.assertEqual(opened[0].execute("PRAGMA " + option).fetchone(),
+                                         reader.execute("PRAGMA " + option).fetchone())
+                raise RuntimeError("disconnect")
+        with self.assertRaises(sqlite3.ProgrammingError):
+            opened[0].execute("SELECT 1")
+        self.ledger.observe(raw("late"))
+        self.assertEqual(self.ledger.summary()["responses"], 1)
+
+    def test_only_new_files_use_compact_pages(self):
+        self.ledger.bind("thread", "turn")
+        path = self.directory / "usage.sqlite3"
+        with closing(sqlite3.connect(path)) as db:
+            self.assertLessEqual(db.execute("PRAGMA page_size").fetchone()[0], 2048)
+            db.execute("PRAGMA page_size=4096")
+            db.execute("VACUUM")  # Recreate the original archive layout before resuming.
+        ledger = UsageLedger(self.directory)
+        ledger.observe(raw())
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("PRAGMA page_size").fetchone()[0], 4096)
+        self.assertEqual(ledger.summary()["tokens"]["total"], 15)
+
+    def test_writer_lock_failure_is_bounded_and_committed_receipts_survive(self):
+        self.ledger.bind("thread", "turn")
+        self.ledger.observe(raw())
+        with closing(sqlite3.connect(self.directory / "usage.sqlite3")) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            with self.ledger.session():
+                self.ledger.observe(raw("blocked"))
+                self.assertEqual(self.ledger.summary()["coverage"], "unavailable")
+        restarted = UsageLedger(self.directory)
+        self.assertEqual(restarted.summary()["responses"], 1)
+        restarted.observe(raw("blocked"))
+        self.assertEqual(restarted.summary()["tokens"]["total"], 30)
+
+    def test_observe_rechecks_owner_inside_write_without_another_standalone_lookup(self):
+        self.ledger.bind("thread", "turn")
+        path = self.directory / "usage.sqlite3"
+        connect = sqlite3.connect
+        reads = []
+
+        class InterruptedWriter(sqlite3.Connection):
+            def execute(self, sql, *args):
+                if sql.strip().startswith("SELECT"):
+                    reads.append(sql)
+                if sql == "BEGIN IMMEDIATE":
+                    # Simulate a second process changing the binding after the precheck.
+                    with closing(connect(path)) as other, other:
+                        other.execute("DELETE FROM turns")
+                return super().execute(sql, *args)
+
+        with patch("peer_usage.sqlite3.connect", side_effect=lambda *a, **kw: connect(
+                *a, factory=InterruptedWriter, **kw)):
+            self.ledger.observe(raw())
+        self.assertEqual(usage_summary(self.directory)["coverage"], "unknown")
+        with closing(connect(path)) as check:
+            self.assertEqual(check.execute("SELECT count(*) FROM responses").fetchone()[0], 0)
+        self.assertEqual(len(reads), 1)
+
+    def test_abrupt_exit_and_uncommitted_response_do_not_erase_previous_receipts(self):
+        child = """
+import json, os, sqlite3, sys
+sys.path.insert(0, sys.argv[1])
+from peer_usage import UsageLedger
+class ExitBeforeCommit(sqlite3.Connection):
+    def execute(self, sql, *args):
+        result = super().execute(sql, *args)
+        if sql.strip().startswith("INSERT INTO responses"):
+            os._exit(41)
+        return result
+if sys.argv[3] == "before":
+    connect = sqlite3.connect
+    sqlite3.connect = lambda *a, **kw: connect(*a, **kw, factory=ExitBeforeCommit)
+ledger = UsageLedger(sys.argv[2])
+with ledger.session():
+    ledger.bind("thread", "turn")
+    ledger.observe(json.loads(sys.argv[4]))
+    os._exit(42)
+"""
+        for mode, response, expected in (("after", "first", 42), ("before", "lost", 41)):
+            p = subprocess.run([sys.executable, "-I", "-B", "-c", child, SCRIPTS, self.directory, mode,
+                                json.dumps(raw(response))], capture_output=True, timeout=15)
+            self.assertEqual(p.returncode, expected, p.stderr)
+            self.assertEqual(usage_summary(self.directory)["tokens"]["total"], 15)
+        self.ledger.observe(raw("first"))
+        self.ledger.observe(raw("lost"))
+        self.assertEqual(self.ledger.summary()["tokens"]["total"], 30)
+
+    def test_corrupt_on_restart_is_unavailable_and_keeps_bytes(self):
+        self.ledger.bind("thread", "turn")
+        self.ledger.observe(raw())
+        path = self.directory / "usage.sqlite3"
+        damaged = path.read_bytes()[:16]
+        path.write_bytes(damaged)
+        ledger = UsageLedger(self.directory)
+        with ledger.session():
+            ledger.bind("thread", "new")
+            ledger.observe(raw("other"))
+        self.assertEqual(ledger.summary()["coverage"], "unavailable")
+        self.assertEqual(usage_summary(self.directory)["coverage"], "unavailable")
+        self.assertEqual(path.read_bytes(), damaged)
+
+    def test_replacement_in_batch_does_not_target_a_new_run(self):
+        self.ledger.bind("thread", "turn")
+        path = self.directory / "usage.sqlite3"
+        replacement = self.directory / "replacement"
+        replacement.mkdir()
+        UsageLedger(replacement).bind("thread", "turn")
+        with self.ledger.session():
+            self.ledger.observe(raw())
+            try:
+                (replacement / path.name).replace(path)
+            except PermissionError:
+                # On Windows the open database itself can disallow replacement.
+                self.assertEqual(self.ledger.summary()["responses"], 1)
+            else:
+                self.ledger.observe(raw("must-not-reach-replacement"))
+                self.assertEqual(self.ledger.summary()["coverage"], "unavailable")
+                self.assertEqual(usage_summary(self.directory)["responses"], 0)
+        path.unlink()
+
+    def test_write_failure_rolls_back_binding_and_early_samples_together(self):
+        self.ledger.bind("thread", "prior")
+        self.ledger.expect("thread")
+        self.ledger.observe(raw("early"))
+        connect = sqlite3.connect
+
+        def deny_insert(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_authorizer(lambda op, table, *_: sqlite3.SQLITE_DENY
+                              if op == sqlite3.SQLITE_INSERT and table == "responses" else sqlite3.SQLITE_OK)
+            return db
+
+        with self.ledger.session(), patch("peer_usage.sqlite3.connect", side_effect=deny_insert):
+            self.ledger.bind("thread", "turn")
+        self.assertEqual(self.ledger.summary()["coverage"], "unavailable")
+        report = usage_summary(self.directory)
+        self.assertEqual((report["bound_turns"], report["responses"]), (1, 0))
+        restarted = UsageLedger(self.directory)
+        restarted.observe(raw("early"))
+        self.assertEqual(restarted.summary()["responses"], 0)
+
+    def test_batch_setup_failure_cannot_abort_host_work(self):
+        with patch("peer_usage.Path.absolute", side_effect=OSError("unavailable")):
+            with self.ledger.session():
+                self.ledger.bind("thread", "turn")
+        self.assertEqual(self.ledger.summary()["coverage"], "unavailable")
 
     def test_early_flood_does_not_hide_a_conflicting_duplicate(self):
         self.ledger.expect("thread")

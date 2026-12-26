@@ -272,7 +272,7 @@ class DeliveryRecovery(unittest.TestCase):
         self.assertEqual(self.rows(), [(1, "sent", 1), (2, "ready", 0)])
         with auto_run.transaction(self.root / "board.sqlite3", write=False) as conn:
             self.assertEqual([tuple(row) for row in conn.execute("SELECT * FROM dispatch_delivery")],
-                             [(1, stopped.first, "turn-1", None)])
+                             [(1, stopped.first, "turn-1", None, "started")])
 
     def test_other_turn_cannot_substitute_for_acknowledged_turn(self):
         previous = self.interrupt()

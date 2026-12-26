@@ -5,14 +5,14 @@ thread/tokenUsage/updated stream can cover many turns, include estimates or
 repeat its last increment. Never turn it, arbitrary metadata, or text into usage.
 """
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import sqlite3
 import stat
-from threading import Lock
+from threading import Lock, local
 
 
 _FIELDS = {"inputTokens": "input", "cachedInputTokens": "cached_input",
@@ -60,45 +60,90 @@ def _key(*parts):
     return sha256(b"\0".join(s.encode("ascii") for s in parts)).digest()
 
 
-@contextmanager
-def _database(directory, *, write=False, create=False):
-    path = Path(directory).absolute() / "usage.sqlite3"
-    new = False
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        if not create:
-            yield None
-            return
-        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-        new = True
-    else:
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError("Invalid usage file")
-    mode = "rw" if write else "ro"
-    with closing(sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=0.025)) as db, db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-        if new:
-            db.execute(f"PRAGMA application_id={_APPLICATION}")
-            db.execute("CREATE TABLE turns(id BLOB PRIMARY KEY) WITHOUT ROWID")
-            db.execute("CREATE TABLE responses(id BLOB PRIMARY KEY, owner BLOB NOT NULL, "
-                       "counts TEXT, conflict INTEGER NOT NULL) WITHOUT ROWID")
-        elif db.execute("PRAGMA application_id").fetchone()[0] != _APPLICATION:
-            raise ValueError("Unknown usage file")
-        yield db
+def _check(db):
+    if db.execute("PRAGMA application_id").fetchone()[0] != _APPLICATION:
+        raise ValueError("Unknown usage file")
+
+
+def _writer(db):
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+        _check(db)
+
+
+class _Connection:
+    """Keep at most one handle per active RPC batch, never a transaction."""
+
+    def __init__(self, directory):
+        self.path = Path(directory) / "usage.sqlite3"
+        self.db = self.identity = None
+
+    def close(self):
+        db, self.db = self.db, None
+        if db is not None:
+            db.close()
+
+    def _identity(self):
+        info = self.path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or self.identity and not os.path.samestat(self.identity, info)):
+            raise ValueError("Invalid or replaced usage file")
+        return info
+
+    @contextmanager
+    def transaction(self, *, create=False, readonly=False):
+        if self.identity is None:
+            self.path = self.path.absolute()
+        new = False
+        try:
+            info = self._identity()
+        except FileNotFoundError:
+            if self.identity:
+                raise  # Do not silently recreate a vanished run ledger.
+            if not create:
+                yield None
+                return
+            os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            info = self._identity()
+            new = True
+        if self.identity and (info.st_size != self.identity.st_size
+                              or info.st_mtime_ns != self.identity.st_mtime_ns
+                              or info.st_ctime_ns != self.identity.st_ctime_ns):
+            self.close()  # Revalidate bytes after an external writer or truncation.
+        if self.db is None:
+            self.identity = info
+            mode = "ro" if readonly else "rw"
+            self.db = sqlite3.connect(self.path.as_uri() + "?mode=" + mode, uri=True, timeout=0.025)
+            self._identity()
+            self.db.execute("PRAGMA trusted_schema=OFF")
+        with self.db as db:
+            if new:
+                # Small hash and counter rows. This affects fresh databases only.
+                db.execute("PRAGMA page_size=2048")
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(f"PRAGMA application_id={_APPLICATION}")
+                db.execute("CREATE TABLE turns(id BLOB PRIMARY KEY) WITHOUT ROWID")
+                db.execute("CREATE TABLE responses(id BLOB PRIMARY KEY, owner BLOB NOT NULL, "
+                           "counts TEXT, conflict INTEGER NOT NULL) WITHOUT ROWID")
+            else:
+                if readonly:
+                    db.execute("BEGIN")
+                _check(db)
+            yield db
+        self.identity = self._identity()
 
 
 def _record(db, owner, response, counts):
     # One response can only belong to one bound turn. Conflicts are sticky,
     # independent of arrival order. A missing sample never overrides a valid one.
     db.execute("""
-        INSERT INTO responses(id, owner, counts, conflict) VALUES(?, ?, ?, 0)
+        INSERT INTO responses(id, owner, counts, conflict)
+        SELECT ?, id, ?, 0 FROM turns WHERE id=?
         ON CONFLICT(id) DO UPDATE SET
             counts = coalesce(counts, excluded.counts),
             conflict = (conflict OR owner != excluded.owner OR
                         (counts IS NOT NULL AND excluded.counts IS NOT NULL AND counts != excluded.counts))
-    """, (response, owner, counts))
+    """, (response, counts, owner))
 
 
 def _empty(coverage="unknown"):
@@ -111,7 +156,7 @@ def usage_summary(directory):
     """Read-only snapshot. Upstream coverage can never be inferred from a turn ending."""
     report = _empty()
     try:
-        with _database(directory) as db:
+        with closing(_Connection(directory)) as conn, conn.transaction(readonly=True) as db:
             if db is None:
                 return report
             bound = {row[0] for row in db.execute("SELECT id FROM turns")}
@@ -150,6 +195,29 @@ class UsageLedger:
         self._waiting = {}
         self._lock = Lock()
         self._unavailable = False
+        self._active = local()
+
+    @contextmanager
+    def session(self):
+        """Reuse SQLite statements on the calling thread only. Late events can reopen."""
+        previous = getattr(self._active, "connection", None)
+        self._active.connection = conn = _Connection(self.directory)
+        try:
+            yield
+        finally:
+            self._active.connection = previous
+            try:
+                conn.close()
+            except _ERRORS:
+                with self._lock:
+                    self._unavailable = True
+
+    @contextmanager
+    def _database(self, *, create=False):
+        conn = getattr(self._active, "connection", None)
+        handle = nullcontext(conn) if conn else closing(_Connection(self.directory))
+        with handle as current, current.transaction(create=create) as db:
+            yield db
 
     def expect(self, thread):
         """Allow early notifications only for a start request about to be sent."""
@@ -172,12 +240,15 @@ class UsageLedger:
             if self._unavailable:
                 return
             try:
-                with _database(self.directory, write=True, create=True) as db:
+                with self._database(create=True) as db:
+                    matching = [(r, samples) for (key, r), samples in pending.items() if key == owner]
+                    if not matching and db.execute("SELECT 1 FROM turns WHERE id=?", (owner,)).fetchone():
+                        return
+                    _writer(db)
                     db.execute("INSERT OR IGNORE INTO turns VALUES(?)", (owner,))
-                    for (key, response), snapshots in pending.items():
-                        if key == owner:
-                            for counts in snapshots or (None,):
-                                _record(db, owner, response, counts)
+                    for response, snapshots in matching:
+                        for counts in snapshots or (None,):
+                            _record(db, owner, response, counts)
             except _ERRORS:
                 self._unavailable = True
 
@@ -193,8 +264,18 @@ class UsageLedger:
             if self._unavailable:
                 return  # A busy or broken observer must not stall every RPC event.
             try:
-                with _database(self.directory, write=True) as db:
-                    if db is not None and db.execute("SELECT 1 FROM turns WHERE id=?", (owner,)).fetchone():
+                with self._database() as db:
+                    row = None if db is None else db.execute("""
+                        SELECT r.owner, r.counts, r.conflict FROM turns t
+                        LEFT JOIN responses r ON r.id=? WHERE t.id=?
+                    """, (response, owner)).fetchone()
+                    if row is not None:
+                        previous, saved, conflict = row
+                        if conflict or (previous == owner and (counts is None or counts == saved)):
+                            return
+                        # The read above owns no write lock. Recheck attribution
+                        # after reserving the writer and resolve races in SQL.
+                        _writer(db)
                         _record(db, owner, response, counts)
                         return
             except _ERRORS:
