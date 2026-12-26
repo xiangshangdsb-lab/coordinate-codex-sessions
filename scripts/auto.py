@@ -16,7 +16,7 @@ import time
 from auto_run import (AutoRunError, MAX_ROUTES, approved_disposition, decode_peer_json, diagnostic_text,
                       encode, route_disposition)
 from peer_interaction import pending_requests
-from peer_rpc import MissingPeerAnswers, PeerRPCError
+from peer_rpc import IncompleteLegacyHistory, MissingPeerAnswers, PeerRPC, PeerRPCError
 from worker_models import LEGACY_V1_PRESETS, PRESETS, V1_PRESETS, options, reject_misplaced_profile
 
 V1_PROFILE_VERSION = 2
@@ -252,18 +252,33 @@ def _protected_turn(rpc, root, marker, prompt, schema, validate, remaining, path
             raise ValueError("Delivery record does not match this request")
     legacy = legacy or record.get("legacy") is True
     index = labels.index(record["marker"]) if record else 0
+    blocked = record.get("original_id_hashes", [])
+    if "original_id_hashes" in record and not (
+            legacy and record.get("state") == "failed" and record.get("check_correction") is True
+            and isinstance(blocked, list) and 0 < len(blocked) <= IncompleteLegacyHistory.MAX_IDENTITIES
+            and all(isinstance(d, str) and re.fullmatch("[0-9a-f]{64}", d) for d in blocked)):
+        raise ValueError("Invalid conflicting turn identities")
     if record.get("state") == "invalid":
         raise InvalidStageOutput("The saved correction did not pass validation")
     if record.get("state") == "failed":
-        raise PeerRPCError("Recorded peer turn failed", failed_turns={root: "failed"})
+        if legacy and record.get("check_correction") is True:
+            # An interrupted scan has already rejected the original.
+            # Only an existing, separately verified correction can settle it.
+            index = 1
+        else:
+            raise PeerRPCError("Recorded peer turn failed", failed_turns={root: "failed"})
 
-    def save(state, turn_id=None, answer=None):
+    def save(state, turn_id=None, answer=None, *, incomplete=None):
         nonlocal record
         updated = {"version": 2, "thread": root, "marker": labels[index], "signature": signature, "state": state}
         if turn_id is not None:
             updated["turn_id"] = turn_id
         if legacy:
             updated["legacy"] = True
+        if isinstance(incomplete, IncompleteLegacyHistory):
+            updated["check_correction"] = True
+            if incomplete.original_ids:
+                updated["original_id_hashes"] = sorted(sha256(t.encode()).hexdigest() for t in incomplete.original_ids)
         if answer is not None:
             updated["answer_sha256"] = sha256(encode(answer).encode()).hexdigest()
         if updated != record:
@@ -315,37 +330,42 @@ def _protected_turn(rpc, root, marker, prompt, schema, validate, remaining, path
                 rpc.dispatch_event = original
         return answers.get(root)
 
-    def lookup(label):
+    def lookup():
+        nonlocal index
         try:
-            return rpc.find_turn(root, label, timeout=remaining())
+            if not legacy or index or record.get("state") == "answered":
+                return rpc.find_turn(root, labels[index], timeout=remaining())
+            # Old records may already have a correction. Recheck both markers
+            # on each poll until a specific correction has been identified.
+            if getattr(rpc.find_turn, "__func__", None) is PeerRPC.find_turn:
+                index, previous = rpc.find_legacy_turn(root, *labels, timeout=remaining())
+                return previous
+            # Older transports and custom verifiers search one marker at a time.
+            index = 1
+            corrected = rpc.find_turn(root, labels[index], timeout=remaining())
+            if corrected is not None:
+                return corrected
+            index = 0
+            return rpc.find_turn(root, labels[index], timeout=remaining())
         except PeerRPCError as exc:
-            # Do not allow a later page to replace a rejected receipt.
             if root in exc.failed_turns and record.get("state") != "answered":
-                save("failed", record.get("turn_id"))
+                index = labels.index(getattr(exc, "history_marker", labels[index]))
+                saved = record.get("turn_id") if record.get("marker") == labels[index] else None
+                save("failed", saved or getattr(exc, "history_turn_id", None), incomplete=exc)
             raise
 
-    # Older hosts did not record the send boundary. They may already have
-    # attempted a correction, even when the first history page is unavailable.
     recovering = (bool(record) or legacy) and record.get("state") != "prepared"
-    if legacy and index == 0 and record.get("state") != "answered":
-        previous = lookup(labels[1])
-        if previous is not None:
-            index = 1
-        else:
-            previous = lookup(labels[0])
-    elif recovering:
-        previous = lookup(labels[index])
-    else:
-        previous = None
+    previous = lookup() if recovering else None
 
     correction = ""
     while True:
         label = labels[index]
         if recovering:
             while True:
+                label = labels[index]
                 if not previous and record.get("state") == "observed":
                     time.sleep(min(1, remaining()))
-                    previous = lookup(label)
+                    previous = lookup()
                     continue
                 if not previous:
                     raise PeerRPCError(f"Unknown delivery for {label}. Resume to check history. No resend.")
@@ -353,6 +373,10 @@ def _protected_turn(rpc, root, marker, prompt, schema, validate, remaining, path
                 if (not isinstance(turn_id, str) or not turn_id.strip()
                         or (record.get("marker") == label and record.get("turn_id", turn_id) != turn_id)):
                     raise PeerRPCError(f"Stage delivery ID mismatch for {label}")
+                if record.get("marker") != label and (record.get("turn_id") == turn_id
+                        or (blocked and sha256(turn_id.encode()).hexdigest() in blocked)):
+                    save("failed", turn_id)
+                    raise PeerRPCError("One turn cannot represent two stage attempts")
                 status = previous.get("status")
                 if record.get("state") == "answered" and status != "completed":
                     raise PeerRPCError("Completed delivery cannot be reopened")
@@ -367,7 +391,7 @@ def _protected_turn(rpc, root, marker, prompt, schema, validate, remaining, path
                     raise PeerRPCError(f"Unresolved delivery for {label}. No resend.")
                 save("observed", turn_id)
                 time.sleep(min(1, remaining()))
-                previous = lookup(label)
+                previous = lookup()
         else:
             raw = send(label, correction)
             turn_id = record.get("turn_id")

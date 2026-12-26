@@ -34,6 +34,16 @@ class PeerRPCError(RuntimeError):
         self.unverified_replies = unverified_replies or {}
 
 
+class IncompleteLegacyHistory(PeerRPCError):
+    """Only a distinct correction can settle a blocked original request."""
+
+    MAX_IDENTITIES = 16
+
+    def __init__(self, thread, reason, owners):
+        super().__init__(reason, failed_turns={thread: reason})
+        self.original_ids = tuple(identity for identity, index in owners.items() if not index)
+
+
 class MissingPeerAnswers(PeerRPCError):
     """All peer turns completed, but at least one had no final answer."""
 
@@ -954,7 +964,7 @@ class PeerRPC:
 
     def run_turns(self, prompts, timeout=120, output_schema=None):
         deadline = time.monotonic() + self._remaining(timeout)
-        with self.workspace.directory(()):
+        with self.workspace.directory(()), (self.usage.session() if self.usage is not None else nullcontext()):
             replies = self._run_turns(prompts, deadline, output_schema)
             native = self._native_agents()
             if native:
@@ -1281,9 +1291,11 @@ class PeerRPC:
         except (OSError, ValueError) as exc:
             raise PeerRPCError(f"Peer {root} turn {turn_id}: {exc}") from exc
 
-    def _marked_turns(self, thread_id, dispatch_marker, deadline):
+    def _marked_turns(self, thread_id, markers, deadline):
         params = {"threadId": thread_id, "limit": 20, "itemsView": "full"}
         seen = set()
+        prefixes = [(i, marker + "\n") for i, marker in enumerate(markers)
+                    if isinstance(marker, str) and "\n" not in marker]
         while time.monotonic() < deadline:
             result = self._request("thread/turns/list", params, deadline - time.monotonic())
             if not isinstance(result, dict) or not isinstance(result.get("data"), list):
@@ -1299,50 +1311,113 @@ class PeerRPC:
                 user = next((item for item in items
                              if isinstance(item, dict) and item.get("type") == "userMessage"), {})
                 content = user.get("content")
-                if (isinstance(content, list) and content and isinstance(content[0], dict)
-                        and content[0].get("type") == "text" and isinstance(content[0].get("text"), str)
-                        and content[0]["text"].partition("\n")[0] == dispatch_marker):
-                    if turn.get("threadId", thread_id) != thread_id:
-                        raise PeerRPCError("Unexpected thread in historical turn")
-                    if not isinstance(turn.get("id"), str) or not turn["id"].strip():
-                        raise PeerRPCError("Missing historical turn ID")
-                    if (user.get("threadId", thread_id) != thread_id
-                            or user.get("turnId", turn["id"]) != turn["id"]):
-                        reason = "Dispatch message conflicts with its historical turn"
-                        raise PeerRPCError(reason, failed_turns={thread_id: reason})
-                    yield turn
+                if not (isinstance(content, list) and content and isinstance(content[0], dict)
+                        and content[0].get("type") == "text" and isinstance(content[0].get("text"), str)):
+                    continue
+                text = content[0]["text"]
+                # Only inspect the marker. partition() would copy the full body.
+                for index, prefix in prefixes:
+                    if text == markers[index] or text.startswith(prefix):
+                        yield index, turn, user
+                        break
             cursor = _next_cursor(result, seen, "history")
             if not cursor:
                 return
             params["cursor"] = cursor
         raise PeerRPCError("Timed out looking up a persisted Codex turn")
 
-    def _history_match(self, thread_id, dispatch_marker, deadline):
-        """Protected work requires a unique marker across the available pages."""
-        match = None
-        protected = self.team_members or self.inherit_permissions or self.host_permissions is not None
+    @staticmethod
+    def _check_history_turn(thread_id, turn, user, match):
+        if turn.get("threadId", thread_id) != thread_id:
+            raise PeerRPCError("Unexpected thread in historical turn")
+        if not isinstance(turn.get("id"), str) or not turn["id"].strip():
+            raise PeerRPCError("Missing historical turn ID")
+        if (user.get("threadId", thread_id) != thread_id
+                or user.get("turnId", turn["id"]) != turn["id"]):
+            reason = "Dispatch message conflicts with its historical turn"
+            raise PeerRPCError(reason, failed_turns={thread_id: reason})
+        key = thread_id, turn["id"]
+        if match is not None and (match["id"] != turn["id"] or
+                match.get("status") != turn.get("status") or
+                _agent_text(match["items"], key) != _agent_text(turn["items"], key)):
+            reason = "Ambiguous dispatch marker in peer history"
+            raise PeerRPCError(reason, failed_turns={thread_id: reason})
+
+    def _history_match(self, thread_id, markers, deadline):
+        """Use a fresh scan, prioritizing any correction over the original."""
+        selected = 0
+        matches, errors = [None] * len(markers), [None] * len(markers)
+        owners = {}
+        protected = len(markers) > 1 or self.team_members or self.inherit_permissions or self.host_permissions is not None
+        interrupted = None
         try:
-            for turn in self._marked_turns(thread_id, dispatch_marker, deadline):
-                if not protected:
-                    return turn
-                key = thread_id, turn["id"]
-                if match is not None and (match["id"] != turn["id"] or
-                        match.get("status") != turn.get("status") or
-                        _agent_text(match["items"], key) != _agent_text(turn["items"], key)):
-                    reason = "Ambiguous dispatch marker in peer history"
+            for index, turn, user in self._marked_turns(thread_id, markers, deadline):
+                selected = max(selected, index)
+                identity = turn.get("id")
+                if (len(markers) > 1 and isinstance(identity, str) and identity.strip()
+                        and turn.get("threadId", thread_id) == thread_id
+                        and owners.setdefault(identity, index) != index):
+                    reason = "One turn cannot represent two dispatch markers"
+                    errors[selected] = PeerRPCError(reason, failed_turns={thread_id: reason})
+                    break
+                if len(owners) > IncompleteLegacyHistory.MAX_IDENTITIES:
+                    reason = "Excessive conflicting dispatch identities"
                     raise PeerRPCError(reason, failed_turns={thread_id: reason})
-                match = turn
+                try:
+                    self._check_history_turn(thread_id, turn, user, matches[index])
+                except PeerRPCError as exc:
+                    # Keep scanning after malformed data. A later identity
+                    # conflict is terminal even if a temporary error came first.
+                    if errors[index] is None or exc.failed_turns:
+                        errors[index] = exc.with_traceback(None)
+                    continue
+                matches[index] = turn
+                if not protected:
+                    break
         except PeerRPCError as exc:
-            if match is None or exc.failed_turns:
-                raise
+            if exc.failed_turns:
+                return selected, matches[selected], exc
+            interrupted = exc
+        match = matches[selected]
+        issue = errors[selected] or interrupted
+        if issue is not None:
+            if issue.failed_turns:
+                if selected == 0 and interrupted and len(markers) > 1:
+                    issue = IncompleteLegacyHistory(thread_id, str(issue), owners)
+                return selected, match, issue
+            if match is None:
+                if selected == 1:
+                    # A malformed correction must not clear an earlier conflict
+                    # or authorize falling back to the first attempt on restart.
+                    reason = str(errors[0] or issue)
+                    issue = IncompleteLegacyHistory(thread_id, reason, owners)
+                    return 0, matches[0], issue
+                return selected, None, issue
             # Keep the identity, but no output until the full scan succeeds.
-            return {"id": match["id"], "status": "unknown"}
-        return match
+            match = {"id": match["id"], "status": "unknown"}
+        return selected, match, None
 
     def find_turn(self, thread_id, dispatch_marker, timeout=_REQUEST_TIMEOUT):
+        return self._find_markers(thread_id, (dispatch_marker,), timeout)[1]
+
+    def find_legacy_turn(self, thread_id, first, correction, timeout=_REQUEST_TIMEOUT):
+        """Return (attempt index, receipt) for a pre-send-boundary checkpoint."""
+        return self._find_markers(thread_id, (first, correction), timeout)
+
+    def _find_markers(self, thread_id, markers, timeout):
         thread_id = _canonical_uuid(thread_id)
         deadline = time.monotonic() + self._remaining(timeout)
-        turn = self._history_match(thread_id, dispatch_marker, deadline)
+        index, turn, issue = self._history_match(thread_id, markers, deadline)
+        try:
+            if issue is not None:
+                raise issue
+            return index, self._history_receipt(thread_id, turn, deadline)
+        except PeerRPCError as exc:
+            exc.history_marker = markers[index]
+            exc.history_turn_id = turn["id"] if turn else None
+            raise
+
+    def _history_receipt(self, thread_id, turn, deadline):
         if turn is None:
             return None
         if turn.get("status") not in ("completed", "inProgress", "failed", "interrupted"):
@@ -1361,6 +1436,8 @@ class PeerRPC:
                 if thread.get("id", thread_id) != thread_id:
                     raise PeerRPCError("Unexpected thread in liveness response")
                 status = thread.get("status", {}).get("type")
+                if not isinstance(status, (str, type(None))):
+                    raise PeerRPCError("Invalid liveness response")
             except (PeerRPCError, KeyError, AttributeError, TypeError):
                 if not (self.team_members or self.inherit_permissions):
                     raise
@@ -1378,7 +1455,12 @@ class PeerRPC:
                 self._verify_turn_permissions((thread_id, turn["id"]), deadline)
             except PeerRPCError as exc:
                 raise PeerRPCError(str(exc), failed_turns={thread_id: str(exc)}) from exc
-        native = self._native_agents()
-        if native and thread_id in self.roots:
-            native.turn(thread_id, turn)
+        try:
+            native = self._native_agents()
+            if native and thread_id in self.roots:
+                native.turn(thread_id, turn)
+        except (OSError, ValueError):
+            if not (self.team_members or self.inherit_permissions):
+                raise
+            return {"turn_id": turn["id"], "status": "unknown"}
         return found
