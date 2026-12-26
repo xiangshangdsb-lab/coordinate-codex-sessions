@@ -15,8 +15,8 @@ from build_release import DSH_TESTS, V1, V2, package_files
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.17", V1),
-    ("dsh-codex-task", "v2.2.27", V2),
+    ("codex-team", "v1.6.18", V1),
+    ("dsh-codex-task", "v2.2.28", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
 NOTES = "\ufeff# 自定义说明  \r\n".encode()
@@ -265,6 +265,17 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
         help_checks(home, dsh)
         preserve_edit(home, new, dsh, "integrations/dsh/index.cjs" if dsh else "scripts/peer_rpc.py")
         check(before == files(home), "home changed at end of checks")
+        if upgrade:
+            # Exercise the previous installer against a real new installation.
+            # Preserve user modifications in either direction before changing it.
+            preserve_edit(home, old, dsh, "scripts/board.py", upgrading=True)
+            install(home, old, dsh)
+            verify(home, old_payload, dsh)
+            install(home, new, dsh)
+            verify(home, payload, dsh)
+            check(files(home / SKILL) == {k[len(SKILL) + 1:]: v for k, v in before.items()
+                                          if k.startswith(SKILL + "/")}, "round-trip payload changed")
+            print(f"  {previous} rollback, edit protection and re-upgrade passed")
         print(f"  {home.name}: {count} installed hashes, routing, reinstall and edit protection passed")
 
 

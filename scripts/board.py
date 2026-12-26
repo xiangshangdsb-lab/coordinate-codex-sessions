@@ -52,6 +52,11 @@ CREATE TABLE IF NOT EXISTS events (
 );
 """
 
+# Public snapshots and non-owner reads must never materialize lease tokens.
+PUBLIC_TASK = ("id,question,deliverable,acceptance,assignee,state,owner,lease_until,attempt,"
+               "checkpoint,blocked_note,result,evidence,reviewer,review_note")
+TASK_FIELDS = PUBLIC_TASK.split(",")
+
 DEFAULT_LEASE = 900
 MESSAGE_KINDS = ("proposal", "question", "evidence", "decision", "review", "blocked")
 
@@ -70,6 +75,13 @@ def connect(path, mode="rw"):
     return conn
 
 
+def begin_read(conn):
+    """Pin a read-only snapshot before running any application query."""
+    conn.execute("BEGIN")
+    if hasattr(sqlite3, "SQLITE_BUSY"):
+        _acquire(conn, conn.execute, "PRAGMA schema_version", 300, reader=True)
+
+
 def begin_write(conn, schema=None):
     """Acquire only. Optional schema is static, idempotent initialization DDL."""
     sql = "BEGIN IMMEDIATE"
@@ -77,28 +89,34 @@ def begin_write(conn, schema=None):
     if schema is not None:
         sql += ";\n" + schema
         execute = conn.executescript
+    _acquire(conn, execute, sql, 2000)
+
+
+def _acquire(conn, execute, sql, step, *, reader=False):
     budget = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-    if budget <= 2000 or not hasattr(sqlite3, "SQLITE_BUSY"):
+    if budget <= step or not hasattr(sqlite3, "SQLITE_BUSY"):
         execute(sql)
         return
     # Under sustained traffic the native backoff can repeatedly miss short
     # openings. Poll more often only after a long wait, within the same budget.
     deadline = time.monotonic() + budget / 1000
-    step = 2000
+    poll = 3
     try:
         conn.execute(f"PRAGMA busy_timeout={step}")
         while True:
             try:
-                execute(sql)
+                cursor = execute(sql)
+                if reader:
+                    cursor.fetchone()
                 return
             except sqlite3.OperationalError as exc:
-                if conn.in_transaction or getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
+                if conn.in_transaction != reader or getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
                     raise
                 remaining = int((deadline - time.monotonic()) * 1000)
                 if remaining < 1:
                     raise
-                if step != min(3, remaining):
-                    step = min(3, remaining)
+                if step != min(poll, remaining):
+                    step = min(poll, remaining)
                     conn.execute(f"PRAGMA busy_timeout={step}")
     finally:
         conn.execute(f"PRAGMA busy_timeout={budget}")
@@ -125,13 +143,17 @@ def participant(conn, alias):
     return dict(row)
 
 
+def require_task(conn, task_id):
+    if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is None:
+        raise BoardError("unknown_task", f"Task {task_id} does not exist")
+
+
 def task(conn, task_id, include_token=False):
-    row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    fields = "*" if include_token else PUBLIC_TASK
+    row = conn.execute(f"SELECT {fields} FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if row is None:
         raise BoardError("unknown_task", f"Task {task_id} does not exist")
     result = dict(row)
-    if not include_token:
-        del result["token"]
     result["depends"] = [
         row[0] for row in conn.execute(
             "SELECT prerequisite FROM dependencies WHERE task_id = ? ORDER BY prerequisite",
@@ -206,7 +228,7 @@ def add(conn, args):
     if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (args.id,)).fetchone():
         raise BoardError("task_exists", f"Task {args.id} already exists")
     for prerequisite in set(args.depends):
-        task(conn, prerequisite)
+        require_task(conn, prerequisite)
     conn.execute(
         "INSERT INTO tasks(id, question, deliverable, acceptance, assignee, state) "
         "VALUES (?, ?, ?, ?, ?, 'ready')",
@@ -221,7 +243,7 @@ def add(conn, args):
 def claim(conn, args):
     require_active(conn, args.actor)
     if args.task is not None:
-        task(conn, args.task)
+        require_task(conn, args.task)
     now = time.time()
     expired = conn.execute(
         "SELECT id, owner, attempt FROM tasks WHERE state = 'active' AND lease_until <= ?", (now,)
@@ -232,11 +254,14 @@ def claim(conn, args):
         "UPDATE tasks SET state = 'ready', owner = NULL, token = NULL, lease_until = NULL "
         "WHERE state = 'active' AND lease_until <= ?", (now,),
     )
+    # A nullable OR filter turns a named claim into a full scan on SQLite.
+    named = args.task is not None
+    predicate = "AND candidate.id = ?" if named else ""
     row = conn.execute(
-        """
+        f"""
         SELECT candidate.id FROM tasks AS candidate
         WHERE candidate.state = 'ready'
-          AND (? IS NULL OR candidate.id = ?)
+          {predicate}
           AND (candidate.assignee IS NULL OR candidate.assignee = ?)
           AND NOT EXISTS (
               SELECT 1 FROM dependencies AS d JOIN tasks AS p ON p.id = d.prerequisite
@@ -250,7 +275,7 @@ def claim(conn, args):
           )
         ORDER BY candidate.rowid LIMIT 1
         """,
-        (args.task, args.task, args.actor),
+        (args.task, args.actor) if named else (args.actor,),
     ).fetchone()
     if row is None:
         if args.task is not None:
@@ -343,7 +368,7 @@ def tell(conn, args):
     if args.actor == args.to:
         raise BoardError("self_message", "Send the message to a different participant")
     if args.task is not None:
-        task(conn, args.task)
+        require_task(conn, args.task)
     if args.reply_to is not None:
         parent = message(conn, args.reply_to)
         if {parent["sender"], parent["recipient"]} != {args.actor, args.to}:
@@ -381,9 +406,10 @@ def status(conn, _args, *, include_events=True):
     current = project(conn)
     participants = [dict(row) for row in conn.execute("SELECT * FROM participants ORDER BY alias")]
     tasks = {}
-    for row in conn.execute("SELECT * FROM tasks ORDER BY rowid"):
-        record = dict(row, depends=[], resources=[])
-        del record["token"]
+    for row in conn.execute(f"SELECT {PUBLIC_TASK} FROM tasks ORDER BY rowid"):
+        record = dict(zip(TASK_FIELDS, row))
+        record["depends"] = []
+        record["resources"] = []
         tasks[record["id"]] = record
     for task_id, prerequisite in conn.execute(
             "SELECT task_id, prerequisite FROM dependencies ORDER BY task_id, prerequisite"):
@@ -455,14 +481,14 @@ def sender_envelope(conn, message_id, actor):
 
 def get_message(db, message_id, actor):
     with closing(connect(db, "ro")) as conn, conn:
-        conn.execute("BEGIN")
+        begin_read(conn)
         return sender_envelope(conn, message_id, actor)
 
 
 def get_inbox(db, actor, unread=False):
     """Read a participant's inbox without marking any message acknowledged."""
     with closing(connect(db, "ro")) as conn, conn:
-        conn.execute("BEGIN")
+        begin_read(conn)
         return inbox(conn, actor, unread)
 
 
@@ -553,7 +579,7 @@ def run(args):
         return get_inbox(args.db, args.actor, args.unread)
     if args.command == "status":
         with closing(connect(args.db, "ro")) as conn, conn:
-            conn.execute("BEGIN")
+            begin_read(conn)
             return status(conn, args)
     with closing(connect(args.db, "rwc" if args.command == "init" else "rw")) as conn, conn:
         if args.command == "init":

@@ -15,6 +15,12 @@ Progress includes the initial wait. A writer making no progress by the first
 writer's finish is flagged, not assumed permanently starved. Journal sizes are
 sampled lower bounds. Linux /proc/self/io counters cover worker activity, not
 physical disk traffic. Peak RSS includes imports and probe instrumentation.
+With --skew, each writer uses a different sender. Four of five messages
+share a hot task. The other visits use a seeded rotation of cold tasks.
+Read acquisition includes the first statement returning a snapshot. It is
+an upper bound on the lock wait. "polls" counts observed SQLITE_BUSY returns
+to Python, never SQLite's internal native retries. The per-writer progress
+fraction is measured when the first message writer finishes.
 """
 
 import argparse
@@ -144,7 +150,17 @@ def prepare(routes):
     return dispatch
 
 
-def worker(root, name, routes, rounds):
+def address(writer, index, routes, seed, skew):
+    if not skew:
+        return "a", "b", None
+    actor = chr(ord("a") + writer)
+    recipient = chr(ord("a") + (writer + 1) % 8)
+    # Every fifth visit cycles across all non-hot routes.
+    target = 0 if index % 5 else 1 + (index // 5 + writer + seed) % (routes - 1)
+    return actor, recipient, f"r{target}"
+
+
+def worker(root, name, routes, rounds, seed, skew):
     sys.path[:0] = [str(root / "scripts"), str(root / "tests")]
     import auto_run
     import board
@@ -153,19 +169,34 @@ def worker(root, name, routes, rounds):
     progress = []
     busy = 0
     connect = sqlite3.connect
+    polls = Counter()
 
     class Meter(sqlite3.Connection):
         immediate = False
         begin_start = None
+        acquired = None
+        reading = False
 
         def execute(self, sql, *args, **kwargs):
-            if not sql.startswith("BEGIN IMMEDIATE"):
-                return super().execute(sql, *args, **kwargs)
-            if not self.immediate:
+            if sql == "BEGIN":
+                self.reading = True
                 self.begin_start = clock()
-            self.immediate = True
-            result = super().execute(sql, *args, **kwargs)
-            samples["begin"].append(clock() - self.begin_start)
+            elif sql.startswith("BEGIN IMMEDIATE"):
+                if not self.immediate:
+                    self.begin_start = clock()
+                self.immediate = True
+            elif not (self.reading and self.acquired is None
+                      and (sql.startswith("SELECT") or sql == "PRAGMA schema_version")):
+                return super().execute(sql, *args, **kwargs)
+            try:
+                result = super().execute(sql, *args, **kwargs)
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorcode", None) == getattr(sqlite3, "SQLITE_BUSY", 5):
+                    polls["read" if self.reading else "write"] += 1
+                raise
+            if sql != "BEGIN":
+                self.acquired = clock()
+                samples["snapshot" if self.reading else "begin"].append(self.acquired - self.begin_start)
             return result
 
         def executescript(self, sql, *args, **kwargs):
@@ -179,6 +210,8 @@ def worker(root, name, routes, rounds):
             result = super().__exit__(*args)
             after = clock()
             if args[0] is None:
+                if self.acquired is not None:
+                    samples["read_body" if self.reading else "write_body"].append(before - self.acquired)
                 if changing:
                     samples["commit"].append(after - before)
                     samples["write"].append(after - self.opened)
@@ -209,8 +242,9 @@ def worker(root, name, routes, rounds):
                 if name == "dispatch":
                     action()
                 elif name.startswith("writer"):
-                    board.run(SimpleNamespace(db=DB, command="tell", action=board.tell, actor="a", to="b",
-                                              kind="evidence", body=f"{name}/{index}", task=None, reply_to=None))
+                    sender, recipient, task = address(int(name[6:]), index, routes, seed, skew)
+                    board.run(SimpleNamespace(db=DB, command="tell", action=board.tell, actor=sender, to=recipient,
+                                              kind="evidence", body=f"{name}/{index}", task=task, reply_to=None))
                 else:
                     with auto_run.transaction(DB, write=False) as db:
                         snapshot = board.status(db, None, include_events=False)
@@ -224,7 +258,7 @@ def worker(root, name, routes, rounds):
     elapsed = clock() - start
     cpu_ms = round((time.process_time_ns() - cpu) / 1e6, 3)
     io = {k: v - initial[k] for k, v in io_counts().items() if k in initial}
-    stats = dict(samples=samples, progress=[t - start for t in progress], elapsed=elapsed, busy=busy, cpu_ms=cpu_ms,
+    stats = dict(samples=samples, polls=dict(polls), progress=[t - start for t in progress], elapsed=elapsed, busy=busy, cpu_ms=cpu_ms,
                  peak_rss_bytes=peak_rss(), linux_io=io or None)
     Path(name + ".json").write_text(json.dumps(stats))
 
@@ -232,13 +266,15 @@ def worker(root, name, routes, rounds):
 def verify(folder, config):
     path = folder / DB
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        expected = Counter(f"writer{i}/{j}" for i in range(config.writers) for j in range(config.rounds))
-        messages = dict(db.execute("SELECT id, body FROM messages WHERE sender='a' AND recipient='b'"))
+        expected = Counter((f"writer{i}/{j}", *address(i, j, config.routes, config.seed, config.skew))
+                           for i in range(config.writers) for j in range(config.rounds))
+        messages = {row[0]: row[1:] for row in db.execute(
+            "SELECT id, body, sender, recipient, task_id FROM messages")}
         actual = Counter(messages.values())
         events = Counter()
-        for actor, detail in db.execute("SELECT actor, detail FROM events WHERE kind='tell'"):
+        for actor, task, detail in db.execute("SELECT actor, task_id, detail FROM events WHERE kind='tell'"):
             row = json.loads(detail)
-            events[actor, row["recipient"], row["message_id"]] += 1
+            events[actor, row["recipient"], task, row["message_id"]] += 1
         stages = Counter(db.execute(
             "SELECT d.task_id, d.stage FROM dispatches d JOIN dispatch_delivery r ON d.id=r.dispatch_id "
             "JOIN participants p ON p.alias=d.actor AND p.thread_id=r.thread_id "
@@ -249,7 +285,7 @@ def verify(folder, config):
             integrity=db.execute("PRAGMA integrity_check").fetchall() == [("ok",)],
             foreign_keys=not db.execute("PRAGMA foreign_key_check").fetchall(),
             messages=expected == actual and db.execute("SELECT count(*) FROM messages").fetchone()[0] == len(expected),
-            events=events == Counter(("a", "b", key) for key in messages),
+            events=events == Counter((*value[1:], key) for key, value in messages.items()),
             deliveries=stages == required and db.execute("SELECT count(*) FROM dispatches").fetchone()[0] == len(required),
             reviews=db.execute("SELECT count(*) FROM tasks WHERE state='accepted' AND attempt=1 "
                                "AND reviewer<>owner").fetchone()[0] == config.routes,
@@ -268,14 +304,15 @@ def run(folder, config):
     env.update(HOME=str(folder), USERPROFILE=str(folder), TEMP=str(folder), TMPDIR=str(folder), TMP=str(folder),
                CODEX_HOME=str(folder / "codex"), DSH_HOME=str(folder / "dsh"))
     entry = ("import runpy, sys\nfrom pathlib import Path\n"
-             "runpy.run_path(sys.argv[1])['worker'](Path(sys.argv[2]), sys.argv[3], int(sys.argv[4]), int(sys.argv[5]))")
+             "runpy.run_path(sys.argv[1])['worker'](Path(sys.argv[2]), sys.argv[3], int(sys.argv[4]), "
+             "int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7]))")
     processes = []
     journal = {kind: 0 for kind in ("journal", "wal", "shm")}
     try:
         for name in names:
             processes.append(subprocess.Popen(
                 [sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", entry, Path(__file__).resolve(),
-                 config.root, name, str(config.routes), str(config.rounds)],
+                 config.root, name, str(config.routes), str(config.rounds), str(config.seed), str(int(config.skew))],
                 cwd=folder, env=env, stdin=subprocess.DEVNULL))
         deadline = time.monotonic() + 240
         started = False
@@ -305,6 +342,7 @@ def run(folder, config):
             process.wait()
     rows = {name: json.loads((folder / (name + ".json")).read_text()) for name in names}
     first_finish = min(row["elapsed"] for name, row in rows.items() if not name.startswith("reader"))
+    first_sender = min(row["elapsed"] for name, row in rows.items() if name.startswith("writer"))
     samples = defaultdict(list)
     roles = defaultdict(lambda: defaultdict(list))
     for name, row in rows.items():
@@ -312,12 +350,19 @@ def run(folder, config):
             samples[metric].extend(timings)
             roles[name.rstrip("0123456789")][metric].extend(timings)
         points = row.pop("progress")
+        row["at_first_sender"] = sum(t <= first_sender for t in points)
+        row["first_ms"] = round(points[0] / 1e6, 3) if points else None
         row["completed"] = len(points)
         row["by_first_writer_finish"] = sum(t <= first_finish for t in points)
         gaps = (b - a for a, b in zip([0] + points, points + [row["elapsed"]]))
         row["max_gap_ms"] = round(max(gaps) / 1e6, 3)
         row["elapsed_ms"] = round(row.pop("elapsed") / 1e6, 3)
     result = verify(folder, config)
+    sent = [row["at_first_sender"] for name, row in rows.items() if name.startswith("writer")]
+    elapsed = max(row["elapsed_ms"] for row in rows.values())
+    result.update(seed=config.seed, skew=config.skew, elapsed_ms=elapsed,
+                  messages_per_second=round(result["messages"] * 1000 / elapsed, 3),
+                  min_sender_fraction=round(min(sent) / config.rounds, 5))
     result.update(synthetic=True, routes=config.routes, rounds=config.rounds, sampled_peak_bytes=journal,
                   latency_ms={k: percentile(v) for k, v in samples.items()}, workers=rows,
                   role_ms={name: {k: percentile(v) for k, v in group.items()} for name, group in roles.items()},
@@ -336,7 +381,11 @@ def main():
     parser.add_argument("--rounds", type=int, default=1000)
     parser.add_argument("--writers", type=int, default=4)
     parser.add_argument("--readers", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=501)
+    parser.add_argument("--skew", action="store_true", help="Distinct senders, 80 percent hot task visits")
     config = parser.parse_args()
+    if config.skew and config.routes < 2:
+        parser.error("--skew requires at least 2 routes")
     config.root = config.root.resolve()
     if not (1 <= config.routes <= 128 and 1 <= config.rounds <= 10000
             and 1 <= config.writers <= 8 and 1 <= config.readers <= 4):

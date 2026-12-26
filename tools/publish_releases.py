@@ -13,12 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "减少调研上下文重复，核实证据与复核人",
-     "同一来源中完全相同的长发现与单条观察共用一份原文，完整保留目标、验收、出处和独立复核。"
-     "新任务板减少回滚日志写入并核验恢复内容，退回的交接不再作为当前证据传递。"),
-    (V2, "减少调研请求与回滚日志开销",
-     "调研派工和独立复核各自携带完整约束和原文，降低重复材料与传输字节。"
-     "恢复时核验送达证据与原始答复，区分初审和后续审阅者。不改变开发写入授权。"),
+    (V1, "减少任务板长时间停滞，减少调度中的重复处理",
+     "只读快照在原等待预算内取得一致视图。指定认领使用任务索引，复核前按原始字节检查材料，"
+     "修复过期交接与异常版本误判。保留完整上下文、权限与逐条送达证据。"),
+    (V2, "优化调研排队和依赖核验",
+     "共享调研运行时减少快照长时间停滞及重复解析，阻断异常交接和来源版本。"
+     "不改变写入授权、独立复核、同步策略或送达提交边界。"),
 ]
 
 
@@ -46,11 +46,14 @@ def packages():
         restart = "新开 Codex 聊天" if v1 else "空闲时重新打开 DSH，进入新的项目聊天"
         notes = (f"[下载 {path.name}]({base}/releases/download/{tag}/{path.name}) · "
                  f"[另一版 {other[0]} {other[1]}]({base}/releases/tag/{other[1]})\n\n"
-                 f"{summary}\n\n## 安装与升级\n\n升级前备份本地修改。把 ZIP 解压到已安装目录以外，"
+                 f"{summary}\n\n"
+                 "14 对合成并发样本中，至少等待 1 秒的读取从 79 次降到 0 次，写入从 360 次增至 372 次。"
+                 f"13 对样本的读取 p99 上升。[逐组数据与限制]({base}/blob/{tag}/references/board-fairness.md)\n\n"
+                 "## 安装与升级\n\n升级前备份本地修改。把 ZIP 解压到已安装目录以外，"
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#调研上下文与并发验收)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#调度与快照验收)\n")
         yield tag, path, title, notes, digest
 
 
