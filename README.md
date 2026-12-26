@@ -10,8 +10,8 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.10](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.10/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
-| DeepSeek Harness | [DSH-Codex Task v2.2.20](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.20/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
+| Codex | [Codex Team v1.6.11](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.11/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| DeepSeek Harness | [DSH-Codex Task v2.2.21](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.21/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
 
@@ -29,9 +29,9 @@
 
 ## 本次更新
 
-断线恢复后，确认仍在运行的调研任务会继续等待原结果，不再误判为通信异常。读取大文件的一小段时减少额外内存分配，仍校验整份文件。DSH 中途退出后，可以找回子任务已保存的失败原因和复核记录。
+多轮调研重试时，只读取判断所需的历史字段；修订上下文直接读取各阶段最新的完整证据。减少历史记录反复载入带来的额外内存，完整历史仍可查询。
 
-上一轮的精简复核输入、批量状态查询和减少重复确认读取均已包含。模型设置、独立互审和写入前后的文件核验保持原有要求。测量与验收范围见[本次更新记录](CHANGELOG.md#长任务恢复与文件读取)。
+此前的长任务恢复、文件分页内存优化、真实失败回执、精简复核输入和批量状态查询均已包含。模型设置、独立互审和写入前后的文件核验保持原有要求。测量与验收范围见[本次更新记录](CHANGELOG.md#多轮调研历史读取)。
 
 [更新细节与校验值](CHANGELOG.md) · [安装、升级与恢复](references/guide.md) · [开发分工](references/development.md) · [调研](references/automatic.md) · [DSH 使用说明](references/dsh.md)
 

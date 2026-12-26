@@ -13,14 +13,14 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "减少分页内存，保留仍在运行的调研任务",
-     "读取文件小片段时按块解码，保留整份文件的编码和摘要校验。"
-     "恢复后明确仍在运行的调研任务沿用整轮时限，不再套用未知状态的 20 秒保护。"
-     "继续使用原模型设置、独立复核及完整写回校验。"),
-    (V2, "找回中断后的失败原因，减少读取内存",
-     "桥接退出后可核实并找回子任务已保存的失败原因与复核证据，活动中的续跑仍优先。"
-     "共用文件分页读取减少整份 Unicode 文本分配，调研恢复继续等待已确认存活的原任务。"
-     "状态修复不会重新派工或修改项目文件。"),
+    (V1, "减少多轮调研的历史读取",
+     "重试判断只读取需要的历史字段，修订上下文直接取得各阶段最新的完整已应用证据。"
+     "历史提示与答复仍完整保存，重试计数、最后错误及复核候选匹配保持一致。"
+     "包含此前的分页内存、长任务恢复和复核输入优化。"),
+    (V2, "减少共享调研运行时的重复读取",
+     "共享调研调度器不再反复载入用不到的历史长提示和答复，修订仍保留完整的最新复核证据。"
+     "包含此前的中断回执修复、分页读取及输出积压保护。"
+     "模型设置、独立复核和写回校验保持原有要求。"),
 ]
 
 
@@ -52,7 +52,7 @@ def packages():
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#长任务恢复与文件读取)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#多轮调研历史读取)\n")
         yield tag, path, title, notes, digest
 
 
