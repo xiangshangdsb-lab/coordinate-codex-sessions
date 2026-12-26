@@ -20,6 +20,7 @@ import dsh_bridge as bridge
 import dsh_headless as headless
 import dsh_work as work
 from auto import load, run_lock
+from peer_interaction import MCP, publish_request
 
 
 class SimulatedStop(BaseException):
@@ -254,6 +255,107 @@ class WaveTests(unittest.TestCase):
         self.assertEqual((self.workspace / "a.txt").read_bytes(), b"old")
         saved = load(self.run_dir / "receipt.json")
         self.assertEqual([row["thread_id"] for row in saved["workers"]], [self.worker_ids[0]])
+
+    def stopped_failure(self, *, fail_second=True):
+        """Lose only the parent's final atomic write, retaining the failed child."""
+        replace = os.replace
+
+        def stop_final_receipt(source, destination):
+            if (Path(destination) == self.run_dir / "receipt.json"
+                    and load(Path(source))["status"] == "failed"):
+                raise SimulatedStop()
+            return replace(source, destination)
+
+        with patch.object(os, "replace", side_effect=stop_final_receipt), self.assertRaises(SimulatedStop):
+            self.start_wave(fail_second=fail_second)
+        self.assertEqual(load(self.run_dir / "receipt.json")["status"], "running")
+        return self.run_dir / "work" / "result.json"
+
+    def test_status_recovers_failed_child_details_after_parent_stops(self):
+        child_path = self.stopped_failure()
+        child = load(child_path)
+        argv = ["dsh_bridge", "--workspace", str(self.workspace), "--run-dir", str(self.run_dir), "--status"]
+        with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as output, \
+                patch.object(work, "PeerRPC", side_effect=AssertionError("status cannot launch workers")):
+            code = bridge.main()
+        result = json.loads(output.getvalue())
+        self.assertEqual(code, 1)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error"], "Second worker unavailable")
+        self.assertEqual(result["workers"], child["workers"])
+        self.assertEqual(result["result_file"], str(child_path))
+        self.assertNotIn("phase", result)
+        saved = load(self.run_dir / "receipt.json")
+        self.assertEqual(saved["status"], "failed")
+        self.assertEqual(bridge.status(self.workspace, self.run_dir), saved)
+        for name in ("a.txt", "b.txt"):
+            self.assertEqual((self.workspace / name).read_bytes(), b"old")
+
+    def test_recovered_failure_keeps_independent_rejection_evidence(self):
+        original = self.replies
+
+        def answers(prompts, timeout, schema):
+            if schema == work.REVIEW:
+                return dict.fromkeys(prompts, json.dumps({
+                    "approved": False, "reason": "Invoice boundary evidence is missing"}))
+            return original(prompts, timeout, schema)
+
+        with patch.object(self, "replies", side_effect=answers):
+            child_path = self.stopped_failure(fail_second=False)
+        child = load(child_path)
+        result = bridge.status(self.workspace, self.run_dir)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error"], child["error"])
+        self.assertEqual(result["evidence"], child["evidence"])
+        self.assertEqual(set(result["evidence"]), {"a", "b"})
+        self.assertTrue(all(row["approved"] is False for row in result["evidence"].values()))
+
+    def test_active_bridge_or_resume_keeps_old_failure_from_replacing_live_status(self):
+        child_path = self.stopped_failure()
+        receipt = self.run_dir / "receipt.json"
+        before = receipt.read_bytes()
+        ticket = publish_request(self.run_dir / "interactions", {
+            "method": MCP, "params": {"mode": "form", "serverName": "fixture"}})
+        for owner in (self.run_dir, child_path.parent):
+            with self.subTest(owner=owner.name), run_lock(owner):
+                result = bridge.status(self.workspace, self.run_dir)
+                self.assertEqual(result["status"], "running")
+                self.assertNotIn("error", result)
+                expected = [ticket] if owner == self.run_dir else []
+                self.assertEqual([request["id"] for request in result["requests"]], expected)
+                self.assertEqual(receipt.read_bytes(), before)
+        self.assertEqual(bridge.status(self.workspace, self.run_dir)["status"], "failed")
+        self.assertTrue((self.run_dir / "interactions" / f"{ticket}.request.json").is_file())
+
+    def test_foreign_or_malformed_child_failure_cannot_repair_parent_receipt(self):
+        child_path = self.stopped_failure()
+        child = load(child_path)
+        receipt = self.run_dir / "receipt.json"
+        before = receipt.read_bytes()
+        cases = [
+            {**child, "workspace": str(self.base)},
+            {**child, "run_dir": str(self.base / "another-run")},
+            {**child, "goal": "A different plan"},
+            {key: value for key, value in child.items() if key != "error"},
+            {**child, "error": []},
+            {**child, "error": "  "},
+            {**child, "workers": {}},
+            {**child, "workers": [{**child["workers"][0], "task": "foreign"}]},
+            {**child, "workers": [{**child["workers"][0], "role": "check"}]},
+            {**child, "workers": [child["workers"][0], child["workers"][0]]},
+            {**child, "evidence": {"foreign": {"approved": True}}},
+            {**child, "evidence": {"a": "invalid receipt"}},
+            {**child, "changed_files": {}},
+        ]
+        for index, invalid in enumerate(cases):
+            with self.subTest(case=index):
+                auto.write_json(child_path, invalid)
+                result = bridge.status(self.workspace, self.run_dir)
+                self.assertEqual(result["status"], "interrupted")
+                self.assertIn("Could not verify recovered work", result["error"])
+                self.assertEqual(receipt.read_bytes(), before)
+        auto.write_json(child_path, child)
+        self.assertEqual(bridge.status(self.workspace, self.run_dir)["status"], "failed")
 
     def test_native_writes_invalidate_inflight_checks_not_later_retests(self):
         verifier = SCRIPTS / "dsh_check.py"

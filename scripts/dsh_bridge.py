@@ -97,10 +97,38 @@ def reconcile_edit(root, directory, receipt):
     if not (child / "result.json").is_file():
         return
     result = load(child / "result.json")
-    if result["status"] != "applied":
+    if result["status"] not in {"applied", "failed"}:
+        return
+    plan = load(directory / "plan.json")
+    if (result.get("workspace") != str(root) or result.get("run_dir") != str(child)
+            or result.get("goal") != plan["goal"]):
+        raise ValueError("The recovered work does not match the bridge workspace, run and plan")
+    if result["status"] == "failed":
+        # The child can finish before the bridge publishes its final receipt.
+        # Report that failure only after both owners have released their locks.
+        nonempty(result.get("error"), "failed work error")
+        tasks = {task["id"]: task for task in plan["tasks"]}
+        workers = result.get("workers", [])
+        evidence = result.get("evidence", {})
+        if (not isinstance(workers, list) or any(
+                not isinstance(worker, dict) or worker.get("task") not in tasks
+                or worker.get("role", "edit") != tasks[worker["task"]].get("role", "edit")
+                or not isinstance(worker.get("thread_id"), str) or not worker["thread_id"].strip()
+                for worker in workers)
+                or len({worker["task"] for worker in workers}) != len(workers)
+                or not isinstance(evidence, dict) or not evidence.keys() <= tasks.keys()
+                or any(not isinstance(row, dict) for row in evidence.values())
+                or not isinstance(result.get("changed_files", []), list)):
+            raise ValueError("The failed work has invalid worker or evidence fields for the bridge plan")
+        updated = dict(receipt)
+        edit_receipt(updated, child, result, 1)
+        updated.pop("phase", None)
+        if updated != receipt:
+            write_json(directory / "receipt.json", updated)
+        receipt.clear()
+        receipt.update(updated)
         return
     journal = load(child / "transaction.json")
-    plan = load(directory / "plan.json")
     changes = [{"path": change["path"], "before_sha256": sha(decode(change["before"])),
                 "after_sha256": sha(decode(change["after"]))} for change in journal["changes"]]
     tasks = [task["id"] for task in plan["tasks"]]
