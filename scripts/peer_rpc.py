@@ -1126,12 +1126,17 @@ class PeerRPC:
                     if turn.get("status") == "interrupted":
                         interrupted.add(thread_id)
                     failed_turns[thread_id] = f"{_error_summary(turn.get('error'))} ({turn.get('status', 'unknown')})"
+                    if key in unbound:
+                        failure = "interrupted" if thread_id in interrupted else "failed"
+                        unverified[thread_id].update(text=self._turn_text(key, turn), failure=failure)
                     continue
                 output = self._turn_text(key, turn)
                 reason = permission_checks.get(key, "Effective permissions were not verified") if grant else None
                 if reason:
                     failed_turns[thread_id] = reason
-                    if output.strip():
+                    if key in unbound:
+                        unverified[thread_id].update(text=output, failure="permissions")
+                    elif output.strip():
                         unverified[thread_id] = {"turn_id": key[1], "reason": reason, "text": output}
                 elif key in unbound:
                     # Preserve the original and its actual identity for audit.

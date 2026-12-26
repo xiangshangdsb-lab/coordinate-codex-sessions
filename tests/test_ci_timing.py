@@ -5,6 +5,7 @@ A failed/aborted run must not emit a matrix result or start a later phase.
 """
 from contextlib import redirect_stderr, redirect_stdout
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -43,9 +44,9 @@ class BundleTiming(unittest.TestCase):
             "        print('synthetic-private-output', flush=True)\n"
             f"        {action}\n", encoding="utf-8")
 
-    def check_bundle(self):
+    def check_bundle(self, **options):
         with redirect_stdout(self.log), redirect_stderr(self.log):
-            check_upgrade.bundled_tests(self.source, self.home)
+            check_upgrade.bundled_tests(self.source, self.home, **options)
 
     def test_real_timeout_preserves_active_case_and_slowest_completed_case(self):
         self.fixture("time.sleep(30)")
@@ -92,3 +93,90 @@ class BundleTiming(unittest.TestCase):
         self.assertIn("missing or invalid coverage", log)
         self.assertNotIn(str(self.home), log)
         self.assertFalse(self.report.exists())
+
+    def research_fixture(self, action):
+        (self.source / "tests/test_research_reliability.py").write_text(
+            "import os, sys, time, unittest\n"
+            "class Research(unittest.TestCase):\n"
+            "    def test_c(self):\n"
+            "        print('synthetic-private-output', flush=True)\n"
+            f"        {action}\n", encoding="utf-8")
+
+    def test_parallel_bundle_isolated_and_complete_before_node(self):
+        # Both groups must be running with different homes for these peers to rendezvous.
+        for fixture, mine, other in ((self.fixture, "main", "research"),
+                                    (self.research_fixture, "research", "main")):
+            fixture("import os, pathlib, tempfile; "
+                    "self.assertNotIn('GITHUB_OUTPUT', os.environ); "
+                    "here = pathlib.Path(tempfile.gettempdir()).resolve(); "
+                    "self.assertEqual(here, pathlib.Path.home().resolve()); "
+                    f"pathlib.Path('{mine}').write_text(str(here), encoding='utf-8'); "
+                    f"self.assertTrue(any(pathlib.Path('{other}').exists() or time.sleep(.02) for _ in range(200)))")
+        self.check_bundle(parallel=True)
+        self.assertNotEqual((self.source / "main").read_bytes(), (self.source / "research").read_bytes())
+        line, = self.report.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(json.loads(line.split("=", 1)[1])["passed"], [
+            "test_peer_answers.Case.test_a", "test_peer_answers.Case.test_b",
+            "test_research_reliability.Research.test_c"])
+        self.assertIn("Bundled Node passed", self.log.getvalue())
+        self.assertNotIn("synthetic-private-output", self.log.getvalue())
+
+    def test_parallel_failure_or_missing_group_never_reports_coverage(self):
+        self.fixture("pass")
+        for action in ("self.fail('synthetic-private-output')", "os._exit(0)"):
+            with self.subTest(action=action):
+                self.research_fixture(action)
+                with self.assertRaises(AssertionError):
+                    self.check_bundle(parallel=True)
+                self.assertFalse(self.report.exists())
+                self.assertNotIn("Bundled Node", self.log.getvalue())
+                self.assertNotIn("synthetic-private-output", self.log.getvalue())
+
+    def test_parallel_discovery_disagreement_fails_before_node(self):
+        self.fixture("pass")
+        self.research_fixture("pass")
+        with (self.source / "tests/test_research_reliability.py").open("a", encoding="utf-8") as stream:
+            stream.write("if 'research' in sys.argv:\n"
+                         "    class Extra(unittest.TestCase):\n"
+                         "        def test_extra(self): pass\n")
+        with self.assertRaisesRegex(AssertionError, "coverage"):
+            self.check_bundle(parallel=True)
+        self.assertFalse(self.report.exists())
+        self.assertNotIn("Bundled Node", self.log.getvalue())
+
+    def test_parallel_shared_deadline_stops_and_reaps_both_children(self):
+        self.fixture("time.sleep(30)")
+        self.research_fixture("time.sleep(30)")
+        processes = []
+        launch = subprocess.Popen
+
+        def observe(*args, **kwargs):
+            process = launch(*args, **kwargs)
+            processes.append(process)
+            return process
+
+        self.assertEqual(check_upgrade.BUNDLE_SECONDS, 240)
+        with patch.object(check_upgrade, "BUNDLE_SECONDS", 2), \
+                patch.object(subprocess, "Popen", side_effect=observe), \
+                patch.object(check_upgrade, "PROGRESS_INTERVAL", .2):
+            with self.assertRaisesRegex(AssertionError, "timed out"):
+                self.check_bundle(parallel=True)
+        self.assertEqual(len(processes), 2)
+        self.assertTrue(all(process.returncode is not None for process in processes))
+        self.assertFalse(self.report.exists())
+        self.assertIn("active=test_research_reliability.Research.test_c", self.log.getvalue())
+        self.assertIn("active=test_peer_answers.Case.test_b", self.log.getvalue())
+
+    def test_grouping_cannot_discard_suite_level_validation(self):
+        self.fixture("pass")
+        self.research_fixture("pass")
+        with (self.source / "tests/test_peer_answers.py").open("a", encoding="utf-8") as f:
+            f.write("class Checked(unittest.TestSuite):\n"
+                    "    def run(self, result, debug=False):\n"
+                    "        raise RuntimeError('required fixture failed')\n"
+                    "def load_tests(loader, suite, pattern):\n"
+                    "    return Checked(suite)\n")
+        with self.assertRaises(AssertionError):
+            self.check_bundle(parallel=True)
+        self.assertFalse(self.report.exists())
+        self.assertNotIn("Bundled Node", self.log.getvalue())

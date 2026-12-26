@@ -1,5 +1,6 @@
 """Offline smoke test of release ZIPs. Does not start Codex, DSH or cleanup."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 import os
@@ -13,14 +14,15 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from build_release import DSH_TESTS, V1, V2, package_files
-from verify_matrix import unique_keys, validate
+from verify_matrix import group_for, unique_keys, validate
 
+BUNDLE_SECONDS = 240
 PROGRESS_INTERVAL = 30
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.19", V1),
-    ("dsh-codex-task", "v2.2.29", V2),
+    ("codex-team", "v1.6.20", V1),
+    ("dsh-codex-task", "v2.2.30", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
 NOTES = "\ufeff# 自定义说明  \r\n".encode()
@@ -122,32 +124,38 @@ def timing_summary(path):
     return " ".join([f"completed={len(completed)}/{expected} active={active} slowest=[{slowest}]", *issues[:5]])
 
 
-def bundled_tests(source, home):
+def bundled_tests(source, home, *, parallel=False):
     for rel in DSH_TESTS:
         check((source / rel).is_file(), f"missing bundled test: {rel}")
 
-    def execute(command, *, progress=None, **extra):
+    def execute(command, *, progress=None, group=None, start=None, **extra):
         started = time.monotonic()
         label = "Python" if progress else "node"
+        if group:
+            label += f" ({group})"
 
         def heartbeat():
             while not done.wait(PROGRESS_INTERVAL):
                 elapsed = time.monotonic() - started
-                print(f"  Bundled Python running elapsed={elapsed:.1f}s {timing_summary(progress)}", flush=True)
+                print(f"  Bundled {label} running elapsed={elapsed:.1f}s {timing_summary(progress)}", flush=True)
 
         if progress:
             done = threading.Event()
             observer = threading.Thread(target=heartbeat, daemon=True)
             observer.start()
         try:
-            # Avoid Python capture pipes. On Windows a descendant retaining a
-            # pipe handle can block the cleanup read after a timed-out child.
-            result = subprocess.run(command, cwd=source, env={**isolated_environment(home), **extra},
+            # Each worker has a private home and no captured Python output.
+            # One shared deadline covers both workers, including launch skew.
+            root = progress.parent if group else home
+            timeout = BUNDLE_SECONDS if start is None else max(0, start + BUNDLE_SECONDS - time.monotonic())
+            result = subprocess.run(command, cwd=source, env={**isolated_environment(root), **extra},
                                     stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL if progress else subprocess.PIPE,
-                                    encoding="utf-8", errors="replace", timeout=240)
-        except subprocess.TimeoutExpired as error:
-            raise AssertionError(f"Bundled {label} timed out after {error.timeout:g}s") from None
+                                    encoding="utf-8", errors="replace", timeout=timeout)
+            if start is not None and time.monotonic() - start > BUNDLE_SECONDS:
+                raise subprocess.TimeoutExpired(command, BUNDLE_SECONDS)
+        except subprocess.TimeoutExpired:
+            raise AssertionError(f"Bundled {label} timed out after {BUNDLE_SECONDS:g}s") from None
         finally:
             if progress:
                 done.set()
@@ -159,27 +167,59 @@ def bundled_tests(source, home):
 
     # -I -S excludes the runner's directory, user paths and installed packages.
     # Publish the ID list only after both test processes have succeeded.
-    with TemporaryDirectory(dir=home) as staging:
-        report = Path(staging) / "python-results"
-        progress = Path(staging) / "timing"
-        execute([sys.executable, "-I", "-S", "-B", "-X", "utf8", HERE / "verify_matrix.py", "run",
-                 "--progress", progress], progress=progress, GITHUB_OUTPUT=str(report))
+    platform = "windows" if sys.platform == "win32" else sys.platform
+
+    def python_tests(group=None):
+        directory = Path(staging)
+        if group:
+            directory /= group
+            directory.mkdir()
+        report = directory / "python-results"
+        progress = directory / "timing"
+        command = [sys.executable, "-I", "-S", "-B", "-X", "utf8", HERE / "verify_matrix.py", "run",
+                   "--progress", progress]
+        if group:
+            command.extend(["--group", group])
+        execute(command, progress=progress, group=group, start=start, GITHUB_OUTPUT=str(report))
         try:
             line, = report.read_text(encoding="utf-8").splitlines()
             key, raw = line.split("=", 1)
             results = json.loads(raw, object_pairs_hook=unique_keys)
-            platform = "windows" if sys.platform == "win32" else sys.platform
-            validate(results, platform)
+            if group:
+                inventory = results.pop("inventory")
+                if not isinstance(inventory, list) or not all(isinstance(name, str) for name in inventory):
+                    raise ValueError("Invalid inventory")
+            ids = validate(results, platform)
             if key != platform or not results["passed"]:
                 raise ValueError("Incomplete coverage")
-        except (OSError, ValueError):
+            if group and (len(inventory) != len(set(inventory))
+                          or ids != {name for name in inventory if group_for(name) == group}):
+                raise ValueError("Incomplete group")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
             raise AssertionError("Bundled Python missing or invalid coverage") from None
+        return results, inventory if group else None
+
+    with TemporaryDirectory(dir=home) as staging:
+        start = time.monotonic() if parallel else None
+        if parallel:
+            # Wait for both subprocess.run calls to reap their children, even
+            # if the first group fails. There is no second timeout budget.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                (results, expected), (other, discovered) = pool.map(python_tests, ("main", "research"))
+            check(discovered == expected, "Bundled Python coverage inventories differ")
+            for key in ("passed", "skipped"):
+                results[key] = sorted(results[key] + other[key])
+            check(validate(results, platform) == set(expected), "Incomplete bundled Python coverage")
+            print(f"  Bundled Python elapsed={time.monotonic() - start:.3f}s total", flush=True)
+        else:
+            results, _ = python_tests()
     print(f"  Bundled Python passed {len(results['passed'])} tests and skipped {len(results['skipped'])}")
     node = execute(["node", "--test", "--test-reporter=tap", "tests/test_dsh_native.cjs", "tests/test_abort.cjs"])
     summary = re.search(r"^# pass ([1-9]\d*)\s*$", node, re.MULTILINE)
     check(summary, "Bundled Node tests had no passing results")
     print(f"  Bundled Node passed {summary.group(1)} tests")
     if "GITHUB_OUTPUT" in os.environ:
+        line = platform + "=" + json.dumps(results, separators=(",", ":"))
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
             print(line, file=stream)
 
@@ -307,7 +347,7 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
     old, old_payload = release(dist / previous / (name + ".zip"), root / "旧版本 解压", False)
     new, payload = release(dist / current / (name + ".zip"), root / "新版本 解压", True)
     if bundled and dsh:
-        bundled_tests(new, root)
+        bundled_tests(new, root, parallel=True)
     for upgrade in (False, True):
         home = root / name / ("升级 安装" if upgrade else "首次 安装")
         profile = home / ("profiles/desktop/cordis.patch.yml" if dsh else "AGENTS.md")

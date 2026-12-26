@@ -20,12 +20,16 @@ share a hot task. The other visits use a seeded rotation of cold tasks.
 Read acquisition includes the first statement returning a snapshot. It is
 an upper bound on the lock wait. "polls" counts observed SQLITE_BUSY returns
 to Python, never SQLite's internal native retries. The per-writer progress
-fraction is measured when the first message writer finishes.
+fraction is measured when the first message writer finishes. "held" spans
+successful BEGIN through transaction exit (including commit, if any). The
+first 300 ms dispatch BEGIN divides sender writes into those that finished
+before, overlapped, or began at/after that point. No switch means all before.
+This timing establishes exposure, not causality.
 """
 
 import argparse
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import json
 import math
@@ -57,7 +61,7 @@ def percentile(samples):
 def writer_tail(samples):
     """Largest component of each of the slowest ceil(1%) message writes.
 
-    Join by operation only for the one-connection, one-commit senders.
+    Join by operation only for the one-commit-per-message senders.
     The runner has read-only and setup transactions on a different cadence.
     """
     phases = ("begin", "write_body", "commit")
@@ -181,7 +185,24 @@ def address(writer, index, routes, seed, skew):
     return actor, recipient, f"r{target}"
 
 
-def meter(name, samples, progress, polls):
+def exposure(rows, switch_ns):
+    groups = dict(before=0, overlap=0, after=0)
+    for name, row in rows.items():
+        if name.startswith("writer"):
+            writes = row["samples"].get("write", [])
+            if len(writes) != len(row["progress"]):
+                raise ValueError("Cannot pair completed writes with timestamps")
+            for end, elapsed in zip(row["progress"], writes):
+                if switch_ns is None or end <= switch_ns:
+                    groups["before"] += 1
+                elif end - elapsed < switch_ns:
+                    groups["overlap"] += 1
+                else:
+                    groups["after"] += 1
+    return groups
+
+
+def meter(name, samples, progress, polls, admissions=None):
     connect = sqlite3.connect
 
     class Meter(sqlite3.Connection):
@@ -189,14 +210,29 @@ def meter(name, samples, progress, polls):
         begin_start = None
         acquired = None
         reading = False
+        short = False
+        prior_changes = None
+
+        def __enter__(self):
+            if self.prior_changes is not None:
+                self.reading = self.immediate = self.short = False
+                self.acquired = self.begin_start = None
+                self.opened = clock()
+            self.prior_changes = self.total_changes
+            return super().__enter__()
 
         def execute(self, sql, *args, **kwargs):
+            if admissions is not None and sql == "PRAGMA busy_timeout=300":
+                self.short = True
             if sql == "BEGIN":
                 self.reading = True
                 self.begin_start = clock()
             elif sql.startswith("BEGIN IMMEDIATE"):
                 if not self.immediate:
                     self.begin_start = clock()
+                    if self.short:
+                        admissions.setdefault("first_short_ns", self.begin_start)
+                        admissions["short_begins"] = admissions.get("short_begins", 0) + 1
                 self.immediate = True
             elif not (self.reading and self.acquired is None
                       and (sql.startswith("SELECT") or sql == "PRAGMA schema_version")):
@@ -218,13 +254,15 @@ def meter(name, samples, progress, polls):
             return super().executescript(sql, *args, **kwargs)
 
         def __exit__(self, *args):
-            changing = self.total_changes > 0
+            changing = self.total_changes > (self.prior_changes or 0)
             before = clock()
             result = super().__exit__(*args)
             after = clock()
             if args[0] is None:
                 if self.acquired is not None:
                     samples["read_body" if self.reading else "write_body"].append(before - self.acquired)
+                    if not self.reading:
+                        samples["held"].append(after - self.acquired)
                 if changing:
                     samples["commit"].append(after - before)
                     samples["write"].append(after - self.opened)
@@ -244,7 +282,86 @@ def meter(name, samples, progress, polls):
     return instrument
 
 
-def worker(root, name, routes, rounds, seed, skew):
+def _writer_identity(path):
+    info = path.stat()
+    if not info.st_ino:
+        raise ValueError("Missing file identity for writer experiment")
+    return info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode
+
+
+@contextmanager
+def experimental_writer(board, db, mode):
+    """Reproduce rejected contenders only on synthetic boards owned by the probe."""
+    path = Path(db).absolute()
+    owner = os.getpid()
+    enabled = True
+    resolved = path.resolve(strict=True)
+    original = _writer_identity(resolved)
+    reuse = os.access in os.supports_effective_ids
+    last_commit = None
+
+    def check_path():
+        if _writer_identity(path) != original or (
+                reuse and not os.access(path, os.R_OK | os.W_OK, effective_ids=True)):
+            raise board.BoardError("board_identity", "Board or access changed during message writer scope")
+
+    def send(*, actor, to, kind, body, task=None, reply_to=None):
+        nonlocal enabled, last_commit
+        if not enabled or os.getpid() != owner:
+            raise board.BoardError("writer_closed", "Open a new message writer")
+        # Any exception leaves the handle unusable, including ambiguous commit errors.
+        enabled = False
+        try:
+            board.identifier(actor)
+            board.identifier(to)
+            if task is not None:
+                board.identifier(task)
+            if kind not in board.MESSAGE_KINDS or not isinstance(body, str) or not body.strip():
+                raise ValueError
+            if reply_to is not None and (type(reply_to) is not int or not 1 <= reply_to < 2**63):
+                raise ValueError
+        except (argparse.ArgumentTypeError, TypeError, ValueError) as exc:
+            raise board.BoardError("usage", "Invalid message arguments") from exc
+        args = argparse.Namespace(actor=actor, to=to, kind=kind, body=body, task=task, reply_to=reply_to)
+        if last_commit is not None and mode == "yield":
+            time.sleep(0)
+        elif last_commit is not None and mode == "gap":
+            # Preserve a short gap for other users of the board when removing
+            # connection setup. No transaction, lock or snapshot spans this wait.
+            remaining = 150_000 - (time.monotonic_ns() - last_commit)
+            if remaining > 0:
+                time.sleep(remaining / 1e9)
+        check_path()
+        with (nullcontext(shared) if reuse else closing(board.connect(resolved))) as conn, conn:
+            board.begin_write(conn, dispatch=mode == "poll")
+            check_path()
+            board.project(conn)
+            result = board.tell(conn, args)
+            check_path()
+        try:
+            check_path()
+        except (OSError, board.BoardError) as exc:
+            raise board.BoardError("message_uncertain", "Board changed after commit. Check before any resend") from exc
+        if reuse and mode in ("gap", "yield"):
+            last_commit = time.monotonic_ns()
+        enabled = True
+        return result
+
+    # Without an effective-ID access check, reopen per message.
+    with (closing(board.connect(resolved)) if reuse else nullcontext()) as shared:
+        try:
+            yield send
+        finally:
+            enabled = False
+
+
+def mailbox(board, reuse):
+    if reuse:
+        return experimental_writer(board, DB, reuse)
+    return nullcontext(lambda **data: board.run(SimpleNamespace(db=DB, command="tell", action=board.tell, **data)))
+
+
+def worker(root, name, routes, rounds, seed, skew, reuse=False):
     sys.path[:0] = [str(root / "scripts"), str(root / "tests")]
     import auto_run
     import board
@@ -253,7 +370,8 @@ def worker(root, name, routes, rounds, seed, skew):
     progress = []
     busy = 0
     polls = Counter()
-    instrument = meter(name, samples, progress, polls)
+    admissions = {}
+    instrument = meter(name, samples, progress, polls, admissions if name == "dispatch" else None)
 
     if name == "dispatch":
         action = prepare(routes)
@@ -263,15 +381,17 @@ def worker(root, name, routes, rounds, seed, skew):
     start = int(Path("go").read_text())
     initial = io_counts()
     cpu = time.process_time_ns()
-    with patch.object(sqlite3, "connect", instrument):
+    outbox = mailbox(board, reuse if name.startswith("writer") else None)
+    with patch.object(sqlite3, "connect", instrument), outbox as send:
         for index in range(1 if name == "dispatch" else rounds):
             try:
                 if name == "dispatch":
                     action()
                 elif name.startswith("writer"):
                     sender, recipient, task = address(int(name[6:]), index, routes, seed, skew)
-                    board.run(SimpleNamespace(db=DB, command="tell", action=board.tell, actor=sender, to=recipient,
-                                              kind="evidence", body=f"{name}/{index}", task=task, reply_to=None))
+                    before = clock()
+                    send(actor=sender, to=recipient, kind="evidence", body=f"{name}/{index}", task=task, reply_to=None)
+                    samples["call"].append(clock() - before)
                 else:
                     with auto_run.transaction(DB, write=False) as db:
                         snapshot = board.status(db, None, include_events=False)
@@ -282,11 +402,16 @@ def worker(root, name, routes, rounds, seed, skew):
                 if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
                     raise
                 busy += 1  # Do not retry or hide a missed write.
+                break
     elapsed = clock() - start
     cpu_ms = round((time.process_time_ns() - cpu) / 1e6, 3)
     io = {k: v - initial[k] for k, v in io_counts().items() if k in initial}
     stats = dict(samples=samples, polls=dict(polls), progress=[t - start for t in progress], elapsed=elapsed, busy=busy, cpu_ms=cpu_ms,
                  peak_rss_bytes=peak_rss(), linux_io=io or None)
+    if name == "dispatch":
+        first = admissions.pop("first_short_ns", None)
+        stats["first_short_ns"] = first - start if first is not None else None
+        stats["short_begins"] = admissions.get("short_begins", 0)
     Path(name + ".json").write_text(json.dumps(stats))
 
 
@@ -337,14 +462,16 @@ def run(folder, config):
                CODEX_HOME=str(folder / "codex"), DSH_HOME=str(folder / "dsh"))
     entry = ("import runpy, sys\nfrom pathlib import Path\n"
              "runpy.run_path(sys.argv[1])['worker'](Path(sys.argv[2]), sys.argv[3], int(sys.argv[4]), "
-             "int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7]))")
+             "int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7]), sys.argv[8])")
     processes = []
     journal = {kind: 0 for kind in ("journal", "wal", "shm")}
     try:
         for name in names:
             processes.append(subprocess.Popen(
-                [sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", entry, Path(__file__).resolve(),
-                 config.root, name, str(config.routes), str(config.rounds), str(config.seed), str(int(config.skew))],
+                [sys.executable, "-I", "-S", "-B", "-X", "utf8", "-X", "pycache_prefix=cold",
+                 "-c", entry, Path(__file__).resolve(),
+                 config.root, name, str(config.routes), str(config.rounds), str(config.seed), str(int(config.skew)),
+                 config.reuse_writer or ""],
                 cwd=folder, env=env, stdin=subprocess.DEVNULL))
         deadline = time.monotonic() + 240
         started = False
@@ -373,6 +500,9 @@ def run(folder, config):
                 process.kill()
             process.wait()
     rows = {name: json.loads((folder / (name + ".json")).read_text()) for name in names}
+    switch = rows["dispatch"].pop("first_short_ns")
+    rows["dispatch"]["first_short_ms"] = round(switch / 1e6, 3) if switch is not None else None
+    exposed = exposure(rows, switch)
     first_finish = min(row["elapsed"] for name, row in rows.items() if not name.startswith("reader"))
     first_sender = min(row["elapsed"] for name, row in rows.items() if name.startswith("writer"))
     samples = defaultdict(list)
@@ -392,7 +522,7 @@ def run(folder, config):
     result = verify(folder, config)
     sent = [row["at_first_sender"] for name, row in rows.items() if name.startswith("writer")]
     elapsed = max(row["elapsed_ms"] for row in rows.values())
-    result.update(seed=config.seed, skew=config.skew, elapsed_ms=elapsed,
+    result.update(seed=config.seed, reuse_writer=config.reuse_writer, skew=config.skew, elapsed_ms=elapsed, writer_exposure=exposed,
                   messages_per_second=round(result["messages"] * 1000 / elapsed, 3),
                   min_sender_fraction=round(min(sent) / config.rounds, 5))
     result.update(synthetic=True, routes=config.routes, rounds=config.rounds, sampled_peak_bytes=journal,
@@ -417,6 +547,8 @@ def main():
     parser.add_argument("--readers", type=int, default=1)
     parser.add_argument("--seed", type=int, default=501)
     parser.add_argument("--skew", action="store_true", help="Distinct senders, 80 percent hot task visits")
+    parser.add_argument("--reuse-writer", choices=("reuse", "poll", "yield", "gap"),
+                        help="Reproduce a synthetic-only writer experiment")
     config = parser.parse_args()
     if config.skew and config.routes < 2:
         parser.error("--skew requires at least 2 routes")

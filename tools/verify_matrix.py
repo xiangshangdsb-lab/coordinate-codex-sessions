@@ -70,7 +70,23 @@ def append(path, text):
         print(text, file=stream)
 
 
-def run(progress=None):
+def cases(suite):
+    # Flattening an overridden run() can silently drop required suite fixtures.
+    if type(suite) is not unittest.TestSuite:
+        raise ValueError("Custom test suites cannot be split into bundle groups")
+    for item in suite:
+        if isinstance(item, unittest.BaseTestSuite):
+            yield from cases(item)
+        else:
+            yield item
+
+
+def group_for(name):
+    # Keep tests that launch child processes in the original worker.
+    return "research" if name.startswith("test_research_") else "main"
+
+
+def run(progress=None, group=None):
     platform = "windows" if sys.platform == "win32" else sys.platform
     # Only the runner may publish results. Inherited test subprocesses get neither file.
     output = os.environ.pop("GITHUB_OUTPUT", None)
@@ -78,6 +94,13 @@ def run(progress=None):
     sys.path.insert(0, str(Path.cwd()))
     suite = unittest.defaultTestLoader.discover("tests")
     expected = suite.countTestCases()
+    if group:
+        discovered = list(cases(suite))
+        inventory = sorted(case.id() for case in discovered)
+        if len(set(inventory)) != expected or len(inventory) != expected:
+            raise ValueError("Invalid test discovery")
+        suite = unittest.TestSuite(case for case in discovered if group_for(case.id()) == group)
+        expected = suite.countTestCases()
     if progress:
         print("count", expected, file=progress, flush=True)
         for error in unittest.defaultTestLoader.errors:
@@ -101,6 +124,9 @@ def run(progress=None):
               "skipped": sorted(test.id() for test, _ in result.skipped)}
     if len(validate(report, platform)) != result.testsRun or result.testsRun != expected:
         raise ValueError("Incomplete test results")
+    if group:
+        # A single worker's result is deliberately not a valid matrix report.
+        report["inventory"] = inventory
     raw = json.dumps(report, separators=(",", ":"))
     if output is None:
         print(raw)
@@ -155,16 +181,17 @@ if __name__ == "__main__":
     actions = parser.add_subparsers(dest="command", required=True)
     runner = actions.add_parser("run", help="run the tests in the current working directory")
     runner.add_argument("--progress", type=Path, help="exclusive, temporary timing file for the bundle verifier")
+    runner.add_argument("--group", choices=("main", "research"), help="isolated ZIP worker")
     actions.add_parser("check", help="compare Windows and Linux reports").add_argument(
         "--bundled", action="store_true", help="label the summary for the DSH ZIP")
     args = parser.parse_args()
     try:
         if args.command == "run":
             if args.progress is None:
-                run()
+                run(group=args.group)
             else:
                 with args.progress.open("x", encoding="utf-8") as progress:
-                    run(progress)
+                    run(progress, group=args.group)
         else:
             check(bundled=args.bundled)
     except (OSError, ValueError) as error:

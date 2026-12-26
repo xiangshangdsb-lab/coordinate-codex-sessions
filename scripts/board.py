@@ -557,7 +557,25 @@ def _last_key(conn, section, actor):
     return last
 
 
-def _chunk(conn, section, cutoff, after, actor, task, unread, reverse, limit):
+def _event_detail(raw, kind, decode):
+    if not isinstance(raw, str):
+        raise ValueError("Invalid detail encoding")
+    detail = decode(raw)
+    if not isinstance(detail, dict):
+        raise ValueError("Invalid event")
+    # SQLite TEXT was already decoded as strict UTF-8. Only a JSON escape
+    # could introduce a lone surrogate. Validate decoded keys AND values in
+    # that case, including nested ones. The runner can archive a peer string
+    # interrupted mid-pair, but no other field receives that exception.
+    if "\\u" in raw and re.search(r"\\u[dD][89a-fA-F]", raw):
+        checked = detail
+        if kind == "unverified_peer_reply" and isinstance(detail.get("text"), str):
+            checked = {k: v for k, v in detail.items() if k != "text"}
+        json.dumps(checked, ensure_ascii=False).encode("utf-8")
+    return detail
+
+
+def _chunk(conn, section, cutoff, after, actor, task, unread, reverse, limit, encode, decode, lines):
     if cutoff is None:
         return [], None, False
     table, key, fields = _PAGE_SOURCES[section]
@@ -590,37 +608,38 @@ def _chunk(conn, section, cutoff, after, actor, task, unread, reverse, limit):
             keys.append(item)
     if not keys:
         return [], through, more
-    marks = ",".join("?" for _ in keys)
+    # Keep the recipient restriction on both queries. For an unfiltered
+    # window the endpoints select exactly the same keys in this transaction.
+    # Sparse reads still look up only the records selected by the first pass.
+    if task is None and not unread:
+        selected = f"{key} BETWEEN ? AND ?"
+        params = (keys[-1], keys[0]) if reverse else (keys[0], keys[-1])
+    else:
+        selected = f"{key} IN ({','.join('?' for _ in keys)})"
+        params = keys
+    names = fields.split(",")
     size = 2  # ASCII JSON list, including brackets. Never split a record.
     items = []
     for row in conn.execute(
-            f"SELECT {fields} FROM {table} WHERE {scope} AND {key} IN ({marks}) ORDER BY {key} {order}",
-            [*scope_values, *keys]):
-        item = dict(row)
+            f"SELECT {fields} FROM {table} WHERE {scope} AND {selected} ORDER BY {key} {order}",
+            [*scope_values, *params]):
+        item = dict(zip(names, row))
         if item[key] != keys[len(items)]:
             raise BoardError("page_corrupt", "Page keys do not match the selected rows")
         if section == "events":
-            if not isinstance(item["detail"], str):
-                raise ValueError("Invalid detail encoding")
-            item["detail"] = json.loads(item["detail"], object_pairs_hook=_checked_object)
-            if not isinstance(item["detail"], dict):
-                raise ValueError("Invalid event")
-            # The runner archives incomplete peer text with JSON escapes,
-            # even if the peer disconnected halfway through a surrogate pair.
-            detail = item["detail"]
-            if item["kind"] == "unverified_peer_reply" and isinstance(detail.get("text"), str):
-                detail = {k: v for k, v in detail.items() if k != "text"}
-            json.dumps(detail, ensure_ascii=False).encode("utf-8")
+            item["detail"] = _event_detail(item["detail"], item["kind"], decode)
         elif section == "inbox" and not isinstance(item["body"], str):
             raise ValueError("Invalid message")
         elif section == "tasks":
             _related(conn, item)
-        size += len(json.dumps(item, allow_nan=False)) + (2 if items else 0)
+        # Measure the exact ASCII that the JSONL consumer will receive.
+        encoded = encode(item)
+        size += len(encoded) + (2 if items else 0)
         if size > _PAGE_BYTES:
             if not items:
                 raise _too_large()
-            return items, items[-1][key], True
-        items.append(item)
+            return items, keys[len(items) - 1], True
+        items.append(encoded if lines else item)
     if len(items) != len(keys):
         raise BoardError("page_corrupt", "Page is missing selected rows")
     return items, through, more
@@ -637,6 +656,15 @@ def read_pages(db, view, *, actor=None, task=None, unread=False, limit=64, rever
     The continuation is private to this generator. SQLite data_version is only
     comparable on the same open connection. Never hold a transaction at yield.
     """
+    yield from _checked_pages(db, view, False, actor=actor, task=task, unread=unread, limit=limit, reverse=reverse)
+
+
+def read_page_lines(db, view, **options):
+    """Yield the same checked pages as ASCII JSON strings, without line terminators."""
+    yield from _checked_pages(db, view, True, **options)
+
+
+def _checked_pages(db, view, lines, *, actor=None, task=None, unread=False, limit=64, reverse=False):
     if (view not in ("events", "inbox", "tasks", "snapshot") or (view == "inbox") != (actor is not None)
             or (unread and view != "inbox") or (task is not None and view not in ("inbox", "events"))
             or type(reverse) is not bool or type(unread) is not bool
@@ -647,7 +675,7 @@ def read_pages(db, view, *, actor=None, task=None, unread=False, limit=64, rever
         if name is not None and (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name)):
             raise BoardError("usage", "Invalid actor or task identifier")
     try:
-        yield from _read_pages(db, view, sections, actor, task, unread, limit, reverse)
+        yield from _read_pages(db, view, sections, actor, task, unread, limit, reverse, lines)
     except (ValueError, RecursionError, TypeError, IndexError):
         raise BoardError("page_corrupt", "Invalid page data. Discard the incomplete read") from None
     except sqlite3.DataError:
@@ -656,7 +684,9 @@ def read_pages(db, view, *, actor=None, task=None, unread=False, limit=64, rever
         raise BoardError("page_database", "Cannot read board. Discard all pages and check the database") from None
 
 
-def _read_pages(db, view, sections, actor, task, unread, limit, reverse):
+def _read_pages(db, view, sections, actor, task, unread, limit, reverse, lines):
+    encode = json.JSONEncoder(allow_nan=False).encode
+    decode = json.JSONDecoder(object_pairs_hook=_checked_object).decode
     source = Path(db).absolute()
     path = source.resolve()
     file_id = _identity(path)[0]
@@ -687,13 +717,19 @@ def _read_pages(db, view, sections, actor, task, unread, limit, reverse):
                             raise BoardError("board_missing", "Initialize the board first")
                         bounds = {kind: _last_key(conn, kind, actor) for kind in sections}
                     items, through, more = _chunk(conn, section, bounds[section], after,
-                                                  actor, task, unread, reverse, limit)
+                                                  actor, task, unread, reverse, limit, encode, decode, lines)
                     if _identity(source) != stamp:
                         raise BoardError("page_invalidated", "Board replaced. Discard all pages and read again")
                 sequence += 1
-                yield dict(view=view, section=section, sequence=sequence, reverse=reverse, actor=actor,
-                           task=task, unread=unread, cutoff=bounds[section], after=after, through=through,
-                           more=more or section != sections[-1], items=items)
+                header = dict(view=view, section=section, sequence=sequence, reverse=reverse, actor=actor,
+                              task=task, unread=unread, cutoff=bounds[section], after=after, through=through,
+                              more=more or section != sections[-1])
+                if lines:
+                    # Only join whole, already validated JSON values. Never splice database text.
+                    yield json.dumps(header)[:-1] + ', "items": [' + ", ".join(items) + "]}"
+                else:
+                    header["items"] = items
+                    yield header
                 if not more:
                     break
                 after = through
@@ -796,9 +832,10 @@ def parse(argv):
     return parser.parse_args(argv)
 
 
-def run(args):
+def run(args, *, json_lines=False):
     if args.command == "page":
-        read = read_pages if args.stream else read_page
+        stream = read_page_lines if json_lines else read_pages
+        read = stream if args.stream else read_page
         return read(args.db, args.view, actor=args.actor, task=args.task, unread=args.unread,
                     limit=args.limit, reverse=args.reverse)
     if args.command == "inbox":
@@ -819,11 +856,11 @@ def run(args):
 def main(argv=None):
     try:
         args = parse(argv)
-        result = run(args)
+        result = run(args, json_lines=True)
         if args.command == "page" and args.stream:
             with closing(result) as pages:
-                for page in pages:
-                    print(json.dumps(page), flush=True)
+                for line in pages:
+                    print(line, flush=True)
             return 0
     except BoardError as exc:
         error = {"error": exc.code, "message": str(exc)}

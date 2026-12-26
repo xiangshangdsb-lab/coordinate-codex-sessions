@@ -10,8 +10,8 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.20](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.20/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
-| DeepSeek Harness | [DSH-Codex Task v2.2.30](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.30/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
+| Codex | [Codex Team v1.6.21](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.21/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| DeepSeek Harness | [DSH-Codex Task v2.2.31](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.31/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
 
@@ -31,9 +31,11 @@
 
 在大任务板上，用 `python scripts/board.py --db <任务板路径> page events --reverse --limit 64` 查看最新 64 条事件。也能按收件人或任务筛选，逐页读取公开快照。分页需要 Python 3.11 或更新版本。完整遍历期间若任务板发生变化，丢弃本次结果并重新开始。原有 `status` 和 `inbox` 仍可完整读取。
 
-调研完成一批派工后及时释放大段提示，减少同一批答复的重复解析。保留原文、全局约束、独立审阅和送达回执。本地用量统计默认关闭。
+批量导出用 `page snapshot --stream`。已核验的 JSON 直接用于输出，减少重复编码。原文、全局约束、独立审阅和送达回执保持完整。本地用量统计默认关闭。
 
-[分页命令与错误处理](references/workflow.md#大任务板的分页读取) · [本次实测与限制](references/bounded-reads.md) · [用量开关与恢复](references/delivery-usage.md) · [本次更新与验收范围](CHANGELOG.md#分页与长跑验收)
+受保护的调研任务板经本版成功初始化后，旧程序写入发送意图时也会核对任务权限。若有未核清的启动回执，请用本版恢复并核实原回合，处理完再回退。单独安装新版不会扫描或改动旧任务板。
+
+[分页命令与错误处理](references/workflow.md#大任务板的分页读取) · [本次实测与限制](references/stream-cost.md) · [用量开关与恢复](references/delivery-usage.md) · [本次更新与验收范围](CHANGELOG.md#分页编码与旧版回退保护)
 
 [更新细节与校验值](CHANGELOG.md) · [安装、升级与恢复](references/guide.md) · [开发分工](references/development.md) · [调研](references/automatic.md) · [DSH 使用说明](references/dsh.md)
 
