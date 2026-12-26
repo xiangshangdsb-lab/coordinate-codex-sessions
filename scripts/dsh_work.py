@@ -165,6 +165,14 @@ def fingerprint(value):
 
 
 def review_prompt(plan, task, candidate, *, feedback=None):
+    # Only project the prompt. Approval receipts and writeback still bind every
+    # frozen input, including paths owned by other tasks. Check roles may audit
+    # the whole wave, so retain their complete baseline even with read_files.
+    if task.get("role", "edit") == "edit":
+        scope = {path.casefold() for path in (*task["files"], *task.get("read_files", ()))}
+        candidate = {**candidate, "baseline_sha256": {
+            path: digest for path, digest in candidate["baseline_sha256"].items()
+            if path.casefold() in scope}}
     checks = ("Compare each replacement to the original. " if candidate["proposal"]["outcome"] == "edit"
               else "Require project evidence for no edits. ")
     if task.get("role") == "check":
@@ -175,7 +183,8 @@ def review_prompt(plan, task, candidate, *, feedback=None):
         candidate = {**candidate, "review_feedback": feedback[:500]}
     return (
         "Independently review the assigned proposal. Inspect source and tests with host tools. "
-        "Experiment only in scratch. Check baseline hashes for drift. Verify semantics, scope and interactions "
+        "Experiment only in scratch. Check scoped hashes for drift; digests bind the full wave. "
+        "Verify semantics, scope and interactions "
         "with other_proposals. " + checks +
         "For critical inputs outside candidates and read_files, return approved=false with reason exactly "
         'read_files: ["relative/path"] to freeze and recheck. Approve only if the assigned goal is met. '

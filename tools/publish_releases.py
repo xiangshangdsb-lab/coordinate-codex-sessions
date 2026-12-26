@@ -13,12 +13,14 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "减少多人互审输入和调研查询",
-     "主审提案保留全文，其他独立任务的长改动按需读取。旧任务沿用原有提示和签名。"
-     "调研批量读取任务状态，支持 `--status DIR --wait 30` 等待用户决定或结果。"),
-    (V2, "精简互审和调研，修复重复插件注册",
-     "减少无关联改动的重复发送和共用文件的重复摘要计算。继续逐项检查复核证据与工作区文件。"
-     "安装时检查已有插件的直接标识，字段顺序不同也能识别同名配置。"),
+    (V1, "减少状态查询和等待确认的重复读取",
+     "任务板批量读取状态，报告保留复核证据并省去未使用的事件历史。"
+     "密集进度消息不再反复读取同一确认请求；新请求及较短时限仍及时处理。"
+     "同时包含上一轮按需读取其他独立任务长改动的优化。"),
+    (V2, "精简复核输入，限制输出积压",
+     "复核说明只附当前编辑任务涉及的文件摘要，整批批准和写回仍验证全部冻结文件。"
+     "等待确认和状态查询减少重复读取，无界面验收按消费进度读取输出，避免整份日志积压。"
+     "同时包含上一轮互审、调研和插件注册优化。"),
 ]
 
 
@@ -50,7 +52,7 @@ def packages():
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#多人互审与调研调度)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#运行开销与复核输入)\n")
         yield tag, path, title, notes, digest
 
 

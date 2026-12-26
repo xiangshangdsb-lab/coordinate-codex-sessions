@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 import re
 import shutil
 import signal
@@ -242,31 +242,48 @@ class WindowsJob:
 
 
 def stdout_lines(stream, deadline, finished):
-    messages = Queue()
+    # Backpressure keeps a verbose host from buffering its whole transcript
+    # while collect() parses an earlier event. Individual events remain intact.
+    messages = Queue(maxsize=64)
+    stopped = threading.Event()
+
+    def enqueue(message):
+        while not stopped.is_set():
+            try:
+                messages.put(message, timeout=0.05)
+                return True
+            except Full:
+                if finished.is_set():
+                    return False
+        return False
 
     def read():
         try:
             with stream:
                 for line in stream:
-                    if finished.is_set():
+                    if finished.is_set() or not enqueue(line):
                         break
-                    messages.put(line)
         except OSError as error:
-            messages.put(error)
+            enqueue(error)
         finally:
-            messages.put(None)
+            enqueue(None)
 
     threading.Thread(target=read, daemon=True).start()
-    while True:
-        try:
-            message = messages.get(timeout=remaining(deadline, "reading its output"))
-        except Empty as error:
-            raise DSHTimeout("DSH timed out while reading its output") from error
-        if message is None:
-            return
-        if isinstance(message, OSError):
-            raise message
-        yield message
+    try:
+        while True:
+            try:
+                message = messages.get(timeout=remaining(deadline, "reading its output"))
+            except Empty as error:
+                raise DSHTimeout("DSH timed out while reading its output") from error
+            if message is None:
+                return
+            if isinstance(message, OSError):
+                raise message
+            yield message
+    finally:
+        # A caller can close the generator or time out with a full queue.
+        # Release the reader instead of leaving it blocked on a queue write.
+        stopped.set()
 
 
 def invoke(executable, install, project, runs, prompt, account, timeout, *, deadline=None):

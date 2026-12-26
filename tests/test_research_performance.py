@@ -110,3 +110,36 @@ class ScheduleReads(unittest.TestCase):
             self.assertEqual(actual["discussion"], expected["discussion"])
             self.assertIn("output", reads)
             self.assertNotIn("prompt", reads)
+
+    def test_report_keeps_review_evidence_without_reading_unused_event_history(self):
+        import sqlite3
+
+        def answer(data):
+            context = data["context"]
+            return review(context) if "submission" in context else work(context)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            plan = auto.normalize({"goal": "Compare", "acceptance": "Verify",
+                                   "routes": [route("one"), route("two", ["one"])]}, path)
+            runner = auto_run.Run(plan, path, Host(answer), 60, 2, 1)
+            expected = runner.execute()
+            connect = board.connect
+
+            def without_events(action, table, _column, *_):
+                if action == sqlite3.SQLITE_READ and table == "events":
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            def guarded(*args, **kwargs):
+                conn = connect(*args, **kwargs)
+                conn.set_authorizer(without_events)
+                return conn
+
+            before = runner.db.read_bytes()
+            with patch.object(board, "connect", guarded):
+                actual = runner.report("completed", "")
+            self.assertEqual(actual["routes"], expected["routes"])
+            self.assertEqual(actual["discussion"], expected["discussion"])
+            self.assertEqual(actual["unresolved_handoffs"], [])
+            self.assertEqual(runner.db.read_bytes(), before)

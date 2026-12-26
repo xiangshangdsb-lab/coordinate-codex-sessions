@@ -1145,7 +1145,7 @@ class Run:
 
     def report(self, status, message):
         with transaction(self.db, write=False) as conn:
-            snapshot = board.status(conn, SimpleNamespace())
+            snapshot = board.status(conn, SimpleNamespace(), include_events=False)
             for participant in snapshot["participants"]:
                 if participant["alias"] in self.peer_titles:
                     participant["title"] = self.peer_titles[participant["alias"]]

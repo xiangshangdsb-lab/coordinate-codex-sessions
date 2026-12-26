@@ -59,6 +59,7 @@ class _PendingCheck:
 
 _ROLLOUT_PATH_POLL = 0.15
 _ROLLOUT_CONTEXT_POLL = 0.05
+_INTERACTION_POLL = 0.2
 _REQUEST_TIMEOUT = 45
 _MCP_PREFLIGHT_TIMEOUT = 90
 _STARTUP_TIMEOUT = 90
@@ -231,6 +232,7 @@ class PeerRPC:
         self.approval_requests = {}
         self.interaction_dir = Path(interaction_dir) if interaction_dir is not None else None
         self.pending_interactions = {}
+        self._interaction_retry_at = {}
 
     def __enter__(self):
         if self.process is not None:
@@ -357,6 +359,7 @@ class PeerRPC:
         self.process = None
         pending_interactions = tuple(self.pending_interactions.values())
         self.pending_interactions.clear()
+        self._interaction_retry_at.clear()
         end = min(value for value in (deadline, self.deadline, time.monotonic() + 3.0)
                   if value is not None)
 
@@ -472,10 +475,14 @@ class PeerRPC:
                 remaining = self._remaining(deadline - time.monotonic())
                 try:
                     wait = min(remaining, 0.05) if poll else (
-                        min(remaining, 0.2) if self.pending_interactions else remaining
+                        min(remaining, _INTERACTION_POLL) if self.pending_interactions else remaining
                     )
                     if wake_at is not None:
                         wait = min(wait, max(0.0, wake_at - time.monotonic()))
+                    if self.pending_interactions:
+                        next_check = min(self._interaction_retry_at.get(ticket, 0.0)
+                                         for ticket, _ in self.pending_interactions.values())
+                        wait = min(wait, max(0.0, next_check - time.monotonic()))
                     message = self.messages.get(timeout=wait)
                     break
                 except Empty:
@@ -496,7 +503,11 @@ class PeerRPC:
                 _, original = self.pending_interactions[message["id"]]
                 if not peer_interaction.same_json(original, message):
                     raise PeerRPCError("Conflicting server requests share a pending interaction ID")
-                return
+                # A reply may have arrived since the previous poll. Resolve it
+                # before deciding whether this ID still names the same request.
+                self._reply_to_interactions(deadline, force=(message["id"],))
+                if message["id"] in self.pending_interactions:
+                    return
             if method == "item/tool/call":
                 result = self._bounded_io(lambda: self._tool_response(message["params"]),
                                           deadline, "Reading the peer workspace")
@@ -558,8 +569,14 @@ class PeerRPC:
                                   deadline, "Forwarding a peer interaction")
         self.pending_interactions[request_id] = (ticket, message)
 
-    def _reply_to_interactions(self, deadline):
+    def _reply_to_interactions(self, deadline, *, force=()):
         for request_id, (ticket, message) in tuple(self.pending_interactions.items()):
+            now = time.monotonic()
+            retry_at = self._interaction_retry_at.get(ticket, 0.0)
+            # A subsequent operation can have a shorter budget than the one
+            # that scheduled this check. Never defer its response past that budget.
+            if request_id not in force and now < retry_at < deadline:
+                continue
             response = self._bounded_io(
                 lambda: peer_interaction.get_response(self.interaction_dir, ticket, message),
                 deadline, "Reading a coordinator response",
@@ -567,10 +584,16 @@ class PeerRPC:
             if response is not None:
                 self._send({"id": request_id, "result": response}, deadline=deadline)
                 self._retire_interaction(request_id, deadline)
+            else:
+                # Progress from other peers must not cause a file read and a
+                # new IO worker for every notification. Keep short deadlines responsive.
+                self._interaction_retry_at[ticket] = now + min(
+                    _INTERACTION_POLL, max(0.01, (deadline - now) / 2))
 
     def _retire_interaction(self, request_id, deadline):
         pending = self.pending_interactions.pop(request_id, None)
         if pending is not None:
+            self._interaction_retry_at.pop(pending[0], None)
             self._bounded_io(lambda: self._remove_interaction(pending[0]), deadline, "Retiring a peer interaction")
 
     def _remove_interaction(self, ticket):

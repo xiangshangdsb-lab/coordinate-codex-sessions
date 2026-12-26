@@ -343,16 +343,26 @@ def ack(conn, args):
     return message(conn, args.message)
 
 
-def status(conn, _args):
+def status(conn, _args, *, include_events=True):
     current = project(conn)
     participants = [dict(row) for row in conn.execute("SELECT * FROM participants ORDER BY alias")]
-    tasks = [task(conn, row[0]) for row in conn.execute("SELECT id FROM tasks ORDER BY rowid")]
+    tasks = {}
+    for row in conn.execute("SELECT * FROM tasks ORDER BY rowid"):
+        record = dict(row, depends=[], resources=[])
+        del record["token"]
+        tasks[record["id"]] = record
+    for task_id, prerequisite in conn.execute(
+            "SELECT task_id, prerequisite FROM dependencies ORDER BY task_id, prerequisite"):
+        tasks[task_id]["depends"].append(prerequisite)
+    for task_id, name in conn.execute("SELECT task_id, name FROM resources ORDER BY task_id, name"):
+        tasks[task_id]["resources"].append(name)
     events = []
-    for row in conn.execute("SELECT * FROM events ORDER BY id"):
-        record = dict(row)
-        record["detail"] = json.loads(record["detail"])
-        events.append(record)
-    return {"project": current, "participants": participants, "tasks": tasks, "events": events}
+    if include_events:
+        for row in conn.execute("SELECT * FROM events ORDER BY id"):
+            record = dict(row)
+            record["detail"] = json.loads(record["detail"])
+            events.append(record)
+    return {"project": current, "participants": participants, "tasks": list(tasks.values()), "events": events}
 
 
 def stop(conn, args):

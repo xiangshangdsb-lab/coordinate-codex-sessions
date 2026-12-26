@@ -56,7 +56,12 @@ class DispatchTests(unittest.TestCase):
                     self.assertEqual(set(data["other_proposals"]), self.tasks.keys() - {label})
                     self.assertEqual(data["proposal"] if label == "cart" else data["other_proposals"]["cart"],
                                      proposal)
-                    self.assertEqual(data["baseline_sha256"]["rules.md"], work.sha(b"limits"))
+                    expected_inputs = {
+                        "cart": {"cart.py": work.sha(b"old"), "rules.md": work.sha(b"limits")},
+                        "ui": {"ui.py": work.sha(b"ok")},
+                        "check": {path: work.sha(value) for path, value in self.before.items()},
+                    }
+                    self.assertEqual(data["baseline_sha256"], expected_inputs[label])
                     answer = {"approved": True, "reason": "Reviewed the entire wave"}
                 else:
                     self.assertEqual(root, label)
@@ -80,7 +85,8 @@ class DispatchTests(unittest.TestCase):
 
     def test_review_guidance_tracks_the_proposal_and_role(self):
         for label, outcome in (("cart", "edit"), ("ui", "satisfied"), ("check", "satisfied")):
-            candidate = {"proposal": {"outcome": outcome}, "other_proposals": {}}
+            candidate = {"proposal": {"outcome": outcome}, "other_proposals": {},
+                         "baseline_sha256": {path: work.sha(value) for path, value in self.before.items()}}
             prompt = work.review_prompt(self.plan, self.tasks[label], candidate)
             instruction = prompt.split("\n", 1)[0]
             self.assertEqual("test oracle" in instruction, label == "check")
@@ -184,11 +190,15 @@ class DispatchTests(unittest.TestCase):
                 code = work.main(["--workspace", str(root), "--run-dir", str(directory), "--plan", str(plan)])
                 self.assertEqual(code, 0, output.getvalue())
             self.assertEqual(calls, [set(self.tasks), set(self.tasks), {"cart"}, set(self.tasks)])
-            self.assertEqual(reviews[0]["ui"]["baseline_sha256"], expected)
+            self.assertEqual(reviews[0]["ui"]["baseline_sha256"],
+                             {path: expected[path] for path in ("cart.py", "rules.md")})
             expected["extra.md"] = work.sha(extra)
             self.assertEqual(work.load(directory / "transaction.json")["baseline"], expected)
-            for body in reviews[1].values():
-                self.assertEqual(body["baseline_sha256"], expected)
+            self.assertEqual(reviews[1]["ui"]["baseline_sha256"],
+                             {path: expected[path] for path in ("cart.py", "rules.md")})
+            self.assertEqual(reviews[1]["check"]["baseline_sha256"],
+                             {path: expected[path] for path in ("ui.py", "rules.md", "extra.md")})
+            self.assertEqual(reviews[1]["cart"]["baseline_sha256"], expected)
             self.assertNotEqual(reviews[0]["ui"]["combination_sha256"], reviews[1]["ui"]["combination_sha256"])
             self.assertEqual([sum(call.args[0] == data for call in digest.call_args_list)
                               for data in (shared, extra)], [1, 1])
@@ -202,6 +212,44 @@ class DispatchTests(unittest.TestCase):
                     target = data if scope == "plan" else data["tasks"][0]
                     target[key] = value
                     work.parse_plan(data)
+
+    def test_scoped_reviews_still_reject_drift_in_another_assignments_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            directory = root / "wave"
+            plan_path = root / "plan.json"
+            work.write_json(plan_path, self.plan)
+            for path, data in self.before.items():
+                (root / path).write_bytes(data)
+
+            def turns(prompts, timeout, schema):
+                if schema == work.PROPOSAL:
+                    replies = dict.fromkeys(prompts, json.dumps(
+                        dict(outcome="satisfied", summary="Checked existing behavior", edits=[])))
+                    replies["cart"] = json.dumps(dict(outcome="edit", summary="Updated cart", edits=[
+                        dict(path="cart.py", before="old", after="new")]))
+                    return replies
+                ui_review = json.loads(prompts["check"].split("\n", 1)[1])
+                self.assertEqual(ui_review["review_assignment"]["id"], "ui")
+                self.assertEqual(ui_review["baseline_sha256"], {"ui.py": work.sha(b"ok")})
+                # The cart's dependency is omitted from this review's prompt,
+                # but its change must invalidate the complete wave before writing.
+                (root / "rules.md").write_bytes(b"new user policy")
+                return dict.fromkeys(prompts, '{"approved":true,"reason":"Verified"}')
+
+            with patch.object(work, "PeerRPC") as transport, \
+                    redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()):
+                rpc = transport.return_value.__enter__.return_value
+                rpc.profiles = {}
+                rpc.start_root.side_effect = list(self.tasks)
+                rpc.run_turns.side_effect = turns
+                code = work.main(["--workspace", str(root), "--run-dir", str(directory),
+                                  "--plan", str(plan_path)])
+            self.assertEqual(code, 1, output.getvalue())
+            self.assertIn("rules.md", json.loads(output.getvalue())["error"])
+            self.assertEqual((root / "cart.py").read_bytes(), b"old")
+            self.assertEqual((root / "ui.py").read_bytes(), b"ok")
+            self.assertEqual((root / "rules.md").read_bytes(), b"new user policy")
 
     def test_bridge_checks_budget_before_starting_edit_or_research(self):
         with tempfile.TemporaryDirectory() as tmp, patch("auto.main") as research, patch("dsh_work.main") as edit:
