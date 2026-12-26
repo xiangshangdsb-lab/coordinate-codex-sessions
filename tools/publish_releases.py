@@ -13,15 +13,13 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "调研恢复沿用原派工与完整结果",
-     "调研工作、互审与复查会记住已观察到的原回合，短暂缺页或进程重启后继续等待，避免重复派工。"
-     "审批交互文件读写失败时保留同批已完成且验证通过的答复，并保留具体错误。"
-     "严格核对权限回执的 JSON 类型；标准输入中的过深开发计划返回结构化失败结果。"
-     "已有模型策略、独立复核和有限纠正保持一致。"),
-    (V2, "恢复调研并保留同批已完成答复",
-     "调研派工的观察事实保存到本地任务板，重启后也不会因短暂缺页重复执行已确认送达的任务。"
-     "审批交互文件异常不再丢失同批已验证答复；过深回答 JSON 返回明确错误。"
-     "权限回执严格区分数字与布尔值，保留合法默认值、旧别名和路径规范化兼容。"),
+    (V1, "少发重复汇总，减少无效认领",
+     "规划和汇总重启后继续核对已观察到的原回合，减少历史缺页导致的重复请求。"
+     "任务板跳过不符合指派条件的认领，轮询无需反复载入整段提示。"
+     "最终否决已确定时省去无效补问，保留独立复核和旧检查点回放。"),
+    (V2, "调研恢复与长回执提示",
+     "调研规划和汇总沿用已观察到的回合，大批指定任务减少无效认领，必要的重试仍使用完整原文。"
+     "工具通过 truncated_fields 标明结论、限制、复核意见、文件清单或错误中只显示了预览的字段。"),
 ]
 
 
@@ -53,7 +51,7 @@ def packages():
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#调研恢复与权限回执)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#调研重派与调度开销)\n")
         yield tag, path, title, notes, digest
 
 

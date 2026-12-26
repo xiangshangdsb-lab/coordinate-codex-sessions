@@ -86,6 +86,10 @@ class Checkpoint:
             self.data = {'version': 1, 'context': json.loads(_encode(context)), 'batches': []}
             self._save()
 
+    @property
+    def has_recorded_batch(self):
+        return self.index < len(self.data['batches'])
+
     def _save(self):
         auto.write_json(self.path, {'sha256': _digest(self.data), 'data': self.data},
                         ensure_ascii=True)

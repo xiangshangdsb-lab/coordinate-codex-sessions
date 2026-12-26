@@ -41,6 +41,65 @@ class StatusTests(unittest.TestCase):
             code = bridge.main()
         return code, json.loads(output.getvalue())["status"]
 
+    def status_view(self, receipt, expected_code=0):
+        write_json(self.path, receipt)
+        before = self.path.read_bytes()
+        args = ["bridge", "--workspace", str(self.root), "--run-dir", str(self.run_dir), "--status"]
+        with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(bridge.main(), expected_code)
+        self.assertEqual(self.path.read_bytes(), before)
+        return json.loads(output.getvalue())
+
+    def test_research_preview_flags_missing_tail_and_omitted_limits(self):
+        for limits in (["check"] * 16 + ["must not deploy"], ["x" * 500 + " do not deploy"]):
+            with self.subTest(count=len(limits)):
+                receipt = dict(self.receipt, status="completed", conclusion="证" * 6000 + " hold",
+                               limits=limits, result_file=str(self.child / "result.json"))
+                view = self.status_view(receipt)
+                self.assertEqual(view["truncated_fields"], ["conclusion", "limits"])
+                self.assertEqual(view["limit_count"], len(limits))
+                self.assertEqual(view["result_file"], receipt["result_file"])
+                self.assertEqual(view["conclusion"], "证" * 6000)
+                self.assertEqual(view["limits"], [item[:500] for item in limits[:16]])
+
+    def test_edit_preview_reports_partial_evidence_and_file_list(self):
+        changes = [{"path": str(i)} for i in range(33)]
+        receipt = dict(self.receipt, mode="edit", status="applied", changed_files=changes,
+                       evidence={"a": {"review": "x" * 600 + " verify separately", "approved": True}},
+                       result_file=str(self.run_dir / "work" / "result.json"))
+        view = self.status_view(receipt)
+        self.assertEqual(view["truncated_fields"], ["evidence", "changed_files"])
+        self.assertEqual(view["changed_file_count"], 33)
+        self.assertEqual(view["changed_files"], changes[:32])
+        self.assertIs(view["evidence"]["a"]["approved"], True)
+        self.assertEqual(view["evidence"]["a"]["review"], "x" * 600)
+        self.assertEqual(view["result_file"], receipt["result_file"])
+
+    def test_complete_previews_keep_their_original_shape_at_limits(self):
+        research = dict(self.receipt, status="completed", conclusion="证" * 6000, limits=["文" * 500] * 16)
+        self.assertEqual(self.status_view(research), research)
+        edit = dict(self.receipt, mode="edit", status="applied", changed_files=[{}] * 32,
+                    evidence={"a": {"review": "x" * 600, "approved": False}})
+        self.assertEqual(self.status_view(edit), dict(edit, changed_file_count=32))
+
+    def test_long_child_error_survives_in_receipt_and_is_flagged_in_failed_preview(self):
+        for mode in ("edit", "research"):
+            for tail in ("", " Independent review rejected. Preserve original."):
+                with self.subTest(mode=mode, tail=tail):
+                    error = "检" * 4000 + tail
+                    receipt = dict(self.receipt, mode=mode)
+                    child = self.run_dir / "work" if mode == "edit" else self.child
+                    result = {"status": "failed", "error": error}
+                    if mode == "edit":
+                        bridge.edit_receipt(receipt, child, result, 1)
+                    else:
+                        bridge.research_receipt(receipt, result, child / "result.json", child / "report.md", error)
+                    view = self.status_view(receipt, 1)
+                    self.assertEqual(view.get("truncated_fields", []), ["error"] if tail else [])
+                    self.assertEqual(view["error"], error[:4000])
+                    self.assertEqual(view["result_file"], str(child / "result.json"))
+                    self.assertEqual(load(self.path)["error"], error)
+
     def test_bridge_returns_only_phase_counts_and_its_own_requests(self):
         write_json(self.child / "progress.json", {"run_dir": str(self.child), "status": "running",
                                                 "message": "private", "peers": [{"alias": "private"}]})
@@ -57,6 +116,23 @@ class StatusTests(unittest.TestCase):
             self.assertEqual(self.answer(live), (0, "submitted"))
         self.assertEqual(load(self.path), self.receipt)
         self.assertEqual(bridge.status(self.root, self.run_dir)["status"], "interrupted")
+
+    def test_bridge_input_error_is_bounded_and_flagged_until_new_progress(self):
+        directory = self.root / "invalid"
+        args = ["bridge", "--workspace", str(self.root), "--run-dir", str(directory)]
+        with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()) as output, \
+                patch.object(sys, "stdin") as stream, patch.object(bridge, "start", side_effect=ValueError("x" * 4001)):
+            stream.buffer.read.return_value = b"{}"
+            self.assertEqual(bridge.main(), 1)
+        view = json.loads(output.getvalue())
+        self.assertEqual(view["error"], "x" * 4000)
+        self.assertEqual(view["truncated_fields"], ["error"])
+        self.assertNotIn("result_file", view)
+        self.assertEqual(bridge.status(self.root, directory), view)
+        with run_lock(directory):
+            live = bridge.status(self.root, directory)
+            self.assertNotIn("error", live)
+            self.assertNotIn("truncated_fields", live)
 
     def test_unavailable_progress_does_not_hide_requests(self):
         ticket = self.request(self.run_dir)

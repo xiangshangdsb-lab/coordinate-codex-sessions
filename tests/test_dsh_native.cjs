@@ -57,7 +57,8 @@ test("routing is assembled for concrete root project chats, including ordinary g
   const render = header => section.text({ agent: { session: { header } } });
   const prompt = render({ cwd: __dirname });
   for (const key of ["codex_delegate", "codex_route", "read_files", "run_id", "request_id",
-                     "phase", "route_counts", "DSH_CHECK_RECEIPT", "verification=process_exit"]) {
+                     "phase", "route_counts", "truncated_fields", "result_file",
+                     "DSH_CHECK_RECEIPT", "verification=process_exit"]) {
     assert.ok(prompt.includes(key), "Missing project instruction for " + key);
   }
   assert.equal(render({ cwd: __dirname, parentSession: "parent" }), "");
