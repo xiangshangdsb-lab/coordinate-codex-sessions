@@ -13,14 +13,15 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "保留调研失败答复，明确配置错误",
-     "单路线调研和批量调研一致保留经过大小及编码保护的被拒绝答复，便于定位问题。"
-     "模型配置中的非文本 difficulty 统一返回字段校验错误。"
-     "重试预算、有效证据选择和已有模型策略保持一致。"),
-    (V2, "关闭中断后恢复已通过互审的改动",
-     "全部互审通过后先保存恢复事务，再关闭 Codex 连接；关闭中断后可沿用原批准离线恢复。"
-     "恢复仍核对完整文件、只读依赖和原独立复核凭据。"
-     "同时包含调研失败答复保留与配置校验修复。"),
+    (V1, "避免恢复重派与失效审批待办",
+     "规划和汇总已观察到任务运行时，短暂查不到历史会继续等待原结果，仍受总截止时间约束。"
+     "新审批请求绑定具体连接的操作系统生命周期锁，连接关闭或进程退出后不能继续显示或回答。"
+     "过深的计划或组员配置 JSON 返回结构化输入错误，不开始派工。"
+     "完整证据、有限纠正和已有模型策略保持一致。"),
+    (V2, "连接结束后停用迟到请求",
+     "迟到落盘的请求不会因缺少后台清理而永久等待；并发状态查询使用共享探测锁。"
+     "旧版请求格式保持兼容，其他活动连接的请求不受影响。"
+     "同时包含规划与汇总恢复避免重复派发，以及命令行深层 JSON 的输入错误修复。"),
 ]
 
 
@@ -52,7 +53,7 @@ def packages():
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#关闭恢复与失败证据)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#恢复可见性与请求生命周期)\n")
         yield tag, path, title, notes, digest
 
 

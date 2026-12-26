@@ -55,8 +55,15 @@ def write_text(path, value):
             temporary.unlink()
 
 
+def decode_input_json(text):
+    try:
+        return json.loads(text)
+    except RecursionError as error:
+        raise ValueError("JSON input is nested too deeply") from error
+
+
 def load(path):
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    return decode_input_json(path.read_text(encoding="utf-8-sig"))
 
 
 def nonempty(value, label):
@@ -204,7 +211,10 @@ def structured_turn(rpc, root, marker, prompt, schema, validate, remaining, look
         previous = rpc.find_turn(root, label, timeout=remaining()) if check_history else None
         while previous and previous["status"] == "inProgress" and previous.get("live") is not False:
             time.sleep(min(1, remaining()))
-            previous = rpc.find_turn(root, label, timeout=remaining())
+            observed = rpc.find_turn(root, label, timeout=remaining())
+            # A missing history page does not cancel an already observed turn.
+            if observed is not None:
+                previous = observed
         if previous and previous["status"] in ("failed", "interrupted"):
             diagnosis = f"{previous['status']}: {previous.get('error') or 'No host diagnostic'}"
             raise PeerRPCError(f"Peer {root} turn {diagnosis}", failed_turns={root: diagnosis})
@@ -571,7 +581,7 @@ def main(argv=None, *, team_members=False, interaction_dir=None, host_mode=None)
                        if getattr(args, k) is not None and (team_members or getattr(args, k))}
             if args.plan:
                 if args.plan == "-":
-                    raw = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
+                    raw = decode_input_json(sys.stdin.buffer.read().decode("utf-8-sig"))
                     base = Path.cwd()
                 else:
                     path = Path(args.plan).resolve(strict=True)
@@ -592,7 +602,7 @@ def main(argv=None, *, team_members=False, interaction_dir=None, host_mode=None)
                 request = {"format": 1, "goal": nonempty(args.goal, "goal"), "cwd": str(cwd),
                            "route_count": args.routes, "peers": [{"alias": a} for a in aliases]}
                 if args.peer_profiles is not None:
-                    profiles = json.loads(args.peer_profiles)
+                    profiles = decode_input_json(args.peer_profiles)
                     if not isinstance(profiles, list) or len(profiles) != len(aliases):
                         raise ValueError("Provide one profile per research peer")
                     for peer, value in zip(request["peers"], profiles):

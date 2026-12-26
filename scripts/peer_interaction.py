@@ -1,10 +1,12 @@
 """Relay Codex server requests through the coordinator of an owned run."""
 
 import argparse
+import errno
 import json
 import os
 from pathlib import Path
 import sys
+from threading import Lock
 from uuid import UUID, uuid4
 
 
@@ -16,6 +18,108 @@ FILE_CHANGE = "item/fileChange/requestApproval"
 LEGACY = {"execCommandApproval", "applyPatchApproval"}
 SUPPORTED = {MCP, USER_INPUT, PERMISSIONS, COMMAND, FILE_CHANGE, *LEGACY}
 MAX_JSON = 256 * 1024
+
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    class _Overlapped(ctypes.Structure):
+        _fields_ = [("internal", ctypes.c_size_t), ("internal_high", ctypes.c_size_t),
+                    ("offset", wintypes.DWORD), ("offset_high", wintypes.DWORD),
+                    ("event", wintypes.HANDLE)]
+
+    _kernel = ctypes.WinDLL("kernel32.dll", use_last_error=True)
+    _lock_file = _kernel.LockFileEx
+    _lock_file.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                          wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped))
+    _lock_file.restype = wintypes.BOOL
+
+
+def _lock_owner(stream, *, shared=False):
+    stream.seek(0)
+    if os.name == "nt":
+        # msvcrt's read-lock flag is also exclusive. Use a real shared lock
+        # for probes so concurrent readers cannot impersonate a live owner.
+        overlapped = _Overlapped()
+        if not _lock_file(msvcrt.get_osfhandle(stream.fileno()), 1 if shared else 3,
+                          0, 1, 0, ctypes.byref(overlapped)):
+            error = ctypes.get_last_error()
+            if error == 33:  # ERROR_LOCK_VIOLATION
+                return False
+            raise ctypes.WinError(error)
+    else:
+        import fcntl
+        try:
+            fcntl.flock(stream, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno in (errno.EACCES, errno.EAGAIN):
+                return False
+            raise
+    return True
+
+
+class RequestOwner:
+    """One transport's lifetime, including requests still being published."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.token = uuid4().hex
+        self._guard = Lock()
+        self._closed = False
+        self._stream = None
+
+    @property
+    def closed(self):
+        with self._guard:
+            return self._closed
+
+    def acquire(self):
+        with self._guard:
+            if self._closed:
+                raise ValueError("The peer interaction owner is no longer active")
+            if self._stream is not None:
+                return
+        # The caller bounds this I/O. Never hold the handoff guard while
+        # opening or writing a file, so close can abandon a slow acquisition.
+        path = self.directory / f".{self.token}.owner.lock"
+        stream = os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600), "r+b", buffering=0)
+        try:
+            stream.write(b"0")
+            if not _lock_owner(stream):
+                raise ValueError("The peer interaction owner lock is already held")
+            with self._guard:
+                if self._closed:
+                    raise ValueError("The peer interaction owner is no longer active")
+                self._stream = stream
+                stream = None
+        finally:
+            if stream is not None:
+                stream.close()
+
+    def close(self):
+        with self._guard:
+            self._closed = True
+            stream, self._stream = self._stream, None
+        if stream is not None:
+            stream.close()
+        # Keep the lock path: replacing or unlinking it could split ownership
+        # across inodes. An unlocked file also survives an abrupt process exit.
+
+
+def _owner_active(directory, record):
+    if "_owner" not in record:
+        return True  # Requests written by older coordinators remain usable.
+    owner = record["_owner"]
+    if not isinstance(owner, str) or UUID(owner).hex != owner:
+        raise ValueError("Invalid peer interaction owner")
+    try:
+        stream = (directory / f".{owner}.owner.lock").open("rb")
+    except FileNotFoundError:
+        return False
+    with stream:
+        return not _lock_owner(stream, shared=True)
 
 
 def same_json(left, right):
@@ -109,12 +213,25 @@ def _publish(path, value):
         temporary.unlink(missing_ok=True)
 
 
-def publish_request(directory, message):
+def publish_request(directory, message, *, owner=None):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     ticket = uuid4().hex
-    _publish(directory / f"{ticket}.request.json", {
+    record = {
         "id": ticket, "method": message["method"], "params": message["params"],
-    })
+    }
+    if owner is not None:
+        if owner.directory != directory:
+            raise ValueError("The peer interaction owner belongs to another directory")
+        owner.acquire()
+        record["_owner"] = owner.token
+    try:
+        _publish(directory / f"{ticket}.request.json", record)
+    finally:
+        if owner is not None and owner.closed:
+            try:
+                retire(directory, ticket)
+            except OSError:
+                pass  # An inactive owner keeps a late request unanswerable.
     return ticket
 
 
@@ -125,8 +242,8 @@ def pending_requests(directory):
             record = _read(path)
         except FileNotFoundError:
             continue
-        if not (directory / f"{record['id']}.response.json").exists():
-            requests.append(record)
+        if _owner_active(directory, record) and not (directory / f"{record['id']}.response.json").exists():
+            requests.append({key: value for key, value in record.items() if key != "_owner"})
     return requests
 
 
@@ -136,10 +253,15 @@ def respond(directory, ticket, response):
     request_path = directory / f"{ticket}.request.json"
     response_path = directory / f"{ticket}.response.json"
     request = _read(request_path)
+    if not _owner_active(directory, request):
+        raise ValueError("The peer interaction owner is no longer active")
     _validate(request["method"], request["params"], response)
     _publish(response_path, response)
-    if not request_path.exists():
+    active = _owner_active(directory, request)
+    if not request_path.exists() or not active:
         response_path.unlink(missing_ok=True)  # The server resolved it concurrently.
+    if not active:
+        raise ValueError("The peer interaction owner is no longer active")
 
 
 def get_response(directory, ticket, message):
