@@ -54,6 +54,27 @@ def percentile(samples):
     })
 
 
+def writer_tail(samples):
+    """Largest component of each of the slowest ceil(1%) message writes.
+
+    Join by operation only for the one-connection, one-commit senders.
+    The runner has read-only and setup transactions on a different cadence.
+    """
+    phases = ("begin", "write_body", "commit")
+    writes = samples["write"]
+    if any(len(samples[key]) != len(writes) for key in phases):
+        raise ValueError("Cannot pair sender operations")
+    n = (len(writes) + 99) // 100
+    result = dict(n=n, begin=0, commit=0, write_body=0, other=0)
+    for i in sorted(range(len(writes)), key=writes.__getitem__, reverse=True)[:n]:
+        parts = {key: samples[key][i] for key in phases}
+        parts["other"] = writes[i] - sum(parts.values())
+        if parts["other"] < 0:
+            raise ValueError("Invalid timing boundary")
+        result[max(parts, key=parts.get)] += 1
+    return result
+
+
 def peak_rss():
     if os.name == "nt":
         import ctypes
@@ -160,16 +181,8 @@ def address(writer, index, routes, seed, skew):
     return actor, recipient, f"r{target}"
 
 
-def worker(root, name, routes, rounds, seed, skew):
-    sys.path[:0] = [str(root / "scripts"), str(root / "tests")]
-    import auto_run
-    import board
-
-    samples = defaultdict(list)
-    progress = []
-    busy = 0
+def meter(name, samples, progress, polls):
     connect = sqlite3.connect
-    polls = Counter()
 
     class Meter(sqlite3.Connection):
         immediate = False
@@ -228,6 +241,20 @@ def worker(root, name, routes, rounds, seed, skew):
         conn.opened = before
         return conn
 
+    return instrument
+
+
+def worker(root, name, routes, rounds, seed, skew):
+    sys.path[:0] = [str(root / "scripts"), str(root / "tests")]
+    import auto_run
+    import board
+
+    samples = defaultdict(list)
+    progress = []
+    busy = 0
+    polls = Counter()
+    instrument = meter(name, samples, progress, polls)
+
     if name == "dispatch":
         action = prepare(routes)
     Path(name + ".ready").touch()
@@ -263,6 +290,16 @@ def worker(root, name, routes, rounds, seed, skew):
     Path(name + ".json").write_text(json.dumps(stats))
 
 
+def receipts(db, routes):
+    stages = Counter(db.execute(
+        "SELECT d.task_id, d.stage FROM dispatches d JOIN dispatch_delivery r ON d.id=r.dispatch_id "
+        "JOIN participants p ON p.alias=d.actor AND p.thread_id=r.thread_id "
+        "WHERE d.state='applied' AND d.sends=1 AND r.turn_id='turn-'||d.id AND length(r.answer_sha256)=32 "
+        "AND d.proof='V' AND r.confirmed='verified'"))
+    required = Counter((f"r{i}", stage) for i in range(routes) for stage in ("work", "review"))
+    return stages, required
+
+
 def verify(folder, config):
     path = folder / DB
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
@@ -275,12 +312,7 @@ def verify(folder, config):
         for actor, task, detail in db.execute("SELECT actor, task_id, detail FROM events WHERE kind='tell'"):
             row = json.loads(detail)
             events[actor, row["recipient"], task, row["message_id"]] += 1
-        stages = Counter(db.execute(
-            "SELECT d.task_id, d.stage FROM dispatches d JOIN dispatch_delivery r ON d.id=r.dispatch_id "
-            "JOIN participants p ON p.alias=d.actor AND p.thread_id=r.thread_id "
-            "WHERE d.state='applied' AND d.sends=1 AND r.turn_id='turn-'||d.id AND length(r.answer_sha256)=32 "
-            "AND d.proof='V' AND r.confirmed='verified'"))
-        required = Counter((f"r{i}", stage) for i in range(config.routes) for stage in ("work", "review"))
+        stages, required = receipts(db, config.routes)
         checks = dict(
             integrity=db.execute("PRAGMA integrity_check").fetchall() == [("ok",)],
             foreign_keys=not db.execute("PRAGMA foreign_key_check").fetchall(),
@@ -370,6 +402,8 @@ def run(folder, config):
     result["checks"]["progress"] = all(
         row["completed"] == config.rounds if name != "dispatch" else row["completed"] > 0
         for name, row in rows.items())
+    if not result["busy"] and result["checks"]["progress"]:
+        result["writer_tail"] = writer_tail(roles["writer"])
     print(json.dumps(result, sort_keys=True))
     return 0 if all(result["checks"].values()) and not result["busy"] else 1
 

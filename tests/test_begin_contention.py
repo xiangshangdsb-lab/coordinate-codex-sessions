@@ -76,6 +76,45 @@ class BeginContention(unittest.TestCase):
                 self.assertEqual(attempts, [2000, 3])
                 self.assertEqual(restored, [10_000])
 
+    def test_only_one_persistently_delayed_run_switches_to_shorter_admission(self):
+        plan = auto.normalize(dict(goal="Check", acceptance="Check", routes=[
+            dict(id="a", question="Check", deliverable="Evidence", acceptance="Check")]), self.folder)
+        runner = auto_run.Run(plan, self.folder, object(), 60, 2, 0)
+        other = auto_run.Run(plan, self.folder, object(), 60, 2, 0)
+
+        def write(current, first, waited):
+            with intercept(lambda db, n: sqlite3.SQLITE_BUSY if n == 1 else None) as (attempts, restored), \
+                    patch.object(auto_run.time, "perf_counter", side_effect=[0, waited]):
+                with current.write_transaction() as conn:
+                    self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 10_000)
+                self.assertEqual(attempts, [first, 3])
+                self.assertEqual(restored, [10_000])
+
+        for _ in range(4):
+            write(runner, 2000, 2.1)
+        for _ in range(20):
+            write(runner, 2000, .1)
+        write(runner, 2000, 1.7)
+        write(runner, 300, .001)
+        write(other, 2000, .001)
+
+        def after_begin(conn, _):
+            sqlite3.Connection.execute(conn, "BEGIN IMMEDIATE")
+            return sqlite3.SQLITE_BUSY
+
+        with intercept(after_begin) as (attempts, restored), self.assertRaises(sqlite3.OperationalError):
+            with runner.write_transaction():
+                self.fail("Must not re-enter a transaction after BEGIN")
+        self.assertEqual(attempts, [300])
+        self.assertEqual(restored, [10_000])
+        with intercept(lambda db, n: sqlite3.SQLITE_BUSY, timeout=800) as (attempts, restored), \
+                patch.object(board, "time") as timer:
+            timer.monotonic.side_effect = [0, .3, .8]
+            with self.assertRaises(sqlite3.OperationalError), runner.write_transaction():
+                self.fail("Must not run work beyond the lock budget")
+        self.assertEqual(attempts, [300, 3])
+        self.assertEqual(restored, [800])
+
     def test_setup_never_replays_schema_after_begin(self):
         plan = auto.normalize(dict(goal="Check", acceptance="Check", routes=[
             dict(id="a", question="Check", deliverable="Evidence", acceptance="Check")]), self.folder)

@@ -13,12 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "减少任务板长时间停滞，减少调度中的重复处理",
-     "只读快照在原等待预算内取得一致视图。指定认领使用任务索引，复核前按原始字节检查材料，"
-     "修复过期交接与异常版本误判。保留完整上下文、权限与逐条送达证据。"),
-    (V2, "优化调研排队和依赖核验",
-     "共享调研运行时减少快照长时间停滞及重复解析，阻断异常交接和来源版本。"
-     "不改变写入授权、独立复核、同步策略或送达提交边界。"),
+    (V1, "按页查看任务板，及时释放长提示",
+     "新增公开事件、收件箱、任务和快照分页。每页独立读取，发现跨页变化时明确中止。"
+     "继续提供完整读取，保留全部证据和独立审阅。"),
+    (V2, "任务板分页与长调研内存优化",
+     "与 Codex Team 共用分页入口和调研运行时。减少重复解析，完成一批派工后释放旧提示。"
+     "保持写入授权、独立复核和送达回执的持久化边界。"),
 ]
 
 
@@ -47,13 +47,14 @@ def packages():
         notes = (f"[下载 {path.name}]({base}/releases/download/{tag}/{path.name}) · "
                  f"[另一版 {other[0]} {other[1]}]({base}/releases/tag/{other[1]})\n\n"
                  f"{summary}\n\n"
-                 "14 对合成并发样本中，至少等待 1 秒的读取从 79 次降到 0 次，写入从 360 次增至 372 次。"
-                 f"13 对样本的读取 p99 上升。[逐组数据与限制]({base}/blob/{tag}/references/board-fairness.md)\n\n"
+                 "分页需要 Python 3.11 或更新版本。流式遍历中途失效时请丢弃已读部分。"
+                 f"[用法与回退]({base}/blob/{tag}/references/workflow.md#大任务板的分页读取) · "
+                 f"[长跑数据与限制]({base}/blob/{tag}/references/bounded-reads.md)\n\n"
                  "## 安装与升级\n\n升级前备份本地修改。把 ZIP 解压到已安装目录以外，"
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#调度与快照验收)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#分页与长跑验收)\n")
         yield tag, path, title, notes, digest
 
 

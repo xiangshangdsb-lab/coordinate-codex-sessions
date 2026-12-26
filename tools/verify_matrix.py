@@ -2,23 +2,37 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import sys
+import time
 import unittest
 
 
 class Results(unittest.TextTestResult):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, progress=None, **kwargs):
         super().__init__(*args, **kwargs)
+        self.progress = progress
         self.passed = []
         self.active = None
         self.partial = False
 
     def startTest(self, test):
         self.active = test
+        if self.progress:
+            self.started = time.monotonic()
+            self.before = len(self.errors) + len(self.failures)
+            name = test.id()
+            self.identifier = name if re.fullmatch(r"[a-zA-Z0-9_.]{1,240}", name) else "unknown"
+            print("start", self.identifier, round(self.started * 1000), file=self.progress, flush=True)
         super().startTest(test)
 
     def stopTest(self, test):
+        if self.progress:
+            ms = round((time.monotonic() - self.started) * 1000)
+            if self.before != len(self.errors) + len(self.failures):
+                print("failed", self.identifier, file=self.progress)
+            print("stop", self.identifier, ms, file=self.progress, flush=True)
         self.active = None
         super().stopTest(test)
 
@@ -56,7 +70,7 @@ def append(path, text):
         print(text, file=stream)
 
 
-def run():
+def run(progress=None):
     platform = "windows" if sys.platform == "win32" else sys.platform
     # Only the runner may publish results. Inherited test subprocesses get neither file.
     output = os.environ.pop("GITHUB_OUTPUT", None)
@@ -64,12 +78,24 @@ def run():
     sys.path.insert(0, str(Path.cwd()))
     suite = unittest.defaultTestLoader.discover("tests")
     expected = suite.countTestCases()
-    result = unittest.TextTestRunner(verbosity=2, resultclass=Results).run(suite)
+    if progress:
+        print("count", expected, file=progress, flush=True)
+        for error in unittest.defaultTestLoader.errors:
+            missing = re.search(r"^ModuleNotFoundError: No module named '([a-zA-Z0-9_]+)'$", error, re.M)
+            if missing:
+                print("missing", missing[1], file=progress, flush=True)
+
+    def resultclass(*args, **kwargs):
+        return Results(*args, progress=progress, **kwargs)
+
+    result = unittest.TextTestRunner(verbosity=2, resultclass=resultclass).run(suite)
     if not result.wasSuccessful() or result.expectedFailures or result.unexpectedSuccesses:
         raise ValueError("Unsuccessful or expected-failure tests")
     if result.partial:
         raise ValueError("Fixture or subtest skips cannot establish coverage")
     if not result.passed:
+        if progress:
+            print("empty", file=progress, flush=True)
         raise ValueError("Suite has no passing Python tests")
     report = {"platform": platform, "passed": sorted(result.passed),
               "skipped": sorted(test.id() for test, _ in result.skipped)}
@@ -127,13 +153,18 @@ def check(*, bundled=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="command", required=True)
-    actions.add_parser("run", help="run the tests in the current working directory")
+    runner = actions.add_parser("run", help="run the tests in the current working directory")
+    runner.add_argument("--progress", type=Path, help="exclusive, temporary timing file for the bundle verifier")
     actions.add_parser("check", help="compare Windows and Linux reports").add_argument(
         "--bundled", action="store_true", help="label the summary for the DSH ZIP")
     args = parser.parse_args()
     try:
         if args.command == "run":
-            run()
+            if args.progress is None:
+                run()
+            else:
+                with args.progress.open("x", encoding="utf-8") as progress:
+                    run(progress)
         else:
             check(bundled=args.bundled)
     except (OSError, ValueError) as error:

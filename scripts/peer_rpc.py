@@ -34,6 +34,10 @@ class PeerRPCError(RuntimeError):
         self.unverified_replies = unverified_replies or {}
 
 
+class DeliveryBindingError(PeerRPCError):
+    """A required durable turn binding failed, not a best-effort observer."""
+
+
 class IncompleteLegacyHistory(PeerRPCError):
     """Only a distinct correction can settle a blocked original request."""
 
@@ -1022,6 +1026,7 @@ class PeerRPC:
         deadline -= reserve
         requests = {}
         turns = {}
+        unbound = set()
         permission_checks = {}
         interrupted = set()
         pending_checks = {}
@@ -1058,6 +1063,10 @@ class PeerRPC:
                 if self.dispatch_event:
                     try:
                         self.dispatch_event(thread_id, "started", turn_id)
+                    except DeliveryBindingError:
+                        unbound.add((thread_id, turn_id))
+                        if not recovering:
+                            raise
                     except Exception:
                         # A secondary observer failure must not erase the original
                         # fault or prevent recovery of other peers in the drain.
@@ -1107,6 +1116,10 @@ class PeerRPC:
             texts, unverified, failed_turns, missing = {}, {}, {}, []
             for thread_id, key in turns.items():
                 turn = self.finished_turns.get(key)
+                if key in unbound:
+                    # Preserve even an ACK with no completion yet.
+                    unverified[thread_id] = {"turn_id": key[1], "reason": "Turn binding failed",
+                                             "binding_failed": True, "text": ""}
                 if turn is None:
                     continue
                 if turn.get("status") != "completed":
@@ -1120,6 +1133,10 @@ class PeerRPC:
                     failed_turns[thread_id] = reason
                     if output.strip():
                         unverified[thread_id] = {"turn_id": key[1], "reason": reason, "text": output}
+                elif key in unbound:
+                    # Preserve the original and its actual identity for audit.
+                    # Only history reconciliation can settle this dispatch.
+                    unverified[thread_id]["text"] = output
                 elif not output.strip():
                     missing.append(thread_id)
                 else:
@@ -1147,7 +1164,14 @@ class PeerRPC:
                 if profile:
                     params.update(model=profile["model"], effort=profile["effort"])
                 if self.dispatch_event:
-                    self.dispatch_event(thread_id, "sending", None)
+                    try:
+                        self.dispatch_event(thread_id, "sending", None)
+                    except PeerRPCError:
+                        raise
+                    except Exception as exc:
+                        # A sibling may already have received its ACK or reply.
+                        # Use the normal drain and permission checks before aborting.
+                        raise PeerRPCError("Dispatch approval or persistence failed before delivery") from exc
                 if self.usage is not None:
                     self.usage.expect(thread_id)
                 launched = True

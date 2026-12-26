@@ -142,6 +142,100 @@ class DeliveryRecovery(unittest.TestCase):
         self.assertEqual(self.run_board(recovered)["status"], "completed")
         self.assertEqual(len(recovered.sent), 1)
 
+    def test_blocked_second_send_preserves_first_queued_ack_and_permission_evidence(self):
+        from types import SimpleNamespace
+        import board
+
+        for mode in ("ack", "permitted", "denied", "ack_write_error", "ack_conflict", "ack_only_failure"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp).resolve()
+                db = path / "board.sqlite3"
+                plan = auto.normalize(dict(goal="Collect", acceptance="Check", routes=[route("a1"), route("b2")],
+                                           peers=[dict(alias=k) for k in "ab"]), path)
+                peer = PeerRPC(path, codex=sys.executable, inherit_permissions=True)
+                roots = [str(UUID(int=n)) for n in (101, 102)]
+                peer.roots.update(roots)
+                peer.start_root = Mock(side_effect=roots)
+                peer.find_turn = Mock(return_value=None)
+                peer.host_permissions = Mock()
+                peer.host_permissions.parameters.return_value = {}
+                peer.rollout_paths[roots[0]] = str(path / "synthetic")
+                peer._check_rollout_permissions = Mock(return_value=mode != "denied")
+                starts = []
+
+                def send(message, **options):
+                    if message.get("method") != "turn/start":
+                        return
+                    root = message["params"]["threadId"]
+                    starts.append(root)
+                    peer.messages.put(dict(id=message["id"], result=dict(turn=dict(id="first", threadId=root))))
+                    if mode not in ("ack", "ack_only_failure"):
+                        output = auto.encode(work({"cross_route_context": []}))
+                        turn = dict(id="first", status="completed", items=[dict(type="agentMessage", text=output)])
+                        peer.messages.put(dict(method="turn/completed", params=dict(threadId=root, turn=turn)))
+                    with auto_run.transaction(db) as conn:
+                        board.stop(conn, SimpleNamespace(actor=board.project(conn)["lead"]))
+                        if mode in ("ack_write_error", "ack_only_failure"):
+                            conn.execute("CREATE TRIGGER ackfail BEFORE UPDATE OF turn_id ON dispatch_delivery "
+                                         "BEGIN SELECT RAISE(ABORT, 'cannot persist'); END")
+                        elif mode == "ack_conflict":
+                            conn.execute("UPDATE dispatch_delivery SET turn_id='other',confirmed='started'")
+
+                peer._send = send
+                try:
+                    result = auto_run.run(plan, path, peer, timeout_seconds=10, poll_interval=0)
+                finally:
+                    peer.close()
+                self.assertEqual(starts, [roots[0]])
+                self.assertTrue(peer.messages.empty())
+                self.assertNotEqual(result["status"], "completed")
+                with auto_run.transaction(db, write=False) as conn:
+                    rows = [tuple(r) for r in conn.execute(
+                        "SELECT state,sends,turn_id FROM dispatches d LEFT JOIN dispatch_delivery r "
+                        "ON r.dispatch_id=d.id ORDER BY d.id")]
+                    state = {"permitted": "buffered", "denied": "peer_failed"}.get(mode, "sent")
+                    turn = {"ack_write_error": None, "ack_conflict": "other", "ack_only_failure": None}.get(mode, "first")
+                    self.assertEqual(rows, [(state, 1, turn), ("ready", 0, None)])
+                    evidence = [r[0] for r in conn.execute(
+                        "SELECT detail FROM events WHERE kind='unverified_peer_reply'")]
+                    self.assertEqual(len(evidence), int(mode not in ("ack", "permitted")))
+                    if mode.startswith("ack_"):
+                        import json
+                        raw = json.loads(evidence[0])
+                        self.assertEqual((raw["turn_id"], raw["thread_id"], raw["dispatch_id"]), ("first", roots[0], 1))
+                        if mode == "ack_only_failure":
+                            self.assertFalse(raw["text"])
+                        else:
+                            self.assertEqual(json.loads(raw["text"]), work({"cross_route_context": []}))
+                        marker = conn.execute("SELECT prompt FROM dispatches WHERE id=1").fetchone()[0].splitlines()[0]
+                if mode.startswith("ack_"):
+                    with auto_run.transaction(db) as conn:
+                        conn.execute("DROP TRIGGER IF EXISTS ackfail")
+                        board.resume(conn, SimpleNamespace(actor=board.project(conn)["lead"]))
+                    resumed = Team()
+                    self.assertEqual(auto_run.run(plan, path, resumed)["status"], "transport_error")
+                    self.assertEqual(resumed.sent, [])
+                    history = dict(status="completed", turn_id="other",
+                                   output=auto.encode(work({"cross_route_context": []})))
+                    resumed.turns[roots[0], marker] = history
+                    self.assertEqual(auto_run.run(plan, path, resumed)["status"], "transport_error")
+                    self.assertEqual(resumed.sent, [])
+                    history["turn_id"] = "first"
+                    if mode != "ack_only_failure":
+                        history["output"] = "wrong version"
+                        self.assertEqual(auto_run.run(plan, path, resumed)["status"], "transport_error")
+                        self.assertEqual(resumed.sent, [])
+                        history["output"] = raw["text"]
+                    with auto_run.transaction(db) as conn:
+                        conn.execute("UPDATE events SET detail='{}' WHERE kind='unverified_peer_reply'")
+                    self.assertEqual(auto_run.run(plan, path, resumed)["status"], "transport_error")
+                    self.assertEqual(resumed.sent, [])
+                    with auto_run.transaction(db) as conn:
+                        conn.execute("UPDATE events SET detail=? WHERE kind='unverified_peer_reply'", (evidence[0],))
+                    expected = "transport_error" if mode == "ack_conflict" else "completed"
+                    self.assertEqual(auto_run.run(plan, path, resumed)["status"], expected)
+                    self.assertEqual(len(resumed.sent), 0 if mode == "ack_conflict" else 3)
+
     def test_unacknowledged_send_before_eof_blocks_duplicate_even_without_team_flag(self):
         first, second = (str(UUID(int=n)) for n in (100, 101))
         peer = PeerRPC(self.root, codex=sys.executable, inherit_permissions=True)
