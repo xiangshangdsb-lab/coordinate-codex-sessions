@@ -112,6 +112,135 @@ class RPCProgress(unittest.TestCase):
         self.assertEqual(self.rpc.approval_requests, {method: 1})
         self.assertEqual(self.rpc._send.call_count, 1)
 
+    def test_sibling_progress_does_not_reopen_a_missing_response_on_each_event(self):
+        self.start("root")
+        self.rpc.messages.put({"id": "approval", "method": peer_interaction.FILE_CHANGE,
+                               "params": {"threadId": "root", "itemId": "patch"}})
+        for _ in range(128):
+            self.rpc.messages.put({"method": "item/completed", "params": {
+                "threadId": "root", "turnId": "root-turn",
+                "item": {"type": "agentMessage", "phase": "commentary", "text": "working"},
+            }})
+        self.rpc.messages.put({"method": "serverRequest/resolved", "params": {"requestId": "approval"}})
+        self.finish("root")
+        original_open = Path.open
+        response_reads = []
+
+        def open_file(path, *args, **kwargs):
+            if path.name.endswith(".response.json"):
+                response_reads.append(self.now)
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", open_file):
+            self.assertEqual(self.rpc.run_turns({"root": "inspect"}, timeout=2),
+                             {"root": "root result"})
+        self.assertEqual(len(response_reads), 1)
+        self.assertEqual(peer_interaction.pending_requests(self.directory), [])
+
+    def test_new_request_is_checked_without_waiting_for_another_request_backoff(self):
+        self.start("root")
+        for request_id in ("first", "second"):
+            self.rpc.messages.put({"id": request_id, "method": peer_interaction.FILE_CHANGE,
+                                   "params": {"threadId": "root", "itemId": request_id}})
+        for request_id in ("first", "second"):
+            self.rpc.messages.put({"method": "serverRequest/resolved", "params": {"requestId": request_id}})
+        self.finish("root")
+        original_open = Path.open
+        response_reads = []
+
+        def open_file(path, *args, **kwargs):
+            if path.name.endswith(".response.json"):
+                response_reads.append((path.name, self.now))
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", open_file):
+            self.assertEqual(self.rpc.run_turns({"root": "inspect"}, timeout=2),
+                             {"root": "root result"})
+        self.assertEqual(len(response_reads), 2)
+        self.assertEqual(len({name for name, _ in response_reads}), 2)
+        self.assertEqual({when for _, when in response_reads}, {100.0})
+
+    def test_response_is_delivered_during_progress_without_waiting_for_the_burst_to_end(self):
+        self.start("root")
+        self.rpc.messages.put({"id": "approval", "method": peer_interaction.FILE_CHANGE,
+                               "params": {"threadId": "root", "itemId": "patch"}})
+        for _ in range(128):
+            self.rpc.messages.put({"method": "item/completed", "params": {
+                "threadId": "root", "turnId": "root-turn",
+                "item": {"type": "agentMessage", "phase": "commentary", "text": "working"},
+            }})
+        receive = self.rpc.messages.get
+        events, replied = [], []
+        answer = {"decision": "decline"}
+
+        def get_message(*args, **kwargs):
+            message = receive(*args, **kwargs)
+            if message.get("method") == "item/completed":
+                self.now += 0.01
+                events.append(self.now)
+                if len(events) == 5:
+                    request, = peer_interaction.pending_requests(self.directory)
+                    peer_interaction.respond(self.directory, request["id"], answer)
+            return message
+
+        def send(message, **kwargs):
+            if message.get("id") == "approval":
+                self.assertEqual(message["result"], answer)
+                replied.append(self.now)
+                self.finish("root")
+
+        self.rpc.messages.get = get_message
+        self.rpc._send.side_effect = send
+        self.assertEqual(self.rpc.run_turns({"root": "inspect"}, timeout=2),
+                         {"root": "root result"})
+        self.assertEqual(len(replied), 1)
+        self.assertLessEqual(replied[0] - events[4], 0.21)
+        self.assertLess(replied[0], events[-1])
+        self.assertEqual(peer_interaction.pending_requests(self.directory), [])
+
+    def test_short_deadline_still_polls_a_response_before_expiring(self):
+        self.start("root")
+        self.rpc.messages.put({"id": "approval", "method": peer_interaction.FILE_CHANGE,
+                               "params": {"threadId": "root", "itemId": "patch"}})
+        receive = self.rpc.messages.get
+        answered = []
+
+        def get_message(*args, **kwargs):
+            if self.rpc.messages.empty() and not answered:
+                request, = peer_interaction.pending_requests(self.directory)
+                peer_interaction.respond(self.directory, request["id"], {"decision": "cancel"})
+                answered.append(self.now)
+            return receive(*args, **kwargs)
+
+        def send(message, **kwargs):
+            if message.get("id") == "approval":
+                self.assertEqual(message["result"], {"decision": "cancel"})
+                self.finish("root")
+
+        self.rpc.messages.get = get_message
+        self.rpc._send.side_effect = send
+        self.assertEqual(self.rpc.run_turns({"root": "inspect"}, timeout=0.08),
+                         {"root": "root result"})
+        self.assertEqual(len(answered), 1)
+        self.assertLess(self.now, 100.08)
+
+    def test_shorter_next_operation_checks_an_already_submitted_response(self):
+        self.rpc.messages.put({"id": "approval", "method": peer_interaction.FILE_CHANGE,
+                               "params": {"threadId": "root", "itemId": "patch"}})
+        self.rpc._receive(102)
+        self.rpc.messages.put({"id": 99, "result": {}})
+        self.rpc._receive(102)
+        request, = peer_interaction.pending_requests(self.directory)
+        answer = {"decision": "decline"}
+        peer_interaction.respond(self.directory, request["id"], answer)
+        self.start("root")
+        self.finish("root")
+        self.assertEqual(self.rpc.run_turns({"root": "inspect"}, timeout=0.08),
+                         {"root": "root result"})
+        sent = [call.args[0] for call in self.rpc._send.call_args_list]
+        self.assertIn({"id": "approval", "result": answer}, sent)
+        self.assertEqual(peer_interaction.pending_requests(self.directory), [])
+
     def test_conflicting_request_does_not_replace_existing_ticket(self):
         request = {"id": 7, "method": peer_interaction.PERMISSIONS,
                    "params": {"permissions": {"network": {"enabled": True}}}}

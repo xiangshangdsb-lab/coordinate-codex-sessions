@@ -328,7 +328,9 @@ class Wave(unittest.TestCase):
         self.assertEqual(before["rules.txt"], b"rules")
         for item in seen:
             label = item["review_assignment"]["id"]
-            self.assertEqual(item["baseline_sha256"]["rules.txt"], fs.sha(b"rules"))
+            expected_inputs = ({"a.txt": fs.sha(b"before"), "rules.txt": fs.sha(b"rules")}
+                               if label == "a" else {"new.txt": None})
+            self.assertEqual(item["baseline_sha256"], expected_inputs)
             self.assertEqual(item["candidate_sha256"], result["evidence"][label]["candidate_sha256"])
             expected_basis = json.dumps({"a.txt": fs.sha(b"before"), "new.txt": None, "rules.txt": fs.sha(b"rules")},
                                         separators=(",", ":"), sort_keys=True).encode()
