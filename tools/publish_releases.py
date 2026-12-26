@@ -13,14 +13,14 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "减少多轮调研的历史读取",
-     "重试判断只读取需要的历史字段，修订上下文直接取得各阶段最新的完整已应用证据。"
-     "历史提示与答复仍完整保存，重试计数、最后错误及复核候选匹配保持一致。"
-     "包含此前的分页内存、长任务恢复和复核输入优化。"),
-    (V2, "减少共享调研运行时的重复读取",
-     "共享调研调度器不再反复载入用不到的历史长提示和答复，修订仍保留完整的最新复核证据。"
-     "包含此前的中断回执修复、分页读取及输出积压保护。"
-     "模型设置、独立复核和写回校验保持原有要求。"),
+    (V1, "保留调研失败答复，明确配置错误",
+     "单路线调研和批量调研一致保留经过大小及编码保护的被拒绝答复，便于定位问题。"
+     "模型配置中的非文本 difficulty 统一返回字段校验错误。"
+     "重试预算、有效证据选择和已有模型策略保持一致。"),
+    (V2, "关闭中断后恢复已通过互审的改动",
+     "全部互审通过后先保存恢复事务，再关闭 Codex 连接；关闭中断后可沿用原批准离线恢复。"
+     "恢复仍核对完整文件、只读依赖和原独立复核凭据。"
+     "同时包含调研失败答复保留与配置校验修复。"),
 ]
 
 
@@ -52,7 +52,7 @@ def packages():
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#多轮调研历史读取)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#关闭恢复与失败证据)\n")
         yield tag, path, title, notes, digest
 
 

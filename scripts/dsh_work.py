@@ -476,19 +476,20 @@ def run(args, root, directory, result, *, interaction_dir=None, host_mode=None):
             for worker in result["workers"]:
                 if worker["thread_id"] in permissions:
                     worker["host_permissions"] = permissions[worker["thread_id"]]
-        result["changed_files"] = [{"path": rel, "before_sha256": baseline[rel], "after_sha256": sha(data)}
-                                   for rel, data in updated.items()]
-        result["status"] = "reviewed"
-        write_json(directory / "progress.json", result)
-        journal = {"phase": "reviewed", "attempted": 0, "workspace": str(root),
-                   "baseline": baseline, "bindings": bindings,
-                   "workspace_identity": workspace.root,
-                   "approvals": result["evidence"], "review_receipts": True,
-                   "review_read_files": result["review_read_files"],
-                   "review_workers": {worker["task"]: worker for worker in result["workers"]},
-                   "changes": [{"path": rel, "before": encode(before[rel]), "after": encode(data),
-                                "nonce": uuid4().hex} for rel, data in updated.items()]}
-        write_json(journal_path, journal)
+            # Preserve the approved wave before closing Codex can interrupt recovery.
+            result["changed_files"] = [{"path": rel, "before_sha256": baseline[rel], "after_sha256": sha(data)}
+                                       for rel, data in updated.items()]
+            result["status"] = "reviewed"
+            write_json(directory / "progress.json", result)
+            journal = {"phase": "reviewed", "attempted": 0, "workspace": str(root),
+                       "baseline": baseline, "bindings": bindings,
+                       "workspace_identity": workspace.root,
+                       "approvals": result["evidence"], "review_receipts": True,
+                       "review_read_files": result["review_read_files"],
+                       "review_workers": {worker["task"]: worker for worker in result["workers"]},
+                       "changes": [{"path": rel, "before": encode(before[rel]), "after": encode(data),
+                                    "nonce": uuid4().hex} for rel, data in updated.items()]}
+            write_json(journal_path, journal)
     settle(root, directory, journal)
     result.update(status="applied", verification="DSH must run the requested project checks")
 

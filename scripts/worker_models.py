@@ -27,7 +27,8 @@ def options(value, *, presets=PRESETS):
         if key in value and (not isinstance(value[key], str)
                              or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", value[key])):
             raise ValueError(f"Invalid worker {key}")
-    if "difficulty" in value and value["difficulty"] not in presets:
+    if "difficulty" in value and (not isinstance(value["difficulty"], str)
+                                  or value["difficulty"] not in presets):
         raise ValueError(f"Unknown difficulty. Choose from {', '.join(presets)}")
     return dict(value)
 
