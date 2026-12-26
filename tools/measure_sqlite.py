@@ -5,6 +5,7 @@ An optional Linux sync counter can supplement this probe (see persistence.md).
 """
 import argparse
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import sqlite3
@@ -84,6 +85,28 @@ def metered(*args, **kwargs):
     return db
 
 
+def detailed(*args, **kwargs):
+    db = metered(*args, **kwargs)
+
+    def progress():
+        db.count("vm_blocks_200")
+        return 0
+
+    db.set_progress_handler(progress, 200)
+    return db
+
+
+def timed(label, method):
+    def measure(*args, **kwargs):
+        start = time.perf_counter_ns()
+        try:
+            return method(*args, **kwargs)
+        finally:
+            totals[label + "_ns"] += time.perf_counter_ns() - start
+            totals[label + "_calls"] += 1
+    return measure
+
+
 def read_settings(path):
     # Inspect an existing file between transactions, without changing its policy.
     db = connect(path.as_uri() + "?mode=ro", uri=True)
@@ -97,9 +120,11 @@ def read_settings(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.cwd())
-    parser.add_argument("scenario", choices=["mixed", "usage"])
+    parser.add_argument("scenario", choices=["mixed", "usage", "assigned"])
     parser.add_argument("--routes", type=int, default=128)
     parser.add_argument("--batches", type=int, default=32)
+    parser.add_argument("--detailed", action="store_true",
+                        help="Sample SQL VM steps and time digest, context and approval functions separately")
     args = parser.parse_args()
     if not 32 <= args.routes <= 128 or not 1 <= args.batches <= 128:
         parser.error("Use 32–128 routes and 1–128 batches")
@@ -109,13 +134,17 @@ def main():
     import auto_run
     import board
     from peer_rpc import PeerRPC
-    from test_research_reliability import Host, review, work
+    from test_research_reliability import Host, review, route, work
     baseline.auto, baseline.board = auto, board
+    baseline.auto_run, baseline.Host, baseline.review, baseline.route, baseline.work = auto_run, Host, review, route, work
     mixed.auto, mixed.auto_run = auto, auto_run
     mixed.Host, mixed.review, mixed.work = Host, review, work
 
     def workload(folder, traffic):
-        value = mixed.mixed(folder, traffic, raw)
+        if args.scenario == "assigned":
+            value = baseline.research(folder, traffic, "assigned", args.routes)
+        else:
+            value = mixed.mixed(folder, traffic, raw)
         read_settings(folder / "board.sqlite3")
         return value
 
@@ -124,8 +153,17 @@ def main():
         read_settings(args[0].directory / "usage.sqlite3")
         return report
 
-    with patch.object(sqlite3, "connect", metered):
-        if args.scenario == "mixed":
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(sqlite3, "connect", detailed if args.detailed else metered))
+        if args.detailed:
+            # Inclusive wall time. These may overlap. Never subtract them as independent counters.
+            for name in ("work_context", "current_reviews", "inputs_current", "reply_digest"):
+                method = timed(name, getattr(auto_run.Run, name))
+                if name == "reply_digest":
+                    method = staticmethod(method)
+                stack.enter_context(patch.object(auto_run.Run, name, method))
+            stack.enter_context(patch.object(auto_run, "prompt_digest", timed("prompt_digest", auto_run.prompt_digest)))
+        if args.scenario in ("mixed", "assigned"):
             raw = mixed.project(args.routes)
             info, cost = baseline.measure(workload, None)
         else:

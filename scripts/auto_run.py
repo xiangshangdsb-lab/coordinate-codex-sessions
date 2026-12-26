@@ -108,6 +108,23 @@ def accepts_joint_fields(version):
     return type(version) is int and version == 1
 
 
+def saved_inputs(raw):
+    """Parse persisted provenance without bool/float aliases or duplicate keys."""
+    def versions(pairs):
+        if len(dict(pairs)) != len(pairs) or any(
+                type(version) is not int or version < 1 for _, version in pairs):
+            raise ValueError("Invalid source version")
+        return dict(pairs)
+
+    value = json.loads(raw, object_pairs_hook=versions)
+    if isinstance(value, dict):
+        return value
+    # Historical name lists carry no evidence of the current version.
+    if isinstance(value, list) and all(isinstance(name, str) for name in value):
+        return value
+    raise ValueError("Invalid saved inputs")
+
+
 def prompt_digest(identity, prompt, inputs):
     # JSON strings in the metadata cannot contain an unescaped newline.
     checksum = hashlib.sha256(encode([*identity, inputs]).encode("utf-8"))
@@ -259,7 +276,7 @@ def transaction(db, *, write=True):
         if write:
             board.begin_write(conn)
         else:
-            conn.execute("BEGIN")
+            board.begin_read(conn)
         yield conn
 
 
@@ -330,6 +347,7 @@ class Run:
         self.running_since = {}
         self.observed_turns = set()
         self._work_reports = {}
+        self._work_encoding = None
         self._checked_reviews = {}
 
     def remaining(self):
@@ -616,17 +634,38 @@ class Run:
             # replacement arrives. Unreviewed current handoffs remain visible.
             approved_senders = set()
             for job in conn.execute(
-                "SELECT d.id, d.task_id, d.attempt, d.output, t.state FROM tasks t JOIN dispatches d ON d.id = ("
+                "SELECT d.id, d.task_id, d.attempt, d.output, t.state FROM tasks t JOIN ("
+                "SELECT id, task_id, attempt, actor, CAST(output AS BLOB) AS output FROM dispatches"
+                ") d ON d.id = ("
                 "SELECT id FROM dispatches WHERE task_id = t.id AND attempt = t.attempt "
                 "AND stage = 'work' AND state = 'applied' ORDER BY id DESC LIMIT 1"
-                ") WHERE t.state IN ('review','accepted') AND d.actor = t.owner ORDER BY d.id DESC"
+                ") WHERE t.state IN ('review','accepted') AND d.actor = t.owner"
             ):
                 source = job["task_id"]
+                payload = job["output"]
                 cached = self._work_reports.get(source)
-                if cached is None or cached[:2] != (job["id"], job["output"]):
-                    cached = job["id"], job["output"], self.submission(json.loads(job["output"]))
+                if cached is None or cached[0] != job["id"] or cached[1] != payload:
+                    # A BLOB cast preserves the board encoding. Compare exact
+                    # bytes every time but decode Unicode only on a cache miss.
+                    if not payload:
+                        raise AutoRunError("An applied work submission is missing its original reply")
+                    if self._work_encoding is None:
+                        self._work_encoding = conn.execute("PRAGMA encoding").fetchone()[0]
+                    try:
+                        parsed = json.loads(payload.decode(self._work_encoding))
+                        # Check legacy archives before taking the no-recipient
+                        # fast path. Null, false and {} are not empty lists.
+                        validate(parsed["handoffs"], WORK_SCHEMA["properties"]["handoffs"])
+                        if any(note["route_id"] == source or note["route_id"] not in self.routes
+                               for note in parsed["handoffs"]):
+                            raise ValueError("Invalid handoff target")
+                    except (KeyError, ValueError, TypeError, RecursionError) as exc:
+                        raise AutoRunError("Invalid archived work or handoffs") from exc
+                    cached = job["id"], payload, self.submission(parsed)
                     self._work_reports[source] = cached
                 report = cached[2]
+                if not report["handoffs"] and source not in dependents:
+                    continue
                 handoffs = {}
                 for note in report["handoffs"]:
                     handoffs.setdefault(note["route_id"], []).append(note)
@@ -646,6 +685,11 @@ class Run:
                 if invalid:
                     for target, entries in index.items():
                         index[target] = [item for item in entries if item["from_route"] not in invalid]
+            # Keep newest-first order without building a SQLite sorter that
+            # copies every work reply, including those with no recipient.
+            for entries in index.values():
+                if len(entries) > 1:
+                    entries.sort(key=lambda item: item["source_dispatch_id"], reverse=True)
         # Claims and reviews may still change state within the transaction.
         items = index.get(task["id"], ())
         if not items:
@@ -729,11 +773,15 @@ class Run:
             raise AutoRunError("Unexpected write while creating a dispatch")
 
     @staticmethod
-    def scheduling_tasks(conn):
+    def scheduling_tasks(conn, *, approvals_only=False):
         # Claims still go through board.claim, which checks resources and
         # assignees. Avoid loading every prior report and resource per tick.
-        tasks = {row["id"]: dict(row, depends=[]) for row in conn.execute(
-            "SELECT id, state, owner, token, lease_until, attempt, assignee FROM tasks ORDER BY rowid")}
+        if approvals_only:
+            tasks = {key: {"id": key, "state": state, "depends": []} for key, state in conn.execute(
+                "SELECT id, state FROM tasks ORDER BY rowid")}
+        else:
+            tasks = {row["id"]: dict(row, depends=[]) for row in conn.execute(
+                "SELECT id, state, owner, token, lease_until, attempt, assignee FROM tasks ORDER BY rowid")}
         for target, source in conn.execute(
                 "SELECT task_id, prerequisite FROM dependencies ORDER BY task_id, prerequisite"):
             tasks[target]["depends"].append(source)
@@ -768,7 +816,7 @@ class Run:
                 continue
             try:
                 verdict = self.decode_output(row, row["output"])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, RecursionError):
                 continue
             if (verdict["verdict"] == "accept" and
                     (row["stage"] == "recheck" or verdict["note"] == row["review_note"])):
@@ -967,7 +1015,7 @@ class Run:
         inputs = self.input_versions(context)
         # A review is dispatched after the immutable work row it judges.
         return [row for row in history if row["id"] > candidate["id"] and row["state"] == "rejected"
-                and json.loads(row["inputs"]) == inputs]
+                and saved_inputs(row["inputs"]) == inputs]
 
     def decode_output(self, current, output):
         if not isinstance(output, str) or len(output) > 160_000:
@@ -975,7 +1023,7 @@ class Run:
         parsed = decode_peer_json(output)
         validate(parsed, WORK_SCHEMA if current["stage"] == "work" else REVIEW_SCHEMA)
         cited = sorted(item["from_route"] for item in parsed["inputs_used"])
-        if cited != sorted(json.loads(current["inputs"])):
+        if cited != sorted(saved_inputs(current["inputs"])):
             raise ValueError("peer response did not address exactly the supplied prerequisite and handoff routes")
         if current["stage"] == "work":
             if not parsed["evidence"]:
@@ -1004,13 +1052,20 @@ class Run:
         # come from a route which still needs this route's evidence.
         if not task["depends"] and not match_handoffs:
             return True
-        # This index contains only applied work. Share it within one ordering
-        # decision; lease/claim changes still need live state and fresh reviews.
+        # This scratch index lives for one ordering decision under BEGIN
+        # IMMEDIATE. Any intervening write (including a trigger after retiring
+        # a stale job) can change what the next sibling must see.
         if index is None:
             index = {}
+        if index.get("changes") != conn.total_changes:
+            index.clear()
+            index.update(changes=conn.total_changes, context={}, approved=set())
         if task["depends"]:
-            tasks = self.scheduling_tasks(conn)
-            pending = set(task["depends"])
+            if "tasks" not in index:
+                index["tasks"] = self.scheduling_tasks(conn, approvals_only=True)
+            tasks = index["tasks"]
+            approved = index["approved"]
+            pending = set(task["depends"]) - approved
             checked = set()
             while pending:
                 source = pending.pop()
@@ -1018,15 +1073,20 @@ class Run:
                 if prerequisite["state"] != "accepted":
                     return False
                 checked.add(source)
-                pending.update(set(prerequisite["depends"]) - checked)
-            required = [row for key, row in tasks.items() if key in checked]
-            if self.unresolved_handoffs(conn, required, index):
-                return False
+                pending.update(set(prerequisite["depends"]) - checked - approved)
+            if checked:
+                required = [row for key, row in tasks.items() if key in checked]
+                if self.unresolved_handoffs(conn, required, index["context"]):
+                    return False
+                approved.update(checked)
 
-        previous = json.loads(job["inputs"])
+        try:
+            previous = saved_inputs(job["inputs"])
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise AutoRunError("Invalid input versions in a pending dispatch") from exc
         if isinstance(previous, list):
             previous = dict.fromkeys(previous)  # Legacy names lack version information.
-        versions = self.input_versions(self.work_context(conn, task, index))
+        versions = self.input_versions(self.work_context(conn, task, index["context"]))
         if match_handoffs:
             return versions == previous
         return all(versions[source] == previous.get(source) for source in task["depends"])
