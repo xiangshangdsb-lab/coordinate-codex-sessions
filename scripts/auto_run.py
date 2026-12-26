@@ -756,7 +756,8 @@ class Run:
             if live_only and task["lease_until"] <= time.time():
                 return  # Reorder the still-buffered replies using the expired lease.
             if error is not None:
-                conn.execute("UPDATE dispatches SET state = 'rejected', error = ? WHERE id = ?", (error[:1000], current["id"]))
+                conn.execute("UPDATE dispatches SET state = 'rejected', output = ?, error = ? WHERE id = ?",
+                             (output, error[:1000], current["id"]))
                 return
             try:
                 if current["stage"] == "work":
