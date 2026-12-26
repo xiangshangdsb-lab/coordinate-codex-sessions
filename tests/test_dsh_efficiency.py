@@ -68,6 +68,49 @@ class DispatchTests(unittest.TestCase):
         self.assertCountEqual(seen, [(label, reviewing) for label in self.tasks for reviewing in (False, True)])
         self.assertEqual(self.plan, expected)
 
+    def test_empty_feedback_is_omitted_and_corrections_reach_both_roles(self):
+        for label, field in (("cart", "review_feedback"), ("check", "feedback")):
+            for reason in ("", "Check zero items"):
+                prompt = work.author_prompt(self.plan, self.tasks[label], self.before, reason)
+                data = json.loads(prompt.split("\n", 1)[1])
+                if reason:
+                    self.assertEqual(data[field], reason)
+                else:
+                    self.assertNotIn(field, data)
+
+    def test_review_guidance_tracks_the_proposal_and_role(self):
+        for label, outcome in (("cart", "edit"), ("ui", "satisfied"), ("check", "satisfied")):
+            candidate = {"proposal": {"outcome": outcome}, "other_proposals": {}}
+            prompt = work.review_prompt(self.plan, self.tasks[label], candidate)
+            instruction = prompt.split("\n", 1)[0]
+            self.assertEqual("test oracle" in instruction, label == "check")
+            self.assertEqual("project evidence" in instruction, outcome == "satisfied")
+            self.assertEqual("replacement" in instruction, outcome == "edit")
+            self.assertIn('read_files: ["relative/path"]', instruction)
+            self.assertIn("approved=false", instruction)
+
+    def test_each_phase_hashes_the_common_baseline_once_but_checks_every_verdict(self):
+        def turns(prompts, timeout, schema):
+            answer = ({"outcome": "satisfied", "summary": "Verified", "edits": []}
+                      if schema == work.PROPOSAL else {"approved": True, "reason": "Checked"})
+            return dict.fromkeys(prompts, json.dumps(answer))
+
+        roots = iter(self.tasks)
+        rpc = SimpleNamespace(start_root=lambda **kwargs: next(roots), run_turns=turns)
+        result = {}
+        baseline = {path: work.sha(data) for path, data in self.before.items()}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(work, "fingerprint", wraps=work.fingerprint) as digest:
+            directory = Path(tmp)
+            work.collaborate(rpc, self.plan, self.before, directory, time.monotonic() + 10, result)
+            journal = {"baseline": baseline, "changes": [], "approvals": result["evidence"],
+                       "review_workers": {row["task"]: row for row in result["workers"]},
+                       "review_read_files": result["review_read_files"], "review_receipts": True}
+            work.check_approvals(directory, journal)
+            self.assertEqual(sum(call.args[0] == baseline for call in digest.call_args_list), 2)
+            journal["approvals"]["check"]["baseline_sha256"] = "different"
+            with self.assertRaisesRegex(ValueError, "baseline"):
+                work.check_approvals(directory, journal)
+
     def test_misplaced_budget_settings_are_not_silently_ignored(self):
         for scope in ("plan", "task"):
             for key, value in (("model", "custom"), ("effort", "low"), ("difficulty", "routine"),

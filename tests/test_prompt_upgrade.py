@@ -1,4 +1,4 @@
-"""Freeze dispatch signatures from Codex Team v1.6.0 and v1.6.4."""
+"""Freeze dispatch signatures from Codex Team v1.6.0, v1.6.4 and v1.6.6."""
 import json
 from pathlib import Path
 import sys
@@ -53,6 +53,13 @@ class PromptUpgrade(unittest.TestCase):
             self.resume()
         batches = json.loads((self.directory / "dispatch.json").read_bytes())["data"]["batches"]
         return [batch["signature"] for batch in batches]
+
+    def test_v3_dispatch_matches_v166(self):
+        self.context["prompt_version"] = 3
+        self.assertEqual(self.signatures(), [
+            "e1440a2922c300c599ccdc33166abcb2f979aa15071fc910debc60fd151f0da2",
+            "cbeec9d72d7f5e9d5cae761676ad24bcaba47580c7d014cc32f75ac6ceec767f",
+        ])
 
     def test_v2_dispatch_matches_v164(self):
         self.context["prompt_version"] = 2

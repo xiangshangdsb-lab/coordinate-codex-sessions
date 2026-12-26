@@ -63,7 +63,7 @@ class DevelopmentEfficiency(unittest.TestCase):
         self.assertEqual(journal["candidate_sha256"], hashes["candidate_sha256"])
         self.assertEqual({row["candidate_sha256"] for row in result["evidence"].values()},
                          {journal["candidate_sha256"]})
-        self.assertEqual(develop.load(self.run / "dispatch.json")["data"]["context"]["prompt_version"], 3)
+        self.assertEqual(develop.load(self.run / "dispatch.json")["data"]["context"]["prompt_version"], 4)
 
     def test_unchanged_rejection_cannot_be_approved_by_replaying_the_same_wave(self):
         # b reviews a. The revised proposal only changes JSON key order.
@@ -222,3 +222,45 @@ class DevelopmentEfficiency(unittest.TestCase):
         self.assertNotIn("dispatch", legacy)
         self.assertNotIn("dispatch_error", legacy)
         self.assertEqual(status["requests"], legacy["requests"])
+
+    def test_first_turn_skips_empty_feedback_and_revisions_preserve_it(self):
+        rejected = dict(self.verdicts, b=json.dumps({"approved": False, "reason": "Cover empty input"}))
+        revision = json.loads(self.proposals["a"])
+        revision["summary"] = "Covered empty input"
+        self.rpc.run_turns.side_effect = [self.proposals, rejected, {"a": json.dumps(revision)}, self.verdicts]
+        self.invoke("--plan", "-")
+        initial, _, retry, _ = self.rpc.run_turns.call_args_list
+        def brief(call):
+            prompt = call.args[0]["a"]
+            return json.loads(prompt[prompt.index('{"team_plan":'):])
+        first = brief(initial)
+        self.assertNotIn("review_feedback", first)
+        self.assertNotIn("profile", first["team_plan"])
+        self.assertEqual(brief(retry), dict(first, review_feedback="Cover empty input"))
+        self.assertEqual(set(retry.args[0]), {"a"})
+
+    def test_malformed_review_gets_targeted_guidance_without_changing_candidate(self):
+        malformed = dict(self.verdicts, b='{"approved": "yes", "reason": "Checked"}')
+        self.rpc.run_turns.side_effect = [self.proposals, malformed, {"b": self.verdicts["b"]}]
+        self.invoke("--plan", "-")
+        _, first, correction = self.rpc.run_turns.call_args_list
+        self.assertEqual(set(correction.args[0]), {"b"})
+        before = first.args[0]["b"]
+        after = correction.args[0]["b"]
+        self.assertIn("JSON boolean", after)
+        self.assertNotIn("JSON boolean", before)
+        self.assertEqual(after[after.index('{"team_plan":'):], before[before.index('{"team_plan":'):])
+
+    def test_shared_file_hash_is_computed_once_per_frozen_baseline(self):
+        for task in self.tasks:
+            task["read_files"] = ["policy.txt"]
+        policy = b"policy shared by all three tasks"
+        (self.root / "policy.txt").write_bytes(policy)
+        self.rpc.run_turns.side_effect = [self.proposals, self.verdicts]
+        with patch.object(develop, "sha", wraps=develop.sha) as digest:
+            self.invoke("--plan", "-")
+        self.assertEqual(sum(args.args[0] == policy for args in digest.call_args_list), 1)
+        self.assertEqual(develop.load(self.run / "transaction.json")["baseline"]["policy.txt"],
+                         develop.sha(policy))
+        for prompt in self.rpc.run_turns.call_args_list[1].args[0].values():
+            self.assertIn(develop.sha(policy), prompt)

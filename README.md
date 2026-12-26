@@ -6,12 +6,12 @@
 
 ## 安装
 
-**平时用 Codex，就选第一行。** 两个包独立使用，下面是仓库主分支的构建。[正式发布记录](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases)
+**平时用 Codex，就选第一行。** 两个包独立使用，下面提供正式版下载。[正式发布记录](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases)
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.6](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/raw/refs/heads/main/dist/v1.6.6/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
-| DeepSeek Harness | [DSH-Codex Task v2.2.16](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/raw/refs/heads/main/dist/v2.2.16/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
+| Codex | [Codex Team v1.6.7](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.7/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| DeepSeek Harness | [DSH-Codex Task v2.2.17](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.17/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
 
@@ -27,9 +27,9 @@
 
 多会话会消耗额外额度。工作能拆开时，每批安排 2–8 位组员，各自起草，由另一人复核。主聊天负责在项目里跑测试。**文件已写入不代表测试已通过。** 要关闭 Codex 自动分工，可运行 `python -X utf8 scripts/install_codex.py --remove-routing`。
 
-## 仓库更新
+## 本版更新
 
-本轮减少了重复发送的调研资料和后台日志读取。Codex 可以区分准备改动、互审和等待确认。DSH 调研可查看各阶段的路线数量，手动续跑后能找到当前需要回答的问题。
+这次精简了组员收到的任务说明，减少重复计算。Codex 可以区分准备改动、互审和等待确认。写入失败时能看出改动是否已撤回。DSH 能跟踪调研进度，续跑时会找到当前需要回答的问题。
 
 [更新细节与校验值](CHANGELOG.md) · [安装、升级与恢复](references/guide.md) · [开发分工](references/development.md) · [调研](references/automatic.md) · [DSH 使用说明](references/dsh.md)
 

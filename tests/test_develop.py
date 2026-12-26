@@ -275,6 +275,43 @@ class Wave(unittest.TestCase):
                 work.main([*args, "--plan", "-"])
         return directory, [*args, "--resume"]
 
+    def test_status_reports_interrupted_rollback_without_dispatch_or_writes(self):
+        directory, args = self.reviewed_wave()
+        path = directory / "transaction.json"
+        journal = work.load(path)
+        for phase in ("rolling_back", "rolled_back"):
+            journal.update(phase=phase, error="disk full")
+            work.write_json(path, journal)
+            for flags in ([], ["--compact"]):
+                with self.subTest(phase=phase, flags=flags):
+                    receipt = self.readonly_status([*args[:-1], *flags, "--resume"], 1)
+                    self.assertEqual(receipt["status"], "failed")
+                    self.assertEqual(receipt["transaction_phase"], phase)
+                    self.assertIn("disk full", receipt["error"])
+                    self.assertEqual(self.a.read_bytes(), b"before")
+        journal["workspace"] = str(self.root.parent)
+        work.write_json(path, journal)
+        self.assertNotIn("disk full", json.dumps(self.readonly_status(args)))
+
+    def test_wait_notices_rollback_before_the_final_receipt(self):
+        directory, args = self.reviewed_wave()
+        path = directory / "transaction.json"
+        journal = work.load(path)
+        path.unlink()
+        progress = work.load(directory / "progress.json")
+        work.write_json(directory / "progress.json", dict(progress, status="working"))
+
+        def interrupted(seconds):
+            pause.assert_called_once()
+            work.write_json(path, dict(journal, phase="rolling_back", error="disk full"))
+
+        with patch.object(work.time, "sleep", side_effect=interrupted) as pause:
+            receipt = self.resume_offline([*args[:-1], "--status", "--compact", "--wait", "30"], 1)
+            pause.assert_called_once()
+        self.assertEqual(receipt["transaction_phase"], "rolling_back")
+        self.assertIn("disk full", receipt["error"])
+        self.assertFalse((directory / "result.json").exists())
+
     def test_resume_requires_the_original_plan_proposals_and_review_assignments(self):
         directory, args = self.reviewed_wave()
         for filename in ("proposals-1.json", "plan.json", "progress.json", "transaction.json"):

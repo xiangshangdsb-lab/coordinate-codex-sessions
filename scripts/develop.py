@@ -146,7 +146,7 @@ def draft(task, proposal, before):
     return changes
 
 
-PROMPT_VERSION = 3
+PROMPT_VERSION = 4
 
 
 def prompt_version(context):
@@ -154,12 +154,12 @@ def prompt_version(context):
     if "prompt_version" not in context:
         return 1
     version = context["prompt_version"]
-    if type(version) is not int or version not in (2, PROMPT_VERSION):
+    if type(version) is not int or version not in (2, 3, PROMPT_VERSION):
         raise ValueError("Unsupported dispatch prompt_version")
     return version
 
 
-def brief(plan, task, *, review=False):
+def brief(plan, task, *, review=False, compact=False):
     def paths(row):
         return {p.casefold() for p in (*row["files"], *row.get("read_files", ()))}
 
@@ -173,10 +173,40 @@ def brief(plan, task, *, review=False):
         else:
             rows.append({key: other[key] for key in ("id", "title", "role", "files", "read_files")
                          if key in other})
-    return dict(plan, tasks=rows)
+    team = dict(plan, tasks=rows)
+    if compact and not team.get("profile"):
+        team.pop("profile", None)
+    return team
 
 
-def author_prompt(plan, task, before, feedback, scratch, *, version=PROMPT_VERSION):
+def author_prompt(plan, task, before, feedback, scratch, *, version=PROMPT_VERSION, baseline=None):
+    if version < 4:
+        return previous_author_prompt(plan, task, before, feedback, scratch, version=version)
+    checking = task.get("role") == "check"
+    payload = {"team_plan": brief(plan, task, compact=True)}
+    if checking:
+        payload["assignment"] = task
+        instruction = ("Check project rules and tests read-only. Give the owner an evidence-based test oracle "
+                       "and boundary cases. Once verified return satisfied with edits=[]. ")
+    else:
+        payload["your_assignment"] = task
+        payload["baseline_sha256"] = {
+            rel: baseline[rel] if baseline is not None else sha(before[rel])
+            for rel in (*task["files"], *task.get("read_files", ()))}
+        instruction = ("Inspect source, tests and read_files. Flag missing dependencies. Preserve user edits. "
+                       "Propose ordered replacements only in assigned files. Match before exactly once "
+                       "or use an empty string for new/empty files. If satisfied, cite evidence and return edits=[]. ")
+    if feedback:
+        payload["feedback" if checking else "review_feedback"] = feedback
+    payload["scratch_directory"] = str(scratch)
+    return (instruction +
+            "Write only in scratch_directory, including tests. Verify team/task deliverables and acceptance, "
+            "fix in scope and recheck. Return blocked for critical gaps. Summarize evidence, static vs run checks, "
+            "gaps and actual assistant roles/handles. Only confirmed links.\n"
+            + json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+
+
+def previous_author_prompt(plan, task, before, feedback, scratch, *, version):
     if version < 3:
         return legacy_author_prompt(plan, task, before, feedback, scratch, version=version)
     payload = {"team_plan": brief(plan, task)}
@@ -214,18 +244,32 @@ def review_prompt(plan, task, proposal, adjacent, snapshot, scratch, *, version=
         for key in ("baseline_sha256", "changed_sha256"):
             view[key] = {rel: digest for rel, digest in snapshot[key].items() if rel.casefold() in scope}
     paging = REVIEW_INSTRUCTIONS if any(row.get("truncated") for row in adjacent.values()) else ""
-    return (
-        "Independently check team and task deliverables against acceptance criteria. Read relevant source, "
-        "read_files and tests. Write only in your scratch directory. Compare edits to originals and check scope, "
-        "behavior and shared contracts with neighbors. File hashes cover assigned paths and inputs when declared, "
-        "candidate_sha256 binds the entire wave. "
-        + paging +
-        "Approve only with sufficient evidence and no unresolved conflicts. Require project evidence for satisfied "
-        "and verify the test oracle for check. The coordinator runs integration tests. In reason cite evidence, "
-        "static vs executed checks, actual assistant roles and observed handles, confirmed links only and gaps.\n"
-        + json.dumps({"team_plan": brief(plan, task, review=True), "review_assignment": task,
-                      "proposal": proposal, "neighbors": adjacent, "snapshot": view,
-                      "scratch_directory": str(scratch)}, ensure_ascii=False, separators=(",", ":")))
+    team = brief(plan, task, review=True, compact=version >= 4)
+    if version >= 4:
+        specific = ("Compare edits to originals. " if proposal["outcome"] == "edit"
+                    else "Require project evidence for no edits. ")
+        if task.get("role") == "check":
+            specific += "Verify the test oracle. "
+        instruction = (
+            "Independently verify team/task deliverables and acceptance against source, read_files and tests. "
+            "Write only in scratch_directory. Check scope, behavior and shared contracts with neighbors. "
+            "File hashes cover declared scope, candidate_sha256 the whole wave. "
+            + specific + paging +
+            "Approve only with sufficient evidence and no conflicts. Coordinator runs integration tests. "
+            "Cite evidence, static vs run checks, gaps and actual assistant roles/handles. Only confirmed links.\n")
+    else:
+        instruction = (
+            "Independently check team and task deliverables against acceptance criteria. Read relevant source, "
+            "read_files and tests. Write only in your scratch directory. Compare edits to originals and check scope, "
+            "behavior and shared contracts with neighbors. File hashes cover assigned paths and inputs when declared, "
+            "candidate_sha256 binds the entire wave. "
+            + paging +
+            "Approve only with sufficient evidence and no unresolved conflicts. Require project evidence for satisfied "
+            "and verify the test oracle for check. The coordinator runs integration tests. In reason cite evidence, "
+            "static vs executed checks, actual assistant roles and observed handles, confirmed links only and gaps.\n")
+    payload = {"team_plan": team, "review_assignment": task, "proposal": proposal, "neighbors": adjacent,
+               "snapshot": view, "scratch_directory": str(scratch)}
+    return instruction + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 # Unmarked and v2 checkpoints must reproduce their original signed prompts byte for byte.
@@ -410,6 +454,11 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
             return rpc.run_turns(prompts, timeout, schema)
         return cp.run(rpc, prompts, timeout, schema, stage="review" if schema is REVIEW else "author")
 
+    # run() hashes the current freeze before validating any replay. Reuse only
+    # that in-memory snapshot, never hashes read from a previous execution.
+    baseline = context.get("baseline") if context is not None else None
+    if baseline is None:
+        baseline = {rel: sha(data) for rel, data in before.items()}
     reviewers = {row["task"]: row["reviewer_thread_id"] for row in result["workers"]}
     by_id = {task["id"]: task for task in tasks}
     feedback, proposals, changes = {}, {}, {}
@@ -429,7 +478,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
         for label in pending:
             attempts[label] += 1
         prompts = {roots[label]: worker_title(project, by_id[label]) + "\n" + author_prompt(
-                       plan, by_id[label], before, feedback.get(label, ""), scratch[label], version=version)
+                       plan, by_id[label], before, feedback.get(label, ""), scratch[label], version=version, baseline=baseline)
                    for label in pending}
         try:
             replies = dispatch(prompts, max(0, deadline - time.monotonic()), PROPOSAL)
@@ -453,7 +502,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
         # A revision can invalidate an earlier approval across a module boundary.
         # Review the entire new candidate set, including unchanged proposals.
         updated = {rel: data for label in ids for rel, data in changes[label].items()}
-        snapshot = review_snapshot(before, updated)
+        snapshot = snapshot_fingerprints(baseline, {rel: sha(data) for rel, data in updated.items()})
         batch = ReviewBatch(proposals)
         if version >= 3:
             # Compare the full proposals, including evidence. Different edit context
@@ -469,7 +518,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                    for i, label in enumerate(ids)}
         evidence, verified = {}, {}
         pending_reviews = ids
-        for _ in range(2):
+        for review_attempt in range(2):
             try:
                 with batch.expose(rpc):
                     verdicts = dispatch(
@@ -510,6 +559,10 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
             if not malformed:
                 break
             pending_reviews = list(malformed)
+            if version >= 4 and review_attempt == 0:
+                for label in pending_reviews:
+                    prompts[label] = ("Your last review was missing or invalid. Return only approved "
+                                      "(JSON boolean) and reason (nonblank string).\n" + prompts[label])
         if malformed:
             raise ValueError("Malformed review responses after retry: " + json.dumps(malformed, ensure_ascii=False))
         for label, row in evidence.items():
@@ -519,11 +572,6 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
         if len(proposals) == len(tasks):
             result["review_sha256"] = review_digest(plan, proposals, result["workers"], evidence)
             return updated
-
-
-def review_snapshot(before, changes):
-    fingerprints = {rel: sha(data) for rel, data in before.items()}
-    return snapshot_fingerprints(fingerprints, {rel: sha(data) for rel, data in changes.items()})
 
 
 def snapshot_fingerprints(baseline, changed):
@@ -634,15 +682,17 @@ def run(args, root, directory, result):
                 requests = getattr(rpc, "approval_requests", {})
                 if isinstance(requests, dict) and requests:
                     result["interactive_server_requests"] = dict(requests)
-            result["changed_files"] = [{"path": rel, "before_sha256": sha(before[rel]), "after_sha256": sha(data)}
-                                       for rel, data in updated.items()]
+            baseline = context["baseline"]
+            changed = {rel: sha(data) for rel, data in updated.items()}
+            result["changed_files"] = [{"path": rel, "before_sha256": baseline[rel], "after_sha256": digest}
+                                       for rel, digest in changed.items()]
             # Save working progress and the reviewed journal before RPC shutdown can interrupt recovery.
             write_json(directory / "progress.json", result)
             journal = {"phase": "reviewed", "attempted": 0, "workspace": str(root),
-                       "candidate_sha256": review_snapshot(before, updated)["candidate_sha256"],
+                       "candidate_sha256": snapshot_fingerprints(baseline, changed)["candidate_sha256"],
                        "review_sha256": result["review_sha256"],
                        "workspace_identity": workspace.root, "bindings": bindings,
-                       "baseline": {rel: sha(data) for rel, data in before.items()},
+                       "baseline": baseline,
                        "changes": [{"path": rel, "before": encode(before[rel]), "after": encode(data),
                                     "nonce": uuid4().hex} for rel, data in updated.items()]}
             write_json(journal_path, journal)
@@ -708,6 +758,7 @@ def compact_status(receipt):
 def read_status(directory, root, wait, compact):
     path = directory / "result.json"
     progress = directory / "progress.json"
+    journal_path = directory / "transaction.json"
     deadline = time.monotonic() + wait if wait else None
 
     def pause():
@@ -733,14 +784,14 @@ def read_status(directory, root, wait, compact):
                 break
     final, receipt = read_receipt()
     if wait and not final and receipt["status"] == "working":
-        # Poll only for a decision or completion. Never reload drafts on each tick.
-        while not path.is_file() and not pending_requests(directory / "interactions"):
+        # A transaction can reach rollback without a final receipt. Watch for its
+        # creation without reloading the journal or drafts on every tick.
+        while not path.is_file() and not journal_path.is_file() and not pending_requests(directory / "interactions"):
             if not pause():
                 break
         final, receipt = read_receipt()
 
     if not final:
-        journal_path = directory / "transaction.json"
         if receipt["status"] in ("working", "reviewed") and receipt.get("review_sha256"):
             receipt["status"] = "working"
             if journal_path.is_file():
@@ -748,9 +799,14 @@ def read_status(directory, root, wait, compact):
                 if not isinstance(journal, dict):
                     raise ValueError("Expected a transaction object")
                 phase = journal.get("phase")
-                if journal.get("workspace") == str(root) and phase in ("reviewed", "applying", "committed"):
-                    check_approvals(directory, journal)
-                    receipt.update(status="reviewed", transaction_phase=phase)
+                if journal.get("workspace") == str(root):
+                    if phase in ("reviewed", "applying", "committed"):
+                        check_approvals(directory, journal)
+                        receipt.update(status="reviewed", transaction_phase=phase)
+                    elif phase in ("rolling_back", "rolled_back"):
+                        state = "Rollback incomplete" if phase == "rolling_back" else "Edits were rolled back"
+                        cause = diagnostic_text(journal.get("error") or "incomplete transaction")
+                        receipt.update(status="failed", transaction_phase=phase, error=f"{state}: {cause}")
         receipt["requests"] = pending_requests(directory / "interactions")
     attach_native_agents(directory, receipt)
     if not compact:

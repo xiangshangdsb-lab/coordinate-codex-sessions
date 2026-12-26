@@ -141,19 +141,22 @@ def assignment_payload(plan, task, field, **details):
 
 def author_prompt(plan, task, before, feedback):
     inputs = {rel: sha(before[rel]) for rel in task["files"] + task.get("read_files", [])}
-    if task.get("role") == "check":
-        return ("Verify independently, read-only. Inspect rules and existing checks. Cite project evidence for "
-                "a test oracle and boundary cases. Report unverifiable constraints and missing critical input paths. "
-                "When verification is complete, return outcome=satisfied and edits=[] even if implementation "
-                "is pending. You will cross-review an actual proposal.\n"
-                + assignment_payload(plan, task, "assignment", feedback=feedback, baseline_sha256=inputs))
+    checking = task.get("role") == "check"
+    details = {"baseline_sha256": inputs}
+    if feedback:
+        details["feedback" if checking else "review_feedback"] = feedback
+    if checking:
+        return (
+            "Verify independently, read-only. Inspect rules and checks. Cite project evidence for a test oracle "
+            "and boundary cases. Flag unverifiable constraints and missing critical input paths. Once verified, return "
+            "outcome=satisfied, edits=[] even before implementation. You will cross-review a proposal.\n"
+            + assignment_payload(plan, task, "assignment", **details))
     return (
-        "Inspect workspace files and tests with host tools. Experiment only in scratch. DSH applies edits after "
-        "peer review. Propose ordered {path, before, after} replacements for your files only, with exact unique "
-        "context or before=\"\" for new or empty files. Preserve user work. Do not delete files. "
-        "If already satisfied, return outcome=satisfied with evidence. If infeasible within scope, return blocked. "
-        "Summarize critical input paths missing from the plan for review. Report only tests actually run.\n"
-        + assignment_payload(plan, task, "your_assignment", baseline_sha256=inputs, review_feedback=feedback))
+        "Inspect files and tests with host tools. Experiment only in scratch. DSH applies reviewed edits. "
+        'Propose ordered replacements in assigned files only. Match before exactly once or use before="" for new '
+        "or empty files. Preserve user work. Never delete files. If satisfied, cite evidence. If infeasible "
+        "in scope, return blocked. Flag missing critical input paths. Report only tests actually run.\n"
+        + assignment_payload(plan, task, "your_assignment", **details))
 
 
 def fingerprint(value):
@@ -161,17 +164,20 @@ def fingerprint(value):
 
 
 def review_prompt(plan, task, candidate, *, feedback=None):
-    paging = REVIEW_INSTRUCTIONS if any(row.get("truncated") for row in candidate["other_proposals"].values()) else ""
+    checks = ("Compare each replacement to the original. " if candidate["proposal"]["outcome"] == "edit"
+              else "Require project evidence for no edits. ")
+    if task.get("role") == "check":
+        checks += "Assess the contract or test oracle. "
+    if any(row.get("truncated") for row in candidate["other_proposals"].values()):
+        checks += REVIEW_INSTRUCTIONS
     if feedback:
         candidate = {**candidate, "review_feedback": feedback[:500]}
     return (
-        "Independently review another worker's proposal. Inspect source and tests with host tools. "
-        "Keep experiments in scratch. Compare each replacement to the original, check baseline hashes for drift, "
-        "and verify semantics, scope and interactions with other_proposals. "
-        + paging + "Approve only if the assigned goal is met. "
-        "For critical files outside candidates and read_files, return approved=false with reason exactly "
-        'read_files: ["relative/path"] to freeze inputs and repeat review. '
-        "Require project evidence for satisfied/no-edit results. For role=check assess the contract or test oracle. "
+        "Independently review the assigned proposal. Inspect source and tests with host tools. "
+        "Experiment only in scratch. Check baseline hashes for drift. Verify semantics, scope and interactions "
+        "with other_proposals. " + checks +
+        "For critical inputs outside candidates and read_files, return approved=false with reason exactly "
+        'read_files: ["relative/path"] to freeze and recheck. Approve only if the assigned goal is met. '
         "Explain your verdict. DSH runs final tests.\n"
         + assignment_payload(plan, task, "review_assignment", **candidate))
 
@@ -310,6 +316,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=Non
                                  "combination_sha256": combination,
                                  "other_proposals": batch.neighbors(label, read_files[label])}
 
+        baseline_digest = fingerprint(baseline)
         remaining = ids
         evidence, requests, rejected = {}, {}, []
         for retry_index in range(2):
@@ -344,7 +351,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=Non
                                    "approved": verdict["approved"] and not paths,
                                    "author_thread_id": roots[label], "reviewer_thread_id": reviewers[label],
                                    "candidate_sha256": candidate["candidate_sha256"], "after_sha256": after_by_task[label],
-                                   "baseline_sha256": fingerprint(baseline), "combination_sha256": combination}
+                                   "baseline_sha256": baseline_digest, "combination_sha256": combination}
             result["evidence"] = evidence
             write_json(directory / f"reviews-{review_round}.json", evidence)
             remaining = missing
@@ -381,6 +388,7 @@ def check_approvals(directory, journal):
             raise ValueError("Independent review dependencies do not match the baseline")
     elif composition_recorded or journal["phase"] != "committed":
         raise ValueError("The transaction needs independent approval of the complete candidate combination")
+    baseline_digest = fingerprint(baseline)
     proposal_batches = {}
     combinations = {}
     receipts = {}
@@ -391,7 +399,7 @@ def check_approvals(directory, journal):
         if (author != record["author_thread_id"] or reviewer != record["reviewer_thread_id"]
                 or reviewer == author or reviewer not in {person["thread_id"] for person in people.values()}):
             raise ValueError(f"Independent review identity is missing: {label}")
-        if record["approved"] is not True or record["baseline_sha256"] != fingerprint(baseline):
+        if record["approved"] is not True or record["baseline_sha256"] != baseline_digest:
             raise ValueError(f"Independent review does not match the baseline: {label}")
         round_number = record["round"]
         if type(round_number) is not int or round_number < 1 or (read_files is None and round_number > 2):
