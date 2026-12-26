@@ -11,7 +11,7 @@ import sys
 from auto import SUMMARY_SCHEMA, load, nonempty, report, run_lock, validate_shape, write_json
 from auto_run import Run, transaction
 from peer_interaction import pending_requests, respond
-from worker_models import options
+from worker_models import options, reject_misplaced_profile
 
 
 def edit_receipt(record, child, result, code):
@@ -38,6 +38,7 @@ def research_receipt(record, result, result_path, report_path, failure=None):
 def start(root, directory, spec):
     if not isinstance(spec, dict):
         raise ValueError("Expected a JSON request")
+    reject_misplaced_profile(spec, "request")
     mode = spec.get("mode")
     goal = nonempty(spec.get("goal"), "goal")
     profile = options(spec.get("profile", {}))

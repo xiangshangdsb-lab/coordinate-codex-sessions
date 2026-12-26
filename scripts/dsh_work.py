@@ -15,7 +15,7 @@ from file_transaction import settle_reviewed
 from peer_files import bind_workspace
 from peer_rpc import MissingPeerAnswers, PeerRPC, PeerRPCError
 from review_context import REVIEW_INSTRUCTIONS, ReviewBatch
-from worker_models import PRESETS, options
+from worker_models import PRESETS, options, reject_misplaced_profile
 
 
 def obj(properties):
@@ -34,6 +34,7 @@ READ_FILES_REQUEST = "read_files:"
 def parse_plan(data):
     if not isinstance(data, dict):
         raise ValueError("Expected a plan JSON object")
+    reject_misplaced_profile(data, "plan")
     goal = nonempty(data.get("goal"), "goal")
     tasks = data.get("tasks")
     if not isinstance(tasks, list) or not 2 <= len(tasks) <= 8:
@@ -43,6 +44,7 @@ def parse_plan(data):
         if not isinstance(task, dict):
             raise ValueError("Each task must be a JSON object")
         label = identifier(task.get("id"), "task id")
+        reject_misplaced_profile(task, f"task {label}")
         if label.casefold() in seen_ids:
             raise ValueError(f"Duplicate task: {label}")
         seen_ids.add(label.casefold())
@@ -130,50 +132,48 @@ def draft(task, proposal, before):
     return changes
 
 
+def assignment_payload(plan, task, field, **details):
+    # Keep every other goal visible, even when related edits touch disjoint files.
+    others = [row for row in plan["tasks"] if row["id"] != task["id"]]
+    return json.dumps({"team_plan": dict(plan, tasks=others), field: task, **details},
+                      ensure_ascii=False, separators=(",", ":"))
+
+
 def author_prompt(plan, task, before, feedback):
     inputs = {rel: sha(before[rel]) for rel in task["files"] + task.get("read_files", [])}
     if task.get("role") == "check":
-        return ("DSH assigned you an independent read-only verification task. Inspect the actual rules and "
-                "existing checks. Supply a concrete test oracle and boundary cases for the implementation owner, "
-                "citing project evidence. Return outcome=satisfied and edits=[] when this verification work is "
-                "complete. The software may still need the owner's changes. You will also cross-review an actual "
-                "proposal. Report constraints that cannot be verified and the paths of critical inputs missing "
-                "from the plan.\n"
-                + json.dumps({"team_plan": plan, "assignment": task, "feedback": feedback,
-                              "baseline_sha256": inputs}, ensure_ascii=False))
+        return ("Verify independently, read-only. Inspect rules and existing checks. Cite project evidence for "
+                "a test oracle and boundary cases. Report unverifiable constraints and missing critical input paths. "
+                "When verification is complete, return outcome=satisfied and edits=[] even if implementation "
+                "is pending. You will cross-review an actual proposal.\n"
+                + assignment_payload(plan, task, "assignment", feedback=feedback, baseline_sha256=inputs))
     return (
-        "DSH is the coordinator. Implement your assigned task with precise text edits. "
-        "Inspect actual workspace files and tests using available host tools. Use a scratch directory for experiments "
-        "and leave the proposed project edits to the reviewed write-back step. "
-        "Return ordered {path, before, after} replacements using exact unique unchanged context, "
-        "or before=\"\" for a new or empty file. The coordinator applies these edits after peer review. "
-        "Do not delete files or edit files assigned to others. Preserve existing user work. "
-        "If the request is already satisfied, cite specific evidence and return outcome=satisfied. "
-        "If impossible within your assignment return blocked. Name critical project inputs outside the "
-        "plan in your summary so the reviewer can ask to freeze them. Report only tests you actually ran.\n"
-        + json.dumps({"team_plan": plan, "your_assignment": task, "baseline_sha256": inputs,
-                      "review_feedback": feedback}, ensure_ascii=False))
+        "Inspect workspace files and tests with host tools. Experiment only in scratch. DSH applies edits after "
+        "peer review. Propose ordered {path, before, after} replacements for your files only, with exact unique "
+        "context or before=\"\" for new or empty files. Preserve user work. Do not delete files. "
+        "If already satisfied, return outcome=satisfied with evidence. If infeasible within scope, return blocked. "
+        "Summarize critical input paths missing from the plan for review. Report only tests actually run.\n"
+        + assignment_payload(plan, task, "your_assignment", baseline_sha256=inputs, review_feedback=feedback))
 
 
 def fingerprint(value):
     return sha(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
 
 
-def review_prompt(plan, task, candidate):
+def review_prompt(plan, task, candidate, *, feedback=None):
+    paging = REVIEW_INSTRUCTIONS if any(row.get("truncated") for row in candidate["other_proposals"].values()) else ""
+    if feedback:
+        candidate = {**candidate, "review_feedback": feedback[:500]}
     return (
-        "Independently verify a different worker's proposal. Use available host tools to inspect relevant source and "
-        "tests. Keep experiments in scratch space and check semantics, scope and interactions with other assignments. "
-        "Compare every replacement to the original. Use other_proposals to check interactions across the wave "
-        "before it is applied. Check baseline hashes for drift when comparing evidence. "
-        + REVIEW_INSTRUCTIONS + "Approve only if this resolves the assigned goal. "
-        "If a critical project file outside the current candidates and read_files is required, return "
-        'approved=false and use reason exactly in the form read_files: ["relative/path"]. '
-        "The coordinator freezes those files and requests a fresh review before applying any edits. "
-        "A satisfied/no-edit result must already be supported by concrete project evidence. "
-        "For a role=check assignment assess the independent contract or test oracle it delivered. "
-        "Give the specific reason for your verdict; reserve runtime tests for DSH's final verification.\n"
-        + json.dumps({"team_plan": plan, "review_assignment": task, **candidate},
-                     ensure_ascii=False))
+        "Independently review another worker's proposal. Inspect source and tests with host tools. "
+        "Keep experiments in scratch. Compare each replacement to the original, check baseline hashes for drift, "
+        "and verify semantics, scope and interactions with other_proposals. "
+        + paging + "Approve only if the assigned goal is met. "
+        "For critical files outside candidates and read_files, return approved=false with reason exactly "
+        'read_files: ["relative/path"] to freeze inputs and repeat review. '
+        "Require project evidence for satisfied/no-edit results. For role=check assess the contract or test oracle. "
+        "Explain your verdict. DSH runs final tests.\n"
+        + assignment_payload(plan, task, "review_assignment", **candidate))
 
 
 def collect_answers(rpc, prompts, deadline, schema, directory, stage, turn_number):
@@ -187,6 +187,12 @@ def collect_answers(rpc, prompts, deadline, schema, directory, stage, turn_numbe
     except PeerRPCError as error:
         save_peer_evidence(directory, stage, turn_number, error)
         raise
+
+
+def final_answer(replies, thread):
+    if thread not in replies:
+        raise ValueError("Missing final response. Return the requested JSON object.")
+    return decode_peer_json(replies[thread])
 
 
 def requested_read_files(reason):
@@ -273,7 +279,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=Non
             for label in pending:
                 attempts[label] += 1
                 try:
-                    answer = decode_peer_json(replies[roots[label]])
+                    answer = final_answer(replies, roots[label])
                     changes[label] = draft(tasks[label], answer, before)
                     proposals[label] = answer
                 except (ValueError, KeyError, TypeError) as error:
@@ -306,16 +312,18 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=Non
 
         remaining = ids
         evidence, requests, rejected = {}, {}, []
-        for _ in range(2):
+        for retry_index in range(2):
             review_round += 1
             write_json(directory / f"proposals-{review_round}.json", proposals)
-            prompts = {reviewers[label]: review_prompt(plan, tasks[label], candidates[label]) for label in remaining}
+            prompts = {reviewers[label]: review_prompt(
+                plan, tasks[label], candidates[label], feedback=feedback[label] if retry_index else None
+            ) for label in remaining}
             with batch.expose(rpc):
                 verdicts = collect_answers(rpc, prompts, deadline, REVIEW, directory, "reviews", review_round)
             missing = []
             for label in remaining:
                 try:
-                    verdict = decode_peer_json(verdicts[reviewers[label]])
+                    verdict = final_answer(verdicts, reviewers[label])
                     if (not isinstance(verdict, dict) or verdict.keys() != REVIEW["properties"].keys()
                             or type(verdict["approved"]) is not bool):
                         raise ValueError("Invalid review decision")
@@ -427,14 +435,15 @@ def run(args, root, directory, result, *, interaction_dir=None, host_mode=None):
         result.update(load(directory / "progress.json"))
     else:
         plan = parse_plan(load(args.plan))
+        overrides = {k: getattr(args, k) for k in ("model", "effort", "difficulty")
+                     if getattr(args, k, None) is not None}
+        profile = options({**plan["profile"], **overrides})
         workspace = bind_workspace(root)
         bindings = {}
         before = freeze(root, directory, plan, workspace=workspace, bindings=bindings)
         result.update(status="working", goal=plan["goal"], workspace=str(root))
         write_json(directory / "progress.json", result)
         deadline = time.monotonic() + args.timeout
-        profile = dict(plan["profile"])
-        profile.update({k: getattr(args, k) for k in ("model", "effort", "difficulty") if getattr(args, k, None)})
         with PeerRPC(root, codex=args.codex, worker_profile=profile, deadline=deadline, workspace=workspace,
                      team_members=True, team_presets=PRESETS, inherit_permissions=True, host_mode=host_mode,
                      interaction_dir=interaction_dir or directory / "interactions", register_v1_roots=False) as rpc:

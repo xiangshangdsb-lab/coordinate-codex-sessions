@@ -294,29 +294,36 @@ def bind_workspace(cwd):
     return Workspace(cwd)
 
 
-def tool(name, description, offset_description):
+_PAGE_SIZES = {"workspace_read": 16000, "workspace_list": 150}
+
+
+def tool(name, description, unit):
+    description += f" Use {unit} limit and next_offset. Defaults to a full page from 0."
     return {"type": "function", "name": name, "description": description, "inputSchema": {
         "type": "object", "additionalProperties": False,
-        "properties": {"path": {"type": "string", "description": "Path relative to the project root. Use . for root."},
-                       "offset": {"type": "integer", "minimum": 0, "description": offset_description}},
+        "properties": {"path": {"type": "string", "description": "Project-relative path (. for root)."},
+                       "offset": {"type": "integer", "minimum": 0},
+                       "limit": {"type": "integer", "minimum": 1, "maximum": _PAGE_SIZES[name]}},
         "required": ["path"]}}
 
 
 SPEC = [
-    tool("workspace_read", "Read a project text file. Returns its text, content hash and next character offset.",
-         "Character offset from a previous read. Defaults to zero."),
-    tool("workspace_list", "List entries in one project directory. Returns a page of names and types.",
-         "Entry offset from a previous listing. Defaults to zero."),
+    tool("workspace_read", "Read text and full file SHA-256.", "character"),
+    tool("workspace_list", "List directory names and types.", "entry"),
 ]
 
 
 def handle(name, arguments, cwd):
-    if name not in {"workspace_read", "workspace_list"} or not isinstance(arguments, dict):
+    if name not in _PAGE_SIZES or not isinstance(arguments, dict):
         raise ValueError("Unsupported workspace operation")
     raw = arguments.get("path")
     offset = arguments.get("offset", 0)
     if type(offset) is not int or offset < 0:
         raise ValueError("Offset must be a nonnegative integer")
+    maximum = _PAGE_SIZES[name]
+    page_size = arguments.get("limit", maximum)
+    if type(page_size) is not int or not 1 <= page_size <= maximum:
+        raise ValueError(f"Limit must be an integer from 1 to {maximum}")
     if not isinstance(raw, str) or not raw or "\0" in raw:
         raise ValueError("Specify a project-relative path")
     windows = PureWindowsPath(raw)
@@ -331,12 +338,13 @@ def handle(name, arguments, cwd):
         with workspace.directory(parts) as directory:
             entries = directory.listing()
             result["entries"] = []
-            for item in entries[offset:offset + 150]:
+            page = entries[offset:offset + page_size]
+            for item in page:
                 info = directory.info(item)
                 if info is not None:
                     kind = "link" if linked(info) else "directory" if stat.S_ISDIR(info.st_mode) else "file"
                     result["entries"].append({"name": item, "type": kind})
-        end = offset + len(entries[offset:offset + 150])
+        end = offset + len(page)
         total = len(entries)
     else:
         if not parts:
@@ -353,8 +361,8 @@ def handle(name, arguments, cwd):
             raise ValueError("File requires a different reader or text encoding") from error
         if "\0" in contents:
             raise ValueError("File contains binary data")
-        result["text"] = contents[offset:offset + 16000]
+        result["text"] = contents[offset:offset + page_size]
         result["sha256"] = sha256(data).hexdigest()
         end, total = offset + len(result["text"]), len(contents)
     result["next_offset"] = end if end < total else None
-    return json.dumps(result, ensure_ascii=False)
+    return json.dumps(result, ensure_ascii=False, separators=(",", ":"))

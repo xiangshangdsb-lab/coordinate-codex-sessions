@@ -142,6 +142,13 @@ function apply(ctx, config) {
         if (args.mode === "edit" && !["workspace-write", "danger-full-access"].includes(policy.mode))
           throw new Error("The DSH session is read-only. Choose research for analysis.");
         if (typeof args.goal !== "string" || !args.goal.trim()) throw new Error("A goal is required.");
+        // Programmatic callers can invoke execute without the host's schema check.
+        for (const key of ["model", "effort", "difficulty", "reasoning_effort", "model_reasoning_effort"]) {
+          if (Object.prototype.hasOwnProperty.call(args, key)) {
+            const field = key.endsWith("_effort") ? "effort" : key;
+            throw new Error("Misplaced " + key + ". Use profile." + field + ".");
+          }
+        }
         const request = args.mode === "edit"
           ? { mode: "edit", goal: args.goal, tasks: args.tasks }
           : { mode: "research", goal: args.goal, peers: args.peers ?? args.peer_profiles?.length ?? 2,

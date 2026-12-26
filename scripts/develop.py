@@ -1,6 +1,7 @@
 """Dispatch a development plan to independent Codex roots and install cross-reviewed edits."""
 
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -145,12 +146,15 @@ def draft(task, proposal, before):
     return changes
 
 
+PROMPT_VERSION = 3
+
+
 def prompt_version(context):
     # Unmarked dispatches signed the original full-plan prompts.
     if "prompt_version" not in context:
         return 1
     version = context["prompt_version"]
-    if type(version) is not int or version != 2:
+    if type(version) is not int or version not in (2, PROMPT_VERSION):
         raise ValueError("Unsupported dispatch prompt_version")
     return version
 
@@ -172,7 +176,60 @@ def brief(plan, task, *, review=False):
     return dict(plan, tasks=rows)
 
 
-def author_prompt(plan, task, before, feedback, scratch, *, version=2):
+def author_prompt(plan, task, before, feedback, scratch, *, version=PROMPT_VERSION):
+    if version < 3:
+        return legacy_author_prompt(plan, task, before, feedback, scratch, version=version)
+    payload = {"team_plan": brief(plan, task)}
+    if task.get("role") == "check":
+        payload.update(assignment=task, feedback=feedback)
+        instructions = (
+            "Inspect project rules and tests read-only. Give the owner a concrete test oracle and "
+            "boundary cases with evidence. Return satisfied with edits=[] when verified. "
+        )
+    else:
+        inputs = {rel: sha(before[rel]) for rel in (*task["files"], *task.get("read_files", ()))}
+        payload.update(your_assignment=task, baseline_sha256=inputs, review_feedback=feedback)
+        instructions = (
+            "Inspect source, tests and read_files. Report missing dependencies. Preserve user changes. "
+            "Return ordered {path,before,after} edits within your assignment. Each before must match "
+            "exactly once, or be empty for new/empty files. If already satisfied, cite evidence and return edits=[]. "
+        )
+    payload["scratch_directory"] = str(scratch)
+    return (
+        instructions +
+        "Write only in your scratch directory, including for tests. Verify team and task deliverables "
+        "against acceptance criteria, fix errors in scope and recheck. Use blocked for critical gaps. "
+        "In summary give evidence, executed vs static checks, actual assistant roles and observed handles, "
+        "confirmed links only, and unresolved items.\n"
+        + json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+
+
+def review_prompt(plan, task, proposal, adjacent, snapshot, scratch, *, version=PROMPT_VERSION):
+    if version < 3:
+        return legacy_review_prompt(plan, task, proposal, adjacent, snapshot, scratch, version=version)
+    # Only project the prompt. Approval, recovery and writeback retain the full snapshot.
+    scope = {rel.casefold() for rel in (*task["files"], *task.get("read_files", ()))}
+    view = dict(snapshot)
+    if scope:
+        for key in ("baseline_sha256", "changed_sha256"):
+            view[key] = {rel: digest for rel, digest in snapshot[key].items() if rel.casefold() in scope}
+    paging = REVIEW_INSTRUCTIONS if any(row.get("truncated") for row in adjacent.values()) else ""
+    return (
+        "Independently check team and task deliverables against acceptance criteria. Read relevant source, "
+        "read_files and tests. Write only in your scratch directory. Compare edits to originals and check scope, "
+        "behavior and shared contracts with neighbors. File hashes cover assigned paths and inputs when declared, "
+        "candidate_sha256 binds the entire wave. "
+        + paging +
+        "Approve only with sufficient evidence and no unresolved conflicts. Require project evidence for satisfied "
+        "and verify the test oracle for check. The coordinator runs integration tests. In reason cite evidence, "
+        "static vs executed checks, actual assistant roles and observed handles, confirmed links only and gaps.\n"
+        + json.dumps({"team_plan": brief(plan, task, review=True), "review_assignment": task,
+                      "proposal": proposal, "neighbors": adjacent, "snapshot": view,
+                      "scratch_directory": str(scratch)}, ensure_ascii=False, separators=(",", ":")))
+
+
+# Unmarked and v2 checkpoints must reproduce their original signed prompts byte for byte.
+def legacy_author_prompt(plan, task, before, feedback, scratch, *, version):
     inputs = {rel: sha(before[rel]) for rel in (*task["files"], *task.get("read_files", ()))}
     contract = (
         "Return only outcome, summary and edits. Use outcome=blocked for critical gaps. "
@@ -211,7 +268,7 @@ def author_prompt(plan, task, before, feedback, scratch, *, version=2):
                       "review_feedback": feedback, "scratch_directory": str(scratch)}, ensure_ascii=False))
 
 
-def review_prompt(plan, task, proposal, adjacent, snapshot, scratch, *, version=2):
+def legacy_review_prompt(plan, task, proposal, adjacent, snapshot, scratch, *, version):
     guidance = ""
     if version == 2:
         plan = brief(plan, task, review=True)
@@ -300,8 +357,8 @@ def validate_dispatch(directory, root, context, progress):
 
 def collaborate(rpc, plan, before, directory, deadline, result, *, project, context=None, resume=False):
     if context is not None and not resume:
-        context = {"prompt_version": 2, **context}
-    version = prompt_version(context) if context is not None else 2
+        context = {"prompt_version": PROMPT_VERSION, **context}
+    version = prompt_version(context) if context is not None else PROMPT_VERSION
     rpc.review_enabled = True
     tasks = plan["tasks"]
     ids = [task["id"] for task in tasks]
@@ -358,6 +415,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
     feedback, proposals, changes = {}, {}, {}
     # An incomplete batch should not consume a sibling's chance to revise.
     # After the initial batch each new round spends at least one retry.
+    reviewed_proposals = set()
     attempts = dict.fromkeys(ids, 0)
     round_number = 0
     while True:
@@ -397,6 +455,14 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
         updated = {rel: data for label in ids for rel, data in changes[label].items()}
         snapshot = review_snapshot(before, updated)
         batch = ReviewBatch(proposals)
+        if version >= 3:
+            # Compare the full proposals, including evidence. Different edit context
+            # or an updated explanation can justify a review of the same file bytes.
+            combination = tuple(batch.digests[label] for label in ids)
+            if combination in reviewed_proposals:
+                raise ValueError("Unchanged rejected proposals: " + json.dumps(
+                    {label: feedback[label] for label in pending}, ensure_ascii=False))
+            reviewed_proposals.add(combination)
         prompts = {label: review_prompt(plan, by_id[label], proposals[label],
                                         batch.neighbors(label, by_id[label].get("read_files", ())), snapshot,
                                         scratch[ids[(i + 1) % len(ids)]], version=version)
@@ -545,8 +611,10 @@ def run(args, root, directory, result):
         context = {"plan": plan, "profile": profile, "workspace": str(root),
                    "workspace_identity": workspace.root, "bindings": bindings,
                    "baseline": {rel: sha(data) for rel, data in before.items()}}
-        if not args.resume or prompt_version(saved) == 2:
-            context["prompt_version"] = 2
+        if not args.resume:
+            context["prompt_version"] = PROMPT_VERSION
+        elif "prompt_version" in saved:
+            context["prompt_version"] = prompt_version(saved)
         context = json.loads(json.dumps(context))
         if args.resume:
             context["workers"] = saved["workers"]
@@ -618,6 +686,25 @@ def refresh_agents(directory, root, args):
         return receipt
 
 
+def compact_status(receipt):
+    """Summarize only the output. Keep errors, pending decisions and the original receipt intact."""
+    keys = ("status", "run_dir", "transaction_phase", "verification", "error", "requests",
+            "pending_agents", "pending_titles", "interactive_server_requests")
+    summary = {key: receipt[key] for key in keys if key in receipt}
+    if "workers" in receipt:
+        summary["tasks"] = [worker["task"] for worker in receipt["workers"]]
+    if "changed_files" in receipt:
+        summary["changed_count"] = len(receipt["changed_files"])
+    for field in ("evidence", "native_agents"):
+        if field in receipt and not isinstance(receipt[field], dict):
+            raise ValueError(f"Invalid receipt field: {field}")
+    if "evidence" in receipt:
+        summary["approved_count"] = sum(row["approved"] is True for row in receipt["evidence"].values())
+    if "native_agents" in receipt:
+        summary["agent_counts"] = Counter(row["status"] for row in receipt["native_agents"].values())
+    return summary
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, required=True)
@@ -627,6 +714,7 @@ def main(argv=None):
     action.add_argument("--resume", action="store_true", help="Resume a checkpointed collaboration or recover a reviewed transaction")
     action.add_argument("--status", action="store_true", help="Read the latest receipt without starting or resuming work")
     action.add_argument("--refresh-agents", action="store_true", help="Recheck pending native agents without dispatch")
+    parser.add_argument("--compact", action="store_true", help="Summarize --status and keep pending requests intact")
     parser.add_argument("--codex", default="codex")
     parser.add_argument("--model")
     parser.add_argument("--effort")
@@ -635,6 +723,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     result = {"status": "failed"}
     try:
+        if args.compact and not args.status:
+            raise ValueError("--compact requires --status")
         root = args.workspace.resolve(strict=True)
         if not root.is_dir() or args.timeout <= 0:
             raise ValueError("Expected an existing workspace and positive timeout")
@@ -648,10 +738,13 @@ def main(argv=None):
             return int(receipt["status"] != "checked")
         if args.status:
             path = directory / "result.json"
-            receipt = load(path if path.is_file() else directory / "progress.json")
+            final = path.is_file()
+            receipt = load(path if final else directory / "progress.json")
+            if not isinstance(receipt, dict) or not isinstance(receipt.get("status"), str):
+                raise ValueError("Expected a development receipt with a status")
             if receipt.get("workspace") != str(root):
                 raise ValueError("Run directory is bound to a different workspace")
-            if not path.is_file():
+            if not final:
                 journal_path = directory / "transaction.json"
                 if receipt.get("status") in ("working", "reviewed") and receipt.get("review_sha256"):
                     receipt["status"] = "working"
@@ -665,7 +758,9 @@ def main(argv=None):
                             receipt.update(status="reviewed", transaction_phase=phase)
                 receipt["requests"] = pending_requests(directory / "interactions")
             attach_native_agents(directory, receipt)
-            print(json.dumps(receipt, ensure_ascii=False), flush=True)
+            if args.compact:
+                receipt = compact_status(receipt)
+            print(json.dumps(receipt, ensure_ascii=False, separators=(",", ":") if args.compact else None), flush=True)
             return 1 if receipt.get("status") == "failed" else 0
         if not args.resume:
             directory.mkdir(mode=0o700, parents=True, exist_ok=False)

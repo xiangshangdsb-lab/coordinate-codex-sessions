@@ -11,7 +11,7 @@ import develop
 import dsh_work
 
 
-def measure(driver, workers, length):
+def sample_wave(driver, workers, length):
     labels = [f"owner{i}" for i in range(workers)]
     tasks = [{"id": key, "files": [key + ".txt"], "goal": "Update " + key} for key in labels]
     plan = driver.parse_plan({"goal": "Revise rules", "tasks": tasks})
@@ -29,9 +29,14 @@ def measure(driver, workers, length):
     extra = {"project": "demo"} if driver is develop else {}
     with tempfile.TemporaryDirectory() as tmp:
         driver.collaborate(rpc, plan, before, Path(tmp), time.monotonic() + 10, {}, **extra)
-        review_prompts = rpc.run_turns.call_args_list[1].args[0]
-        sizes = [len(text) for text in review_prompts.values()]
-        return [driver.__name__, workers, length, sum(sizes), max(sizes)]
+        return tmp, [(call.args[0], call.args[2]) for call in rpc.run_turns.call_args_list]
+
+
+def measure(driver, workers, length):
+    _, batches = sample_wave(driver, workers, length)
+    review_prompts, _ = batches[1]
+    sizes = [len(text) for text in review_prompts.values()]
+    return [driver.__name__, workers, length, sum(sizes), max(sizes)]
 
 
 if __name__ == "__main__":

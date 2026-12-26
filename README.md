@@ -25,7 +25,17 @@
 
 **DSH-Codex Task** 由 DSH 在项目聊天中调用原生工具 `codex_delegate` 并跟进工作回执。也可用 `/dsh-codex-task` 显式调用。[第二版使用说明](references/dsh.md)
 
-## 本次更新
+## 仓库更新
+
+**[Codex Team v1.6.5](dist/v1.6.5/codex-team.zip) · [DSH-Codex Task v2.2.15](dist/v2.2.15/dsh-codex-task.zip)** 是仓库中的新构建。上方表格列出已发布的 Release。新包沿用[原安装命令](#安装)，安装前可核对[校验值与测量方法](CHANGELOG.md#派工与复核效率)。
+
+- **减少重复输入。** V1 按职责发送逐文件哈希，审批和写回仍校验完整候选。DSH 每轮只发送一次当前职责。两版调研共用结构化输出约束，省去提示里重复的结构定义。
+- **减少无效等待。** V1 发现原样重提的已退回组合会停止，补充证据后仍可复核。跟进开发进度可用 `--status --compact`，验收时用 `--status` 看完整回执。辅助读取工具可按需设置 [`limit`](references/automatic.md#控制上下文用量)。
+- **提前发现配置错误。** DSH 在派工前检查错位的模型、思考强度和难度参数。默认模型、思考强度和权限策略不变。
+
+在相同的短编辑样例中，V1 的 2、4、8 人派工与复核输入分别减少 30.3%、37.4%、44.3%。该对照按 `o200k_base` 计算合成提示及输出结构，未计入宿主上下文、工具调用和模型输出。大段原文编辑的降幅通常更小。
+
+### 上一版桌面清理
 
 **Codex Team v1.6.4** 增加 Windows 桌面测试历史清理。程序在后台清理完成、连续 3 次刷新“最近”均未发现本轮目标后，核对项目迁移列表、历史置顶记录和描述缓存。当前置顶会话仍受保护。若同一客户端把已清掉的旧值重新写回，下次收尾会按凭据复查，不会对旧会话再次调用删除或归档。[核验范围与限制](references/test-cleanup.md#历史引用和客户端回写)
 
@@ -110,6 +120,8 @@ python -X utf8 $entry --workspace . --peers 3 --routes 10 --goal '比较十条�
 
 发布前在 Windows 和 Ubuntu 分别运行完整测试，再按用例 ID 核对结果。两个系统都跳过某项、清单不一致、证据缺失或有失败时，[发布工作流](.github/workflows/verify.yml) 会阻止发布。GitHub Actions 中的 **Verify cross-platform test coverage** 会列出只在一个系统通过的用例。
 
+以下为 v1.6.4 与 v2.2.14 的发布记录。新构建见[派工与复核效率](CHANGELOG.md#派工与复核效率)。
+
 | 检查 | Windows | Ubuntu | 合并核验 |
 | --- | --- | --- | --- |
 | 仓库 Python | 579 通过，5 项不适用 | 581 通过，3 项不适用 | 584 项均有通过记录 |
@@ -127,6 +139,7 @@ python -B -m unittest discover -s tests -v
 node --test tests/test_dsh_native.cjs tests/test_abort.cjs
 python -B tools/check_upgrade.py --bundled-tests
 python -B tools/publish_releases.py
+python -B tools/measure_prompts.py
 ```
 
 ### Codex Team v1.6.4 桌面实测

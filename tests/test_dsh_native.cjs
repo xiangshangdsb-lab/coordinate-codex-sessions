@@ -137,3 +137,23 @@ test("the owning DSH chat can retrieve and answer a pending server request", asy
     await fs.rm(runs, { recursive: true, force: true });
   }
 });
+
+test("model settings cannot be silently dropped when constructing a native request", async () => {
+  const runs = await fs.mkdtemp(path.join(os.tmpdir(), "dsh-profile-"));
+  const prior = process.env.COORDINATE_RUNS_ROOT;
+  process.env.COORDINATE_RUNS_ROOT = runs;
+  try {
+    // A test that fails must also be unable to start a real worker.
+    const call = registered("workspace-write", __dirname, {python: path.join(runs, "unavailable")});
+    for (const mode of ["research", "edit"]) {
+      for (const field of ["model", "effort", "difficulty", "reasoning_effort", "model_reasoning_effort"]) {
+        await assert.rejects(call({ mode, goal: "Plan", [field]: "custom" }), /profile\./);
+      }
+    }
+    assert.deepEqual(await fs.readdir(runs), []);
+  } finally {
+    if (prior === undefined) delete process.env.COORDINATE_RUNS_ROOT;
+    else process.env.COORDINATE_RUNS_ROOT = prior;
+    await fs.rm(runs, { recursive: true, force: true });
+  }
+});

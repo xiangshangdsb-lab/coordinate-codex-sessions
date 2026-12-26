@@ -28,6 +28,12 @@
 - `--goal` 中用 `--peer-profiles` 传入 JSON 数组，按 `a`、`b` 等参与者别名顺序排列，长度与参与者人数相同。例如默认两人时，`[{"difficulty":"important"}, {}]` 给 `a` 指定重要档，`b` 沿用组级设置。目标模式的规划会话使用组级设置。
 - 整组同档时可在计划顶层的 `profile` 指定，或用 `--difficulty` 选择 `routine`、`standard`、`complex` 或 `important`。同一字段按个人 `profile`、命令行组级设置、计划顶层 `profile` 的顺序取值。`difficulty` 只为未显式指定的 `model` 和 `effort` 提供默认值。组级模型和思考强度可以分别用 `--model` 和 `--effort` 指定。模型或思考强度不可用时报告错误。发起聊天继续使用自己的模型。
 
+## 控制上下文用量
+
+工作和复核回合通过 RPC 的 `outputSchema` 传递响应结构，提示只说明任务、验收和证据要求。首次在新运行中汇总时省去对历史回合的扫描，恢复和断线重连仍会查证原回合。
+
+有辅助读取工具时，先按需要取一页。用 `workspace_read` 传 `{"path":"src/main.py","offset":0,"limit":512}` 查看前 512 个字符，返回的 `sha256` 仍对应整个文件。用 `workspace_list` 传 `{"path":".","limit":20}` 查看前 20 个条目。后续页把 `next_offset` 作为新的 `offset`，直至收到 `null`。文件页上限为 16,000 字符，目录页上限为 150 项，省略 `limit` 时沿用原上限。需要完整证据时读取相应后续页。
+
 ## 状态与恢复
 
 - 每次新的 `--goal` 或 `--plan` 都创建独立记录。即使目标文字相同，也会针对当前项目重新核查。`--resume` 针对一次指定运行。已完成任务返回带有 `historical: true` 的历史结果。

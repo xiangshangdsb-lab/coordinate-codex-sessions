@@ -13,21 +13,17 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "清除已核实的桌面测试历史引用",
-     "适合从 Codex 主聊天发起协作，可用「子主会话」指定独立组员。\n\n"
-     "- 一次性测试完成后台清理并通过连续三次侧栏刷新后，复查本机项目迁移列表、"
-     "历史置顶记录和描述缓存。当前置顶、正常聊天和远端冲突仍受保护。\n"
-     "- 同一客户端可能再次写回旧列表。后续收尾按私有摘要核对原字段和内容，"
-     "只处理先前确已清除且仍无活动的相同引用，回执分别显示本轮清理和旧值回写。\n"
-     "- 遇到不明归属、偏好库替换或不安全的摘要目录，保留现场。原回执可用于重试。\n\n"
-     "已在 Windows Codex Desktop 实测置顶保护、解除后续接、跨批次回写和再次核验。"
-     "没有常驻监听器。未承诺观察期外的缓存状态或断电恢复。"),
-    (V2, "同步两版共用的测试收尾模块",
-     "适合从 DeepSeek Harness 项目聊天发起协作。\n\n"
-     "更新共享文件、安装清单和测试说明。DSH 工作会话不会触发 V1 的 Desktop 收尾。"
-     "模型、权限、派工、复核和运行时总期限保持不变。\n\n"
-     "核验了独立 ZIP 的安装和升级，Windows 与 Ubuntu 合并覆盖 101 项 Python 测试，"
-     "两端各通过 9 项 Node 测试。本次未重测 DSH Desktop 登录后的真实派工及最终答复。"),
+    (V1, "精简派工与复核，拦截原样重提",
+     "缩小复核提示中的逐文件哈希范围，完整候选、全部依赖和写回校验保持不变。"
+     "新运行拒绝反复复核已退回且内容完全相同的提案组合，仍可补充证据。"
+     "旧运行继续按原签名恢复。\n\n"
+     "可用 `--status --compact` 跟进进度，待处理请求保留原文。"
+     "调研消除重复的输出结构，辅助文件工具支持按需分页。"),
+    (V2, "精简 DSH 提示并校验模型配置",
+     "派工与复核不再重复发送当前职责。格式错误会返回给相应的原会话纠正。"
+     "模型或思考强度参数放错位置时，在启动工作会话前提示修正。"
+     "保留默认配置、完整回执及事务核验。\n\n"
+     "两版的输入量对照采用离线样例，实际用量取决于项目、模型和工具交互。"),
 ]
 
 
@@ -59,7 +55,7 @@ def packages():
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#历史引用验收)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#派工与复核效率)\n")
         yield tag, path, title, notes, digest
 
 

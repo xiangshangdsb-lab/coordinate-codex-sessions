@@ -1,4 +1,4 @@
-"""Freeze dispatch signatures from dist/v1.6.0/codex-team.zip."""
+"""Freeze dispatch signatures from Codex Team v1.6.0 and v1.6.4."""
 import json
 from pathlib import Path
 import sys
@@ -32,7 +32,7 @@ class PromptUpgrade(unittest.TestCase):
         develop.collaborate(self.rpc, self.plan, {"a.txt": b"old"}, self.directory,
                             time.monotonic() + 10, {}, project="Demo", context=self.context, resume=True)
 
-    def test_unmarked_dispatch_matches_v160(self):
+    def signatures(self):
         self.rpc.run_turns.side_effect = [
             {"A": json.dumps(dict(outcome="edit", summary="Updated", edits=[
                 dict(path="a.txt", before="old", after="new")])),
@@ -52,7 +52,17 @@ class PromptUpgrade(unittest.TestCase):
         with patch.object(develop, "Checkpoint", StableCheckpoint):
             self.resume()
         batches = json.loads((self.directory / "dispatch.json").read_bytes())["data"]["batches"]
-        self.assertEqual([batch["signature"] for batch in batches], [
+        return [batch["signature"] for batch in batches]
+
+    def test_v2_dispatch_matches_v164(self):
+        self.context["prompt_version"] = 2
+        self.assertEqual(self.signatures(), [
+            "b73ffbfeb74263acc82b3d38d9ee71df40316ac0b35ed1bf7d152f80a2a63819",
+            "4908aeed81a287a928e6cf03d50396c3d7312cb8310a1a88d54b6b8e70bab0ab",
+        ])
+
+    def test_unmarked_dispatch_matches_v160(self):
+        self.assertEqual(self.signatures(), [
             "f1435872fdab7111b93ed45dfb90d281f93c311163c4a9b23dfd89be08550002",
             "ce3a5f11b9d363f9f713b353a987a0ed2ad267fc2805d96e8621c5a11b35c87d",
         ])

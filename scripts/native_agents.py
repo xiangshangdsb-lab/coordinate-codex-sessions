@@ -130,17 +130,21 @@ class NativeAgents:
 
     def refresh(self, rpc, deadline):
         """Inspect pending histories without resuming a thread or taking its writer lock."""
+        # Parent links are fixed for a thread. Share verified ancestors only
+        # within this pass, so a later refresh still checks the host afresh.
+        verified = set()
         for child, row in list(self.agents.items()):
             if row["status"] != "pending" or not self.root(child):
                 continue
             # Verify each edge against the host, including any intermediates.
             current = child
-            while current not in self.roots:
+            while current not in self.roots and current not in verified:
                 meta = rpc._request("thread/read", {"threadId": current},
                                     deadline - time.monotonic())["thread"]
                 parent = self.agents[current]["parent"]
                 if meta.get("id") != current or meta.get("parentThreadId") != parent:
                     raise ValueError("The host did not confirm native agent lineage")
+                verified.add(current)
                 current = parent
             page = rpc._request("thread/turns/list", {
                 "threadId": child, "limit": 1, "itemsView": "full", "sortDirection": "desc",
@@ -159,6 +163,12 @@ class NativeAgents:
                 return
             try:
                 rpc._receive(end, poll=True)
+                # Consume the current burst before polling history. Bound the
+                # drain so continuous notifications cannot starve lookups.
+                for _ in range(rpc.messages.qsize()):
+                    if not any(self.agents[key]["status"] == "pending" for key in pending):
+                        break
+                    rpc._receive(end, poll=True)
             except PeerRPCError:
                 return
             for key in pending:
@@ -175,4 +185,5 @@ class NativeAgents:
                     continue
                 if isinstance(page, dict) and page.get("data"):
                     self.latest(key, page["data"][0])
-            time.sleep(min(0.15, max(0, end - time.monotonic())))
+            if any(self.agents[key]["status"] == "pending" for key in pending):
+                time.sleep(min(0.15, max(0, end - time.monotonic())))
