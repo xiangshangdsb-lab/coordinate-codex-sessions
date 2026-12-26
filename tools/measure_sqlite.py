@@ -28,7 +28,7 @@ def stage():
     while frame:
         if frame.f_globals.get("__name__") in ("auto_run", "peer_usage", "measure_mixed"):
             name = frame.f_code.co_name
-            if name not in ("transaction", "_database", "_connection", "session", "_writer"):
+            if name not in ("transaction", "write_transaction", "_database", "_connection", "session", "_writer"):
                 return name
         frame = frame.f_back
     return "other"

@@ -7,16 +7,20 @@ import re
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
+import threading
+import time
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from build_release import DSH_TESTS, V1, V2, package_files
+from verify_matrix import unique_keys, validate
 
+PROGRESS_INTERVAL = 30
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.18", V1),
-    ("dsh-codex-task", "v2.2.28", V2),
+    ("codex-team", "v1.6.19", V1),
+    ("dsh-codex-task", "v2.2.29", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
 NOTES = "\ufeff# 自定义说明  \r\n".encode()
@@ -79,30 +83,101 @@ def isolated_environment(home):
     return environment
 
 
+def timing_summary(path):
+    # This file is independent of test stdout/stderr and is never coverage evidence.
+    expected, active = "?", "discovery"
+    active_since = None
+    completed = []
+    issues = []
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                fields = line.split()
+                if not line.endswith("\n") or not fields:
+                    continue
+                if fields[0] == "count" and len(fields) == 2 and re.fullmatch(r"[0-9]{1,9}", fields[1]):
+                    expected, active = fields[1], "fixtures"
+                    if expected == "0":
+                        issues.append("Ran 0 tests")
+                elif fields == ["empty"]:
+                    issues.append("no passing Python tests")
+                elif len(fields) >= 2 and re.fullmatch(r"[a-zA-Z0-9_.]{1,240}", fields[1]):
+                    if fields[0] == "start" and len(fields) == 3 and re.fullmatch(r"[0-9]{1,16}", fields[2]):
+                        active, active_since = fields[1], int(fields[2])
+                    elif fields[0] == "stop" and len(fields) == 3 and re.fullmatch(r"\d{1,9}", fields[2]):
+                        completed.append((int(fields[2]), fields[1]))
+                        active, active_since = "fixtures", None
+                    elif fields[0] == "failed":
+                        issues.append(f"failed={fields[1]}")
+                    elif fields[0] == "missing" and (MAIN / "scripts" / (fields[1] + ".py")).is_file():
+                        issues.append(f"No module named '{fields[1]}'")
+    except OSError:
+        return "progress unavailable"
+    slowest = ", ".join(f"{name}={ms}ms" for ms, name in sorted(completed, reverse=True)[:5])
+    if active_since is not None:
+        # Monotonic timestamps share the same clock across these local processes.
+        active += f" active_ms={max(0, round(time.monotonic() * 1000) - active_since)}"
+    elif active == "fixtures" and expected == str(len(completed)):
+        active = "teardown"
+    return " ".join([f"completed={len(completed)}/{expected} active={active} slowest=[{slowest}]", *issues[:5]])
+
+
 def bundled_tests(source, home):
     for rel in DSH_TESTS:
         check((source / rel).is_file(), f"missing bundled test: {rel}")
 
-    def execute(command, **extra):
-        result = subprocess.run(command, cwd=source, env={**isolated_environment(home), **extra},
-                                stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-                                errors="replace", timeout=240)
-        check(result.returncode == 0, f"Bundled {command} failed (exit {result.returncode})\n"
-              f"{result.stdout[-2000:]}\n{result.stderr[-5000:]}")
+    def execute(command, *, progress=None, **extra):
+        started = time.monotonic()
+        label = "Python" if progress else "node"
+
+        def heartbeat():
+            while not done.wait(PROGRESS_INTERVAL):
+                elapsed = time.monotonic() - started
+                print(f"  Bundled Python running elapsed={elapsed:.1f}s {timing_summary(progress)}", flush=True)
+
+        if progress:
+            done = threading.Event()
+            observer = threading.Thread(target=heartbeat, daemon=True)
+            observer.start()
+        try:
+            # Avoid Python capture pipes. On Windows a descendant retaining a
+            # pipe handle can block the cleanup read after a timed-out child.
+            result = subprocess.run(command, cwd=source, env={**isolated_environment(home), **extra},
+                                    stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL if progress else subprocess.PIPE,
+                                    encoding="utf-8", errors="replace", timeout=240)
+        except subprocess.TimeoutExpired as error:
+            raise AssertionError(f"Bundled {label} timed out after {error.timeout:g}s") from None
+        finally:
+            if progress:
+                done.set()
+                observer.join()
+            details = timing_summary(progress) if progress else ""
+            print(f"  Bundled {label} elapsed={time.monotonic() - started:.3f}s {details}".rstrip(), flush=True)
+        check(result.returncode == 0, f"Bundled {label} failed (exit {result.returncode}) {details}")
         return result.stdout
 
     # -I -S excludes the runner's directory, user paths and installed packages.
     # Publish the ID list only after both test processes have succeeded.
     with TemporaryDirectory(dir=home) as staging:
         report = Path(staging) / "python-results"
-        execute([sys.executable, "-I", "-S", "-B", "-X", "utf8", HERE / "verify_matrix.py", "run"],
-                GITHUB_OUTPUT=str(report))
-        line, = report.read_text(encoding="utf-8").splitlines()
-    results = json.loads(line.split("=", 1)[1])
+        progress = Path(staging) / "timing"
+        execute([sys.executable, "-I", "-S", "-B", "-X", "utf8", HERE / "verify_matrix.py", "run",
+                 "--progress", progress], progress=progress, GITHUB_OUTPUT=str(report))
+        try:
+            line, = report.read_text(encoding="utf-8").splitlines()
+            key, raw = line.split("=", 1)
+            results = json.loads(raw, object_pairs_hook=unique_keys)
+            platform = "windows" if sys.platform == "win32" else sys.platform
+            validate(results, platform)
+            if key != platform or not results["passed"]:
+                raise ValueError("Incomplete coverage")
+        except (OSError, ValueError):
+            raise AssertionError("Bundled Python missing or invalid coverage") from None
     print(f"  Bundled Python passed {len(results['passed'])} tests and skipped {len(results['skipped'])}")
     node = execute(["node", "--test", "--test-reporter=tap", "tests/test_dsh_native.cjs", "tests/test_abort.cjs"])
     summary = re.search(r"^# pass ([1-9]\d*)\s*$", node, re.MULTILINE)
-    check(summary, f"Bundled Node tests had no passing results\n{node[-2000:]}")
+    check(summary, "Bundled Node tests had no passing results")
     print(f"  Bundled Node passed {summary.group(1)} tests")
     if "GITHUB_OUTPUT" in os.environ:
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:

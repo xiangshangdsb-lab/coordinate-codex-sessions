@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import board
-from peer_rpc import MissingPeerAnswers, NoRolloutError
+from peer_rpc import DeliveryBindingError, MissingPeerAnswers, NoRolloutError
 
 
 ENGINE_SCHEMA = """
@@ -271,10 +271,10 @@ def process_lock(path):
 
 
 @contextmanager
-def transaction(db, *, write=True):
+def transaction(db, *, write=True, dispatch=False):
     with closing(board.connect(db, "rw" if write else "ro")) as conn, conn:
         if write:
-            board.begin_write(conn)
+            board.begin_write(conn, dispatch=dispatch)
         else:
             board.begin_read(conn)
         yield conn
@@ -346,9 +346,24 @@ class Run:
         self.fingerprint = hashlib.sha256(encode(plan).encode("utf-8")).hexdigest()
         self.running_since = {}
         self.observed_turns = set()
+        self.binding_evidence = {}
+        self.slow_admission_seconds = 0.0
         self._work_reports = {}
         self._work_encoding = None
         self._checked_reviews = {}
+
+    @contextmanager
+    def write_transaction(self):
+        # Long waits across many independent receipts can exhaust a run
+        # even though each succeeds. Leave ordinary workloads on SQLite's
+        # native backoff. Only switch this run after a full lock budget
+        # spent in slow admissions. Exclude the body and commit time.
+        started = time.perf_counter()
+        with transaction(self.db, dispatch=self.slow_admission_seconds >= 10) as conn:
+            waited = time.perf_counter() - started
+            if waited >= .3:
+                self.slow_admission_seconds += waited
+            yield conn
 
     def remaining(self):
         seconds = self.deadline - time.monotonic()
@@ -430,10 +445,12 @@ class Run:
                                 or not isinstance(raw, str) or not raw.strip() or self.reply_digest(raw) != digest):
                             raise AutoRunError("Archived answer lost its original delivery evidence")
                 sent = conn.execute(
-                    f"SELECT d.id, p.thread_id, r.thread_id, r.turn_id, r.answer_sha256, {confirmed} FROM dispatches d "
+                    f"SELECT d.id, p.thread_id, r.thread_id, r.turn_id, r.answer_sha256, {confirmed}, d.error FROM dispatches d "
                     "JOIN participants p ON p.alias=d.actor "
                     "LEFT JOIN dispatch_delivery r ON r.dispatch_id=d.id WHERE d.state='sent'").fetchall()
-                for job_id, current, saved, turn_id, digest, phase in sent:
+                for job_id, current, saved, turn_id, digest, phase, error in sent:
+                    if error is not None:
+                        self.binding_evidence[job_id] = error
                     if saved is None:
                         conn.execute("INSERT INTO dispatch_delivery(dispatch_id, thread_id) VALUES (?, ?)", (job_id, current))
                         saved = current
@@ -458,7 +475,7 @@ class Run:
                     raise TransportFault("Resume returned a different root chat ID")
                 continue
             thread_id = self.start_peer(alias)
-            with transaction(self.db) as conn:
+            with self.write_transaction() as conn:
                 board.join(conn, SimpleNamespace(actor=alias, thread=thread_id))
             existing[alias] = thread_id
         return existing
@@ -496,7 +513,7 @@ class Run:
         with transaction(self.db, write=False) as conn:
             self.require_virgin_peer(conn, alias, old_thread)
         replacement = self.start_peer(alias)
-        with transaction(self.db) as conn:
+        with self.write_transaction() as conn:
             self.require_virgin_peer(conn, alias, old_thread)
             conn.execute("UPDATE participants SET thread_id = ? WHERE alias = ?", (replacement, alias))
             conn.execute("UPDATE dispatches SET state = 'ready', sends = 0 WHERE actor = ? AND state = 'sent'", (alias,))
@@ -504,7 +521,7 @@ class Run:
         return replacement
 
     def seed_tasks(self):
-        with transaction(self.db) as conn:
+        with self.write_transaction() as conn:
             if board.project(conn)["state"] != "active":
                 return
             existing = {row["id"] for row in conn.execute("SELECT id FROM tasks")}
@@ -526,17 +543,33 @@ class Run:
     def marker(self, dispatch_id):
         return f"Codex group dispatch {self.fingerprint[:16]}-{dispatch_id}"
 
-    def begin_delivery(self, conn, job, thread, *, tracked=False):
+    def begin_delivery(self, conn, job, thread, *, tracked=False, authority=None):
         # Commit just before each write. An interrupted batch can still contain
         # untouched 'ready' siblings. Never infer non-delivery from silence.
         # T requires the thread receipt, V also requires the verified digest.
         # Adjacent fields keep the payload width stable on ready -> sent:
         # SQLite can leave unchanged overflow pages of the long prompt alone.
+        if tracked:
+            # The batch preflight released its lock. A pause, reassignment or
+            # revision can win the race to this individual send. A failed
+            # recheck aborts this transaction before the transport writes.
+            task = board.task(conn, job["task_id"], include_token=True)
+            # Recheck authority for this attempt. The batch preflight and
+            # application still perform the full dependency/evidence checks.
+            stage = job["stage"]
+            expected = {"work": "active", "review": "review", "recheck": "accepted"}[stage]
+            if (conn.execute("SELECT state FROM project WHERE id=1").fetchone()[0] != "active"
+                    or authority != (task["owner"], task["token"])
+                    or task["state"] != expected or task["attempt"] != job["attempt"]
+                    or (stage == "work") != (task["owner"] == job["actor"])
+                    or (stage == "work" and (not task["token"] or task["lease_until"] <= time.time()))):
+                raise TransportFault("Dispatch authorization changed before delivery")
         proof = ", proof='T'" if tracked and self.has_proof else ""
         changed = conn.execute(
             f"UPDATE dispatches SET state='sent', sends=1{proof} WHERE id=? AND state='ready' AND sends=0 "
-            "AND actor=? AND (SELECT thread_id FROM participants WHERE alias=dispatches.actor)=?",
-            (job["id"], job["actor"], thread))
+            "AND actor=? AND task_id=? AND attempt=? AND stage=? AND inputs IS ? "
+            "AND (SELECT thread_id FROM participants WHERE alias=dispatches.actor)=?",
+            (job["id"], job["actor"], job["task_id"], job["attempt"], job["stage"], job["inputs"], thread))
         if changed.rowcount != 1:
             raise TransportFault("Dispatch changed or delivery already attempted")
         conn.execute("INSERT INTO dispatch_delivery(dispatch_id, thread_id) VALUES (?, ?)", (job["id"], thread))
@@ -549,7 +582,7 @@ class Run:
             return
         if saved != (thread, None):
             raise TransportFault("Dispatch acknowledgment does not match this thread and turn")
-        with transaction(self.db) as conn:
+        with self.write_transaction() as conn:
             phase = ", confirmed='started'" if self.has_confirmed else ""
             changed = conn.execute(
                 f"UPDATE dispatch_delivery SET turn_id=?{phase} WHERE dispatch_id=? AND thread_id=? AND turn_id IS NULL",
@@ -582,7 +615,7 @@ class Run:
         digest = self.reply_digest(output)
         if self.verified.get(dispatch_id) == digest:
             return
-        with transaction(self.db) as conn:
+        with self.write_transaction() as conn:
             phase = ", confirmed='verified'" if self.has_confirmed else ""
             changed = conn.execute(
                 f"UPDATE dispatch_delivery SET answer_sha256=?{phase} WHERE dispatch_id=? "
@@ -593,27 +626,44 @@ class Run:
         self.verified[dispatch_id] = digest
 
     @contextmanager
-    def delivery_events(self, launches):
+    def delivery_events(self, launches, authorities):
         previous = getattr(self.rpc, "dispatch_event", None)
 
         def record(thread, event, value):
-            if self.rpc.dispatch_event is not record:
+            scope = active
+            if scope is None:
+                return
+            runner, batch, grants, listener, callback = scope
+            if runner.rpc.dispatch_event is not callback:
                 return
             if event == "sending":
-                with transaction(self.db) as conn:
-                    self.begin_delivery(conn, launches[thread], thread, tracked=True)
-                self.deliveries[launches[thread]["id"]] = (thread, None)
+                with runner.write_transaction() as conn:
+                    runner.begin_delivery(conn, batch[thread], thread, tracked=True, authority=grants[thread])
+                runner.deliveries[batch[thread]["id"]] = (thread, None)
             elif event == "started":
-                self.bind_turn(launches[thread]["id"], thread, value)
+                try:
+                    runner.bind_turn(batch[thread]["id"], thread, value)
+                except (TransportFault, sqlite3.Error, OSError) as exc:
+                    code = getattr(exc, "sqlite_errorcode", 0)
+                    reason = "Could not persist the dispatch turn binding"
+                    if (code & 255) in (5, 6):  # SQLITE_BUSY or SQLITE_LOCKED, including extended codes.
+                        reason += " (database locked)"
+                    elif code == 13:  # SQLITE_FULL
+                        reason += " (database or disk full)"
+                    raise DeliveryBindingError(reason) from exc
             elif event == "verified":
-                self.pin_verified(launches[thread]["id"], thread, value)
-            if previous:
-                previous(thread, event, value)
+                runner.pin_verified(batch[thread]["id"], thread, value)
+            if listener:
+                listener(thread, event, value)
 
-        self.rpc.dispatch_event = record
+        # Transports can keep the callback after a batch. Disconnect its
+        # references to the run, prompt bodies and other listeners on exit.
+        active = (self, launches, authorities, previous, record)
         try:
+            self.rpc.dispatch_event = record
             yield
         finally:
+            active = None
             self.rpc.dispatch_event = previous
 
     @staticmethod
@@ -905,7 +955,7 @@ class Run:
         return versions if "review" in versions or "recheck" in versions else {}
 
     def schedule(self):
-        with transaction(self.db) as conn:
+        with self.write_transaction() as conn:
             if board.project(conn)["state"] != "active":
                 return []
             # A previous batch can be polled many times before any send.
@@ -1129,7 +1179,7 @@ class Run:
         return True
 
     def apply(self, dispatch, output=None, error=None, *, buffer=False, connection=None, live_only=False, index=None):
-        with (transaction(self.db) if connection is None else nullcontext(connection)) as conn:
+        with (self.write_transaction() if connection is None else nullcontext(connection)) as conn:
             current = conn.execute(
                 f"SELECT {DISPATCH_METADATA} FROM dispatches WHERE id = ?", (dispatch["id"],)).fetchone()
             if current["state"] not in ("ready", "sent", "buffered"):
@@ -1228,7 +1278,7 @@ class Run:
                      "reviewer = ?, review_note = ? WHERE id = ?", (actor, note, task_id))
 
     def mark_failed_turn(self, dispatch, diagnosis):
-        with transaction(self.db) as conn:
+        with self.write_transaction() as conn:
             conn.execute("UPDATE dispatches SET state = 'peer_failed', error = ? WHERE id = ? AND state = 'sent'",
                          (diagnostic_text(diagnosis)[:1000], dispatch["id"]))
 
@@ -1239,6 +1289,31 @@ class Run:
         if rows:
             return "; ".join(f"{row['task_id']} ({row['stage']}, {row['actor']}): {row['error']}" for row in rows)
         return None
+
+    def check_binding_evidence(self, job, thread, previous):
+        # A second fault during a batch drain can leave an ACK in the audit
+        # event but no durable turn binding. A matching marker alone no
+        # longer suffices. Only this exceptional path reads an event by ID.
+        pointer = self.binding_evidence.get(job["id"])
+        if pointer is None:
+            return
+        try:
+            label, key, checksum = pointer.split(":")
+            if label != "unbound":
+                raise ValueError
+            with transaction(self.db, write=False) as conn:
+                row = conn.execute(
+                    "SELECT detail FROM events WHERE id=? AND kind='unverified_peer_reply' "
+                    "AND actor=? AND task_id=?", (int(key), job["actor"], job["task_id"])).fetchone()
+            if not row or hashlib.sha256(row[0].encode()).hexdigest() != checksum:
+                raise ValueError
+            evidence = json.loads(row[0])
+            if (evidence["dispatch_id"] != job["id"] or evidence["thread_id"] != thread
+                    or evidence["turn_id"] != previous.get("turn_id")
+                    or (evidence["text"] and evidence["text"] != previous.get("output"))):
+                raise ValueError
+        except (AttributeError, KeyError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+            raise TransportFault("Turn history conflicts with preserved delivery evidence") from exc
 
     def reconcile_turn(self, job, thread):
         binding = job["id"], thread
@@ -1273,6 +1348,7 @@ class Run:
             return "missing"
         if not isinstance(previous, dict):
             raise TransportFault("Invalid turn history. Resume to check the original turn")
+        self.check_binding_evidence(job, thread, previous)
         # Pin the first known identity even if this history page is incomplete.
         if delivery and (delivery[1] or previous.get("turn_id") is not None
                          or getattr(self.rpc, "supports_dispatch_events", False) is True):
@@ -1300,7 +1376,7 @@ class Run:
                 self.apply(job, error="The previous host stopped before this peer turn finished", buffer=True)
             else:
                 if binding not in self.observed_turns:
-                    with transaction(self.db) as conn:
+                    with self.write_transaction() as conn:
                         conn.execute("INSERT OR IGNORE INTO observed_turns VALUES (?, ?)", binding)
                     self.observed_turns.add(binding)
                 if previous.get("live") is True:
@@ -1366,7 +1442,8 @@ class Run:
             # Only previously committed buffers can enter this transaction.
             # Re-check dependencies, lease time and current approval after each
             # decision. A failed commit leaves the original receipts for replay.
-            with transaction(self.db) as conn:
+            with self.write_transaction() as conn:
+                ordering = {}
                 for _ in range(8 if self.has_proof else 1):  # No more than one full team.
                     if conn.execute("SELECT state FROM project WHERE id=1").fetchone()[0] != "active":
                         return
@@ -1377,7 +1454,7 @@ class Run:
                     if len(jobs) == 1 and not unknown:
                         job, action = jobs[0], "apply"
                     else:
-                        selected = self.next_buffered(conn, jobs, unknown, index)
+                        selected = self.next_buffered(conn, jobs, unknown, index, ordering)
                         if selected is None:
                             return
                         job, action = selected
@@ -1388,7 +1465,29 @@ class Run:
                         self.apply(job, job["output"], job["error"], connection=conn, index=index,
                                    live_only=action == "live")
 
-    def next_buffered(self, conn, jobs, unknown, index):
+    def ordering_hint(self, job, cache):
+        # Only the verdict and target names affect ordering. Parse once per
+        # unchanged answer within one transaction, even as siblings finish.
+        # buffered_jobs checks every receipt before each pass. apply still
+        # decodes independently and checks live state before any transition.
+        if job["error"] is not None:
+            return None, None
+        signature = (job["task_id"], job["stage"], job["inputs"], job["output"])
+        cached = cache.get(job["id"])
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        try:
+            result = self.decode_output(job, job["output"])
+        except ValueError:
+            return None, None  # apply records invalid responses after checking for stale inputs.
+        hint = (result.get("verdict"), tuple(note["route_id"] for note in result.get("handoffs", ())))
+        if len(cache) < 8 and isinstance(job["inputs"], str) and len(job["inputs"]) <= 8192:
+            cache[job["id"]] = (signature, hint)
+        return hint
+
+    def next_buffered(self, conn, jobs, unknown, index, ordering=None):
+        if ordering is None:
+            ordering = {}
         # Applying a handoff (or withdrawing an old one) can invalidate the
         # approval of another reply's prerequisite anywhere up its chain.
         dependencies = {}
@@ -1415,14 +1514,8 @@ class Run:
         eligible = []
         for job in jobs:
             route = job["task_id"]
-            result = None
-            if job["error"] is None:
-                try:
-                    result = self.decode_output(job, job["output"])
-                except ValueError:
-                    pass  # apply records the rejection after checking for stale inputs.
+            verdict, targets = self.ordering_hint(job, ordering)
             task = board.task(conn, route, include_token=True)
-            verdict = result.get("verdict") if result else None
             if not self.ensure_dispatch_current(conn, job, task, output=job["output"],
                                                 verdict=verdict, renew=False, index=index):
                 continue
@@ -1435,16 +1528,16 @@ class Run:
                 needs[route].add(route)
                 if task["lease_until"] > time.time():
                     live_work.add(route)
-                if result:
+                if targets is not None:
                     affects[route].add(route)
-                    affects[route].update(note["route_id"] for note in result["handoffs"])
+                    affects[route].update(targets)
                     previous = conn.execute(
                         "SELECT output FROM dispatches WHERE task_id = ? AND stage = 'work' "
                         "AND state = 'applied' ORDER BY id DESC LIMIT 1", (route,)
                     ).fetchone()
                     if previous:
                         affects[route].update(note["route_id"] for note in json.loads(previous[0])["handoffs"])
-            elif result and result["verdict"] == "revise":
+            elif verdict == "revise":
                 affects[route].add(route)
             else:
                 needs[route].add(route)
@@ -1569,12 +1662,15 @@ class Run:
                         self.apply(job, error="No persisted turn found after bounded dispatch retries")
             if launches:
                 tracked = self.protected and getattr(self.rpc, "supports_dispatch_events", False) is True
-                with transaction(self.db) as conn:
+                authorities = {}
+                with self.write_transaction() as conn:
                     if board.project(conn)["state"] != "active":
                         return
                     index = {}
                     for thread, job in list(launches.items()):
                         task = board.task(conn, job["task_id"], include_token=True)
+                        if tracked:
+                            authorities[thread] = (task["owner"], task["token"])
                         if not self.ensure_dispatch_current(conn, job, task, index=index):
                             del launches[thread]
                         elif "prompt" not in job:
@@ -1617,11 +1713,14 @@ class Run:
                     if self.team_members:
                         # A saved, unsent legacy V1 prompt had the isolated scope on its third line.
                         for thread, prompt in prompts.items():
-                            lines = prompt.split("\n")
-                            if len(lines) >= 3 and lines[2] == ISOLATED_RESEARCH_SCOPE:
-                                lines[2] = TEAM_RESEARCH_SCOPE
-                                prompts[thread] = "\n".join(lines)
-                    with self.delivery_events(launches) if tracked else nullcontext():
+                            # Locate the header without copying the full evidence body.
+                            first = prompt.find("\n")
+                            start = prompt.find("\n", first + 1) + 1
+                            end = start + len(ISOLATED_RESEARCH_SCOPE)
+                            if (start and prompt.startswith(ISOLATED_RESEARCH_SCOPE, start)
+                                    and (end == len(prompt) or prompt[end] == "\n")):
+                                prompts[thread] = "".join((prompt[:start], TEAM_RESEARCH_SCOPE, prompt[end:]))
+                    with self.delivery_events(launches, authorities) if tracked else nullcontext():
                         outputs = self.rpc_call("run_turns", prompts, timeout=self.batch_timeout(),
                                                 output_schema=WORK_SCHEMA if stage == "work" else REVIEW_SCHEMA)
                 except TransportFault as exc:
@@ -1639,19 +1738,30 @@ class Run:
                         unverified = getattr(origin, "unverified_replies", {})
                         if unverified:
                             try:
-                                with transaction(self.db) as conn:
+                                with self.write_transaction() as conn:
                                     for thread, evidence in unverified.items():
                                         if thread in launches:
                                             job = launches[thread]
                                             # Keep raw text losslessly, including lone surrogates.
                                             detail = dict(evidence, dispatch_id=job["id"], thread_id=thread)
-                                            conn.execute(
+                                            encoded = json.dumps(detail, ensure_ascii=True)
+                                            event = conn.execute(
                                                 "INSERT INTO events(at, kind, actor, task_id, detail) "
                                                 "VALUES (?, 'unverified_peer_reply', ?, ?, ?)",
-                                                (time.time(), job["actor"], job["task_id"],
-                                                 json.dumps(detail, ensure_ascii=True)),
+                                                (time.time(), job["actor"], job["task_id"], encoded),
                                             )
+                                            if tracked and evidence.get("binding_failed") is True:
+                                                checksum = hashlib.sha256(encoded.encode()).hexdigest()
+                                                pointer = f"unbound:{event.lastrowid}:{checksum}"
+                                                changed = conn.execute(
+                                                    "UPDATE dispatches SET error=? WHERE id=? AND state='sent'",
+                                                    (pointer, job["id"]))
+                                                if changed.rowcount != 1:
+                                                    raise TransportFault("Dispatch changed while saving ACK evidence")
+                                                self.binding_evidence[job["id"]] = pointer
                             except (OSError, sqlite3.Error) as save_error:
+                                if any(e.get("binding_failed") for e in unverified.values()):
+                                    raise TransportFault("Could not persist the failed turn binding") from save_error
                                 if hasattr(origin, "add_note"):
                                     origin.add_note(f"Could not save unverified peer evidence: {save_error}")
                         failures = getattr(origin, "failed_turns", {})
@@ -1693,7 +1803,7 @@ class Run:
                     and not conn.execute("SELECT 1 FROM dispatches WHERE stage='recheck' "
                                          "AND state='applied' LIMIT 1").fetchone()):
                 return "active"
-        with transaction(self.db) as conn:
+        with self.write_transaction() as conn:
             current = board.project(conn)
             if current["state"] != "active":
                 return current["state"]
@@ -1840,6 +1950,7 @@ class Run:
                         return self.report(state, f"Task board is {state}.")
                     return self.report("blocked", "No remaining route is eligible for work or review within the current round limits.")
                 self.dispatch(pending, peers)
+                del pending  # Release large prompts before constructing the next batch.
         except PeerTurnFailure as exc:
             return self.report("peer_failed", str(exc))
         except TimeoutError as exc:
