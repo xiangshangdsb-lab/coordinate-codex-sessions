@@ -58,6 +58,35 @@ with patch.object(dsh_work, "load", return_value={}), patch.object(
             subprocess.run([sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", probe],
                            cwd=skill, check=True, timeout=30)
 
+    def test_desktop_teardown_resolves_its_own_managed_helper(self):
+        # Exercise the isolated installed entry. The empty batch never opens a window.
+        probe = """
+import json, os, sys
+from pathlib import Path
+root = Path.cwd()
+sys.path.insert(0, str(root / 'scripts'))
+import test_cleanup
+helper = test_cleanup.SIDEBAR_SCRIPT
+assert helper == root / 'scripts' / 'desktop_recents.ps1'
+assert helper.is_file() and helper.resolve() == helper
+if os.name == 'nt':
+    assert test_cleanup._sidebar({}) == {'removed': [], 'remaining': []}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(install(directory)["skill"])
+            rel = "scripts/desktop_recents.ps1"
+            helper = root / rel
+            self.assertTrue(helper.is_file(), "The packaged launcher has no Recents helper")
+            self.assertEqual(helper.read_bytes(), (install_dsh.ROOT / rel).read_bytes())
+            manifest = json.loads((root / install_dsh.MANIFEST).read_bytes())
+            self.assertEqual(manifest[rel], hashlib.sha256(helper.read_bytes()).hexdigest())
+            subprocess.run([sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", probe],
+                           cwd=root, check=True, timeout=30)
+            helper.write_bytes(b"local edit")
+            with self.assertRaisesRegex(ValueError, "Locally edited"):
+                install(directory)
+            self.assertEqual(helper.read_bytes(), b"local edit")
+
     def test_managed_desktop_config_edit_is_not_overwritten(self):
         with tempfile.TemporaryDirectory() as directory:
             result = install(directory)
@@ -216,7 +245,7 @@ with patch.object(dsh_work, "load", return_value={}), patch.object(
             install_dsh_source = install_dsh.ROOT
             required = ["scripts/" + module + ".py" for module in
                         ("file_transaction", "review_context", "auto_run", "dsh_headless", "peer_rpc", "native_agents")]
-            for rel in [*required, "references/dsh.md"]:
+            for rel in [*required, "references/dsh.md", "scripts/desktop_recents.ps1"]:
                 with self.subTest(file=rel), patch.object(install_dsh, "ROOT", source):
                     home = root / Path(rel).stem
                     (source / rel).unlink()
