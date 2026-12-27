@@ -13,14 +13,14 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "组员已读回执、断线恢复和桌面收尾",
-     "组员正常交付并通过权限核验后，支持的宿主按原回合版本标记已读，保留主聊天和手动未读。"
-     "规划、工作、复核和综合恢复时核对实际启动回执，减少重复派工。"
-     "适配 Windows 新版侧栏和延迟释放的写锁。独立聊天继续保留，系统横幅不保证能撤回。"),
-    (V2, "调研恢复、组员已读回执和桌面升级",
-     "恢复调研时核对已确认的回合，正常返回的组员可以自动标记已读。"
-     "支持 DSH 自动折行的受管路径，连续无界面升级保留桌面模块。"
-     "保护手动未读和原有权限，系统横幅不保证能撤回。本版未重跑 DSH 账号对话。"),
+    (V1, "工具权限、递归核验与已读通知",
+     "新建、恢复和原生助手实际使用了联网搜索、MCP、Skills、GitHub 插件、终端及文件工具。"
+     "复查时沿父链继续核对新发现的后代。明确阻塞时保留其他提案，避免无效重派。"
+     "修复迟到的已读通知和 Windows 侧栏状态滞后。系统横幅或手机推送仍可能出现。"),
+    (V2, "派工前检查、权限核验与 Windows 收尾",
+     "DSH 在分配运行编号前检查常见的读写路径冲突。保留原权限、独立复核和实际测试退出码。"
+     "无界面账号实测完成三人派工、交叉批准、测试并返回最终答复。另一次附加调研因传输中断失败。"
+     "补齐 Windows 侧栏助手，回退至 v2.2.32 时旧版会保留该脚本。"),
 ]
 
 
@@ -52,12 +52,12 @@ def packages():
                  "未核清的启动回执请用本版恢复，核实后再回退。单独安装不会处理旧任务板。分页需要 Python 3.11 或更新版本。流式遍历中途失效时请丢弃已读部分。"
                  f"[用法与回退]({base}/blob/{tag}/references/workflow.md#大任务板的分页读取) · "
                  f"[组员提醒与恢复原设置]({base}/blob/{tag}/references/development.md#组员完成提醒) · "
-                 f"[分页实测数据与限制]({base}/blob/{tag}/references/stream-cost.md)\n\n"
+                 f"[实测与限制]({base}/blob/{tag}/references/verification.md#本版验收)\n\n"
                  "## 安装与升级\n\n升级前备份本地修改。把 ZIP 解压到已安装目录以外，"
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#组员提醒与回合核验)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#工具权限与协作验收)\n")
         yield tag, path, title, notes, digest
 
 

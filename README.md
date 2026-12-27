@@ -10,8 +10,8 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.22](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.22/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
-| DeepSeek Harness | [DSH-Codex Task v2.2.32](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.32/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
+| Codex | [Codex Team v1.6.23](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.23/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| DeepSeek Harness | [DSH-Codex Task v2.2.33](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.33/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
 
@@ -29,11 +29,13 @@
 
 ## 本次更新
 
-- **集中汇报。** 支持已读回执的 Codex 会自动清除组员本轮正常答复的未读蓝点，保留独立聊天和主聊天提醒。用户手动标记、失败和待处理决定会保留。[提醒范围与恢复设置](references/development.md#组员完成提醒)
-- **断线后接着干。** 已确认派工的回合与权限错误要成对核实。遇到另一回合的错误，不会据此永久否定原任务。找不到可信证据时保留现场，避免重复派工。
-- **桌面适配。** 修复新版 Windows 侧栏核验和测试收尾的写锁竞态。DSH 升级能识别自动折行的长路径，并保护桌面仍引用的模块。
+- **工具权限随发起方走。** 组员和原生助手可以使用宿主已启用的联网搜索、浏览、MCP、Skills、应用、插件、Hooks、终端、代码与文件工具。新建或恢复时，如果宿主报告仅能使用动态工具，协调器会报告错误。保留用户禁用项、账号要求和正常审批。[核验范围](references/development.md#宿主权限与交互请求)
+- **减少重复派工。** 作者明确说明缺少关键条件时，协调器保留其他提案，把缺口交给组长。漏答仍会定向补问。复查原生助手时，沿父链继续检查刚发现的下一层。
+- **减少组员的蓝点。** 已读通知稍晚到达也能处理。冲突答复、手动未读、审批和异常继续保留。[提醒范围与恢复设置](references/development.md#组员完成提醒)
+- **按需查用量。** 支持按本回合的独立响应对账，跨来源去重。默认关闭，只报告可核实的小计。[启用方法与限制](references/development.md#可选用量统计)
+- **完善 Windows 收尾。** 处理被遮挡窗口的侧栏更新延迟。DSH 安装包也带上了核验“最近”所需的脚本。
 
-[查看本版验收范围和限制](CHANGELOG.md#组员提醒与回合核验)
+[本版验收记录](references/verification.md#本版验收) · [更新范围与校验值](CHANGELOG.md#工具权限与协作验收)
 
 ### 大任务板和旧版回退
 
@@ -43,10 +45,10 @@
 
 受保护的调研任务板经本版成功初始化后，旧程序写入发送意图时也会核对任务权限。若有未核清的启动回执，请用本版恢复并核实原回合，处理完再回退。单独安装新版不会扫描或改动旧任务板。
 
-[分页命令与错误处理](references/workflow.md#大任务板的分页读取) · [分页实测与限制](references/stream-cost.md) · [用量开关与恢复](references/delivery-usage.md) · [上一版更新](CHANGELOG.md#分页编码与旧版回退保护)
+[分页命令与错误处理](references/workflow.md#大任务板的分页读取) · [分页实测与限制](references/stream-cost.md) · [用量开关与恢复](references/delivery-usage.md) · [上一版更新](CHANGELOG.md#组员提醒与回合核验)
 
 [更新细节与校验值](CHANGELOG.md) · [安装、升级与恢复](references/guide.md) · [开发分工](references/development.md) · [调研](references/automatic.md) · [DSH 使用说明](references/dsh.md)
 
 ## 版本验证
 
-[查看自动测试](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/actions/workflows/verify.yml) · [本地复验与历史桌面实测](references/verification.md) · [测试会话清理](references/test-cleanup.md)
+[十项验收与实测范围](references/verification.md#本版验收) · [查看自动测试](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/actions/workflows/verify.yml) · [本地复验与历史桌面实测](references/verification.md) · [测试会话清理](references/test-cleanup.md)
