@@ -33,7 +33,8 @@ class MemberReceipts(unittest.TestCase):
             "threadId": root, "readState": {"revision": revision, "firstUnread": {"type": "turn", "turnId": turn}}}}
 
     def run_batch(self, notifications, *, result="answer", terminal="completed", verified=True,
-                  conflict=False, sibling=False, host_mode=None, root=None, team=True, ack=True, starts_first=False):
+                  conflict=False, sibling=False, host_mode=None, root=None, team=True, ack=True, starts_first=False,
+                  after_completion=()):
         root = root or self.worker
         rpc = PeerRPC(self.home, codex=sys.executable, team_members=team, inherit_permissions=team,
                       register_v1_roots=host_mode is None, host_mode=host_mode)
@@ -81,6 +82,9 @@ class MemberReceipts(unittest.TestCase):
             rpc.messages.put({"method": "turn/completed", "params": {"threadId": member, "turn": {
                 "id": turn_id, "status": terminal if index == 1 else "completed", "items": [
                     {"type": "agentMessage", "phase": "final_answer", "text": result}]}}})
+            if index == 1:
+                for event in after_completion:
+                    rpc.messages.put(event)
         return rpc.run_turns(dict.fromkeys(targets, "Inspect"), timeout=2)
 
     @staticmethod
@@ -132,6 +136,39 @@ class MemberReceipts(unittest.TestCase):
         self.assertEqual(answers, {self.worker: "answer", self.other: "answer"})
         self.assertEqual(self.finished_at_update, [{(self.worker, self.turn)}])
         self.assertEqual(self.rpc.notices.status, {(self.worker, self.turn): "read"})
+
+    def test_queued_receipt_after_completion_uses_first_revision_once(self):
+        events = [self.event(self.worker, self.turn, rev) for rev in ("first", "first", "later")]
+        for sibling in (False, True):
+            for conflict in (False, True):
+                with self.subTest(sibling=sibling, conflict=conflict):
+                    expected = {self.worker: "answer"}
+                    if sibling:
+                        expected[self.other] = "answer"
+                    self.assertEqual(self.run_batch([], after_completion=events, starts_first=True,
+                                                    sibling=sibling, conflict=conflict), expected)
+                    self.assertEqual(self.sent, ["turn/start"] * len(expected) + ["thread/readState/update"])
+                    self.assertEqual(self.updates, [{"threadId": self.worker, "expectedRevision": "first",
+                                                     "operation": {"type": "read"}}])
+                    self.assertEqual(self.finished_at_update, [{(self.worker, self.turn)}])
+                    self.assertEqual(self.rpc.notices.status, {
+                        (self.worker, self.turn): "unconfirmed" if conflict else "read"})
+
+    def test_queued_receipt_requires_matching_turn_and_valid_answer(self):
+        manual = self.event(self.worker, self.turn)
+        manual["params"]["readState"]["firstUnread"] = {"type": "threadStart"}
+        for event in (manual, self.event(self.worker, "another-turn")):
+            with self.subTest(event=event):
+                self.assertEqual(self.run_batch([], after_completion=[event], sibling=True, starts_first=True),
+                                 {self.worker: "answer", self.other: "answer"})
+                self.assertEqual(self.sent, ["turn/start"] * 2)
+        for options in (dict(verified=False), dict(result="  "), dict(terminal="failed"),
+                        dict(terminal="interrupted")):
+            with self.subTest(options=options):
+                with self.assertRaises(PeerRPCError):
+                    self.run_batch([], after_completion=[self.event(self.worker, self.turn)],
+                                   sibling=True, starts_first=True, **options)
+                self.assertEqual(self.sent, ["turn/start"] * 2)
 
     def test_new_revision_cannot_replace_original_even_on_conflict(self):
         events = [self.event(self.worker, self.turn, rev) for rev in ("first", "second")]

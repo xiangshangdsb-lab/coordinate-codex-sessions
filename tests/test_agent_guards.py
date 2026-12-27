@@ -11,6 +11,78 @@ from native_agents import NativeAgents
 
 
 class AgentGuards(unittest.TestCase):
+    def cold_history(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "native-agents.json"
+        root, child, leaf = (str(uuid4()) for _ in range(3))
+
+        def started(target):
+            return {"type": "subAgentActivity", "kind": "started",
+                    "id": str(uuid4()), "agentThreadId": target}
+
+        NativeAgents(path, {root}).item(root, "root-turn", started(child))
+        self.ledger = NativeAgents(path, {root})
+        self.assertEqual(set(self.ledger.agents), {child})
+        self.parents = {child: root, leaf: child}
+        self.history = {
+            child: {"threadId": child, "id": "child-turn", "status": "completed",
+                    "items": [started(leaf)]},
+            leaf: {"threadId": leaf, "id": "leaf-turn", "status": "failed", "items": []},
+        }
+        self.calls = []
+
+        def request(method, params, timeout):
+            thread = params["threadId"]
+            self.calls.append((method, thread))
+            if method == "thread/read":
+                return {"thread": {"id": thread, "parentThreadId": self.parents[thread]}}
+            self.assertEqual(method, "thread/turns/list")
+            self.assertEqual(params["itemsView"], "full")
+            self.assertEqual(params["sortDirection"], "desc")
+            return {"data": [self.history[thread]]}
+
+        self.rpc = Mock()
+        self.rpc._request.side_effect = request
+        return root, child, leaf
+
+    def test_refresh_follows_started_in_completed_history_once(self):
+        root, child, leaf = self.cold_history()
+        self.ledger.refresh(self.rpc, time.monotonic() + 5)
+        self.assertEqual(self.calls, [("thread/read", child), ("thread/turns/list", child),
+                                      ("thread/read", leaf), ("thread/turns/list", leaf)])
+        rows = NativeAgents(self.ledger.path, {root}).agents
+        self.assertEqual(set(rows), {child, leaf})
+        self.assertEqual((rows[child]["status"], rows[child]["finished"]),
+                         ("completed", "child-turn"))
+        self.assertEqual((rows[leaf]["parent"], rows[leaf]["root"]), (child, root))
+        self.assertEqual((rows[leaf]["status"], rows[leaf]["finished"]),
+                         ("failed", "leaf-turn"))
+
+    def test_refresh_blocks_new_descendant_with_wrong_parent(self):
+        root, child, leaf = self.cold_history()
+        self.parents[leaf] = root
+        with self.assertRaisesRegex(ValueError, "lineage"):
+            self.ledger.refresh(self.rpc, time.monotonic() + 5)
+        self.assertEqual(self.calls, [("thread/read", child), ("thread/turns/list", child),
+                                      ("thread/read", leaf)])
+        for rows in (self.ledger.agents, NativeAgents(self.ledger.path, {root}).agents):
+            self.assertEqual(rows[leaf]["status"], "pending")
+            self.assertNotIn("finished", rows[leaf])
+
+    def test_refresh_cannot_finish_child_from_another_threads_turn(self):
+        root, child, leaf = self.cold_history()
+        self.history[child]["threadId"] = root
+        try:
+            self.ledger.refresh(self.rpc, time.monotonic() + 5)
+        except ValueError:
+            pass
+        self.assertEqual(self.calls, [("thread/read", child), ("thread/turns/list", child)])
+        for rows in (self.ledger.agents, NativeAgents(self.ledger.path, {root}).agents):
+            self.assertEqual(rows[child]["status"], "pending")
+            self.assertNotIn("finished", rows[child])
+            self.assertNotIn(leaf, rows)
+
     def test_refresh_checks_entire_lineage_before_reading_turns(self):
         root, parent, child, stranger = (str(uuid4()) for _ in range(4))
         with tempfile.TemporaryDirectory() as directory:
