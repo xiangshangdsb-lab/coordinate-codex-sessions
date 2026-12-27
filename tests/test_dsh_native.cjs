@@ -143,6 +143,33 @@ test("the owning DSH chat can retrieve and answer a pending server request", asy
   }
 });
 
+test("a conflicting read scope can be corrected without leaving a failed worker run", async () => {
+  const runs = await fs.mkdtemp(path.join(os.tmpdir(), "dsh-scope-"));
+  const prior = process.env.COORDINATE_RUNS_ROOT;
+  process.env.COORDINATE_RUNS_ROOT = runs;
+  try {
+    // An unresolvable executable keeps even an unexpected launch offline.
+    const call = registered("danger-full-access", __dirname, { python: path.join(runs, "missing") });
+    const request = read => ({ mode: "edit", goal: "Fix pickup", tasks: [
+      { id: "bands", goal: "Check sizes", files: ["bands.py"], read_files: [read] },
+      { id: "labels", goal: "Format IDs", files: ["src/labels.py"] },
+    ] });
+    for (const path of ["src/labels.py", "SRC/Labels.py", "src", "src/labels.py/input", "bands.py"]) {
+      await assert.rejects(call(request(path)), /read_files.*writ/i);
+      assert.deepEqual(await fs.readdir(runs), []);
+    }
+    // Similar names are distinct. The real failure after admission must stay visible.
+    const result = await call(request("src/labels.py.txt"));
+    assert.equal(result.status, "failed");
+    assert.ok(result.run_id);
+    assert.equal((await fs.readdir(runs)).length, 1);
+  } finally {
+    if (prior === undefined) delete process.env.COORDINATE_RUNS_ROOT;
+    else process.env.COORDINATE_RUNS_ROOT = prior;
+    await fs.rm(runs, { recursive: true, force: true });
+  }
+});
+
 test("model settings cannot be silently dropped when constructing a native request", async () => {
   const runs = await fs.mkdtemp(path.join(os.tmpdir(), "dsh-profile-"));
   const prior = process.env.COORDINATE_RUNS_ROOT;
