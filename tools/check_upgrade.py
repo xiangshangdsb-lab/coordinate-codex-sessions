@@ -243,11 +243,15 @@ def bundled_tests(source, home, *, parallel=False):
     with TemporaryDirectory(dir=home) as staging:
         start = time.monotonic() if parallel else None
         if parallel:
+            # The installed Desktop helper starts Windows PowerShell. As in
+            # the repository job, finish that module before the four write-heavy
+            # workers. Keep the same private environment and single deadline.
+            shell = python_tests("shell")
             # Wait for all subprocess.run calls to reap their children, even
             # if the first group fails. There is no second timeout budget.
             with ThreadPoolExecutor(max_workers=len(BUNDLE_GROUPS)) as pool:
                 try:
-                    results = merge_workers(platform, pool.map(python_tests, BUNDLE_GROUPS))
+                    results = merge_workers(platform, [shell, *pool.map(python_tests, BUNDLE_GROUPS)])
                 except ValueError as exc:
                     raise AssertionError("Incomplete bundled Python coverage") from exc
             print(f"  Bundled Python elapsed={time.monotonic() - start:.3f}s total", flush=True)

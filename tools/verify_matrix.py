@@ -108,6 +108,8 @@ BUNDLE_GROUPS = ("main", "research", "receipts", "schedule")
 
 
 def group_for(name):
+    if name.startswith("test_dsh_install."):
+        return "shell"
     # Split the synchronous board tests by whole module, keeping the long
     # source, rejection and dispatch cases on different workers.
     if name.startswith(("test_schedule_", "test_research_rejected_evidence.",
