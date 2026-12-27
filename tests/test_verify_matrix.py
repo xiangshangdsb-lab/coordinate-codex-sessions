@@ -115,16 +115,17 @@ class MatrixTests(unittest.TestCase):
                     self.assertIn(B, result.stdout)
 
     def test_repository_workers_preserve_every_case_and_reject_a_crashed_group(self):
-        for module in ("test_board_pages", "test_sample", "test_desktop_protocol"):
+        for module in ("test_board_pages", "test_sample", "test_desktop_protocol", "test_dsh_install"):
             (self.root / "tests" / (module + ".py")).write_text(
                 "import unittest, os, tempfile, pathlib\n"
                 "class Case(unittest.TestCase):\n"
                 "    def test_a(self):\n"
                 "        self.assertNotIn('GITHUB_OUTPUT', os.environ)\n"
-                "        if __name__ == 'test_desktop_protocol':\n"
+                "        if __name__ in ('test_desktop_protocol', 'test_dsh_install'):\n"
                 "            self.assertEqual(os.environ['MATRIX_PARENT'], 'fixture')\n"
                 "        else:\n"
                 "            self.assertNotIn('MATRIX_PARENT', os.environ)\n"
+                "            self.assertTrue(pathlib.Path('test_dsh_install.home').is_file())\n"
                 "        pathlib.Path(__name__+'.home').write_text(tempfile.gettempdir(), encoding='utf8')\n"
                 "        if pathlib.Path(__name__+'.stop').exists(): os._exit(0)\n", encoding="utf-8")
 
@@ -139,7 +140,8 @@ class MatrixTests(unittest.TestCase):
                             (self.root / "test_sample.home").read_bytes())
         line, = self.output.read_text(encoding="utf-8").splitlines()
         self.assertEqual(json.loads(line.split("=", 1)[1])["passed"],
-                         ["test_board_pages.Case.test_a", "test_desktop_protocol.Case.test_a", A])
+                         ["test_board_pages.Case.test_a", "test_desktop_protocol.Case.test_a",
+                          "test_dsh_install.Case.test_a", A])
         self.output.write_bytes(b"")
         # A native worker must report coverage even when its exit status is zero.
         native = self.root / "test_desktop_protocol.stop"
@@ -147,6 +149,11 @@ class MatrixTests(unittest.TestCase):
         self.assertNotEqual(launch().returncode, 0)
         self.assertFalse(self.output.read_bytes())
         native.unlink()
+        install = self.root / "test_dsh_install.stop"
+        install.touch()
+        self.assertNotEqual(launch().returncode, 0)
+        self.assertFalse(self.output.read_bytes())
+        install.unlink()
         (self.root / "test_board_pages.stop").touch()
         self.assertNotEqual(launch().returncode, 0)
         self.assertFalse(self.output.read_bytes())
