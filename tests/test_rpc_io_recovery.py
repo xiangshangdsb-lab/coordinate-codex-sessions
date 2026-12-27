@@ -10,10 +10,12 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from nested_inputs import invalid_arrays
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import peer_interaction
 from peer_permissions import PermissionGrant
-from peer_rpc import PeerRPC, PeerRPCError
+from peer_rpc import PeerRPC, PeerRPCError, _END_OF_STREAM
 
 
 class InteractionIORecovery(unittest.TestCase):
@@ -103,6 +105,45 @@ class InteractionIORecovery(unittest.TestCase):
         self.assertIsNone(self.rpc.process)
         return error
 
+    def test_invalid_response_ids_cannot_become_verified_starts(self):
+        for bad_id in (True, 1.0, "1"):
+            for queued in (False, True):
+                with self.subTest(value=bad_id, queued=queued):
+                    rpc = PeerRPC(self.home, codex=sys.executable, team_members=True, register_v1_roots=False)
+                    self.addCleanup(rpc.close)
+                    root = self.roots["ready"]
+                    rpc.roots.add(root)
+                    rpc._send = Mock()
+                    rpc.dispatch_event = Mock()
+                    rpc.messages.put({"id": bad_id, "result": {"turn": {"id": "wrong"}}})
+                    rpc.messages.put({"method": "turn/completed", "params": {
+                        "threadId": root, "turn": {"id": "wrong", "status": "completed", "items": [
+                            {"type": "agentMessage", "phase": "final_answer", "text": "unbound"}]}}})
+                    rpc.messages.put(_END_OF_STREAM)
+                    if queued:
+                        rpc._receive = Mock(side_effect=PeerRPCError("lost stream"))
+                    with self.assertRaises(PeerRPCError) as caught:
+                        rpc.run_turns({root: "Check"}, timeout=2)
+                    self.assertFalse(caught.exception.completed_replies)
+                    self.assertFalse([c for c in rpc.dispatch_event.call_args_list if c.args[1] == "started"])
+
+    def test_drained_starts_reach_checkpoint_without_losing_the_original_error(self):
+        self.directory.write_text("No directory", encoding="utf-8")
+        prompts = self.queue_batch(("waiting", "late", "ready", "unverified"))
+        seen = []
+
+        def record(root, stage, value):
+            if stage == "started":
+                seen.append((root, value))
+                if root == self.roots["late"]:
+                    raise OSError("checkpoint write failed")
+
+        self.rpc.dispatch_event = record
+        error = self.check_preserved(prompts, OSError, "Forwarding a peer interaction")
+        self.assertCountEqual(seen, [(root, name + "-turn") for name, root in self.roots.items()])
+        if hasattr(error, "add_note"):
+            self.assertTrue(any("checkpoint" in note for note in getattr(error, "__notes__", ())))
+
     def test_unavailable_request_directory_retains_completed_and_queued_replies(self):
         self.directory.write_text("The interaction directory is unavailable", encoding="utf-8")
         prompts = self.queue_batch(("waiting", "late", "ready", "unverified"))
@@ -171,17 +212,18 @@ class InteractionIORecovery(unittest.TestCase):
     def test_cli_rejects_deep_answer_without_consuming_the_pending_request(self):
         message = {"method": peer_interaction.FILE_CHANGE, "params": {"itemId": "patch"}}
         ticket = peer_interaction.publish_request(self.directory, message)
-        response = "[" * 10_000 + "null" + "]" * 10_000
         script = Path(__file__).resolve().parents[1] / "scripts" / "peer_interaction.py"
-        result = subprocess.run([sys.executable, "-B", str(script), "--run-dir", str(self.home),
-                                 "--respond", ticket], input=response, encoding="utf-8",
-                                capture_output=True, timeout=5)
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout, "")
-        self.assertIn("nested too deeply", result.stderr)
-        self.assertNotIn("Traceback", result.stderr)
-        self.assertEqual([request["id"] for request in peer_interaction.pending_requests(self.directory)], [ticket])
-        self.assertFalse((self.directory / f"{ticket}.response.json").exists())
+        for response, expected in invalid_arrays("A peer response must be a JSON object"):
+            with self.subTest(size=len(response)):
+                result = subprocess.run([sys.executable, "-B", str(script), "--run-dir", str(self.home),
+                                         "--respond", ticket], input=response, encoding="utf-8",
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(expected, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual([request["id"] for request in peer_interaction.pending_requests(self.directory)], [ticket])
+                self.assertFalse((self.directory / f"{ticket}.response.json").exists())
         peer_interaction.respond(self.directory, ticket, {"decision": "decline"})
         self.assertEqual(peer_interaction.get_response(self.directory, ticket, message), {"decision": "decline"})
 

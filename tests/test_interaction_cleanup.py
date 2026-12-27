@@ -290,7 +290,7 @@ class InteractionCleanup(unittest.TestCase):
                                         capture_output=True, text=True, timeout=5)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 path, = set(directory.glob("*.request.json")) - before
-                orphan = path.stem.removesuffix(".request")
+                orphan = path.with_suffix("").stem
                 # Windows may finish releasing a dead process's locks shortly
                 # after wait returns. No Python cleanup can run in this child.
                 until = time.monotonic() + 1
@@ -377,7 +377,7 @@ class InteractionCleanup(unittest.TestCase):
                             if delayed == "after publication":
                                 orphan, = set(directory.glob("*.request.json")) - {directory / f"{other}.request.json"}
                                 with self.assertRaisesRegex(ValueError, "no longer active"):
-                                    peer_interaction.respond(directory, orphan.stem.removesuffix(".request"),
+                                    peer_interaction.respond(directory, orphan.with_suffix("").stem,
                                                              {"decision": "accept"})
                         finally:
                             release.set()

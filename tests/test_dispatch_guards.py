@@ -51,6 +51,30 @@ class DispatchGuards(unittest.TestCase):
         case.resume(0, [(f.work.REVIEW, {case.pending[0]})])
         self.assertEqual(case.lookups, [case.pending])
 
+    def test_unknown_permission_failure_does_not_poison_a_saved_review(self):
+        case = f.ResumeReviews()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        case.rpc.supports_dispatch_events = True
+
+        def dispatch(prompts, timeout, schema):
+            try:
+                return case.run_turns(prompts, timeout, schema)
+            except KeyboardInterrupt:
+                for root, marker in (case.done, case.pending):
+                    case.rpc.dispatch_event(root, 'started', case.history[root, marker]['turn_id'])
+                case.rpc.dispatch_event(case.done[0], 'verified', case.approval)
+                raise
+
+        case.rpc.run_turns.side_effect = dispatch
+        pending = case.interrupt()
+        case.rpc.find_turn.side_effect = f.work.PeerRPCError(
+            "Cannot verify a historical reply", failed_turns={case.pending[0]: "Unbound failure"})
+        case.resume(1, [])
+        pending.update(status='completed', output=case.approval)
+        case.rpc.find_turn.side_effect = case.find_turn
+        case.resume(0, [])
+
     def test_completed_review_must_match_acknowledged_turn(self):
         case = f.ResumeReviews()
         self.addCleanup(case.doCleanups)

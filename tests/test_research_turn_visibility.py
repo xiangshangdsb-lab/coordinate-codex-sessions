@@ -3,6 +3,7 @@
 from collections import Counter
 import json
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -12,10 +13,29 @@ from uuid import UUID
 from test_research_reliability import Host, review, route, work
 import auto
 import auto_run
-from peer_rpc import NoRolloutError
+from peer_rpc import NoRolloutError, PeerRPC, PeerRPCError
 
 
 SAVED = object()
+
+
+class AcknowledgedHost(Host):
+    team_members = True
+    supports_dispatch_events = True
+    dispatch_event = None
+
+    def run_turns(self, prompts, **options):
+        bindings = {}
+        for root, prompt in prompts.items():
+            key = root, prompt.splitlines()[0]
+            turn = "original" if key == getattr(self, "pending", None) else "turn-" + key[1]
+            bindings[key] = turn
+            self.dispatch_event(root, "sending", None)
+            self.dispatch_event(root, "started", turn)
+        outputs = super().run_turns(prompts, **options)
+        for key, turn in bindings.items():
+            self.turns[key]["turn_id"] = turn
+        return outputs
 
 
 class ResearchTurnVisibility(unittest.TestCase):
@@ -25,7 +45,7 @@ class ResearchTurnVisibility(unittest.TestCase):
         self.path = Path(folder.name)
         self.now = 100.0
 
-    def pending(self, stage, *, delivered=True):
+    def pending(self, stage, *, delivered=True, acknowledgement=False):
         folder = tempfile.TemporaryDirectory(dir=self.path)
         self.addCleanup(folder.cleanup)
         path = Path(folder.name)
@@ -43,7 +63,7 @@ class ResearchTurnVisibility(unittest.TestCase):
             return (review(context, note=note) if role != "work" else
                     work(context, findings=note, handoffs=["target"] if name == "source" else []))
 
-        class Stop(Host):
+        class Stop(AcknowledgedHost if acknowledgement else Host):
             def run_turns(self, prompts, **options):
                 found = None
                 for root, prompt in prompts.items():
@@ -62,17 +82,30 @@ class ResearchTurnVisibility(unittest.TestCase):
                 return outputs
 
         prior = Stop(answer)
+        events = []
+
+        def previous(*event):
+            events.append(event)
+
+        if acknowledgement:
+            prior.dispatch_event = previous
         with self.assertRaises(KeyboardInterrupt):
             auto_run.run(plan, path, prior, timeout_seconds=30)
         with auto_run.transaction(path / "board.sqlite3", write=False) as conn:
             job = dict(conn.execute("SELECT * FROM dispatches WHERE task_id='target' AND state='sent'").fetchone())
-        return SimpleNamespace(path=path, plan=plan, prior=prior, answer=answer, calls=calls, stage=stage, job=job)
+            if acknowledgement:
+                receipt = conn.execute("SELECT thread_id,turn_id,confirmed FROM dispatch_delivery WHERE dispatch_id=?",
+                                       (job["id"],)).fetchone()
+                self.assertEqual(tuple(receipt), (prior.pending[0], "original", "started"))
+                self.assertEqual(job["sends"], 1)
+        return SimpleNamespace(path=path, plan=plan, prior=prior, answer=answer, calls=calls,
+                               stage=stage, job=job, previous=previous, events=events)
 
     def recover(self, fixture, observations, *, timeout=30, no_rollout=False, stop_before_send=False):
         case = self
         states = list(observations)
 
-        class Resume(Host):
+        class Resume(AcknowledgedHost if isinstance(fixture.prior, AcknowledgedHost) else Host):
             def __init__(self):
                 super().__init__(fixture.answer)
                 self.lookups = []
@@ -126,6 +159,88 @@ class ResearchTurnVisibility(unittest.TestCase):
         self.assertEqual(current["sends"], fixture.job["sends"])
         self.assertEqual(json.loads(current["output"]),
                          json.loads(fixture.prior.turns[fixture.prior.pending]["output"]))
+
+    def denied_history(self, fixture, turn_id):
+        rpc = PeerRPC(fixture.path, codex=sys.executable)
+        rpc.host_permissions = object()
+        rpc.roots.add(fixture.prior.pending[0])
+
+        class Denied(AcknowledgedHost):
+            def find_turn(self, root, marker, **kwargs):
+                entry = {"id": turn_id, "status": "completed", "items": [
+                    {"type": "userMessage", "content": [{"type": "text", "text": marker}]},
+                    {"type": "agentMessage", "phase": "final_answer", "text": "Unverified"}]}
+                with patch.object(rpc, "_request", return_value={"data": [entry]}), \
+                        patch.object(rpc, "_verify_turn_permissions", side_effect=PeerRPCError("Invalid permission")):
+                    return rpc.find_turn(root, marker, **kwargs)
+
+        return Denied(fixture.answer)
+
+    def test_permission_failure_for_exact_acknowledged_turn_is_terminal(self):
+        fixture = self.pending("review", acknowledgement=True)
+        host = self.denied_history(fixture, "original")
+        failed = auto_run.run(fixture.plan, fixture.path, host, timeout_seconds=30)
+        self.assertEqual(failed["status"], "peer_failed")
+        self.assertIn("Invalid permission", failed["message"])
+        self.assertFalse(host.prompts)
+        again, restored = self.recover(fixture, [SAVED])
+        self.assertEqual(again["status"], "peer_failed")
+        self.assertFalse(restored.prompts)
+
+    def test_unbound_lookup_failure_cannot_retire_an_acknowledged_dispatch(self):
+        fixture = self.pending("work", acknowledgement=True)
+
+        class Unconfirmed(AcknowledgedHost):
+            def find_turn(self, root, marker, **options):
+                raise PeerRPCError("No permission evidence", failed_turns={root: "cannot verify a turn"})
+
+        early = Unconfirmed(fixture.answer)
+        first = auto_run.run(fixture.plan, fixture.path, early, timeout_seconds=30)
+        self.assertFalse(early.prompts)
+        result, _ = self.recover(fixture, [SAVED])
+        self.assert_original_completion(fixture, result)
+        self.assertEqual(first["status"], "transport_error")
+
+    def test_permission_failure_for_another_turn_preserves_original(self):
+        fixture = self.pending("review", acknowledgement=True)
+        host = self.denied_history(fixture, "another")
+        early = auto_run.run(fixture.plan, fixture.path, host, timeout_seconds=30)
+        self.assertFalse(host.prompts)
+        result, _ = self.recover(fixture, [SAVED])
+        self.assert_original_completion(fixture, result)
+        self.assertEqual(early["status"], "transport_error")
+
+    def test_start_ack_survives_process_exit_before_first_history_lookup(self):
+        for stage in ("work", "review", "recheck"):
+            with self.subTest(stage=stage):
+                fixture = self.pending(stage, acknowledgement=True)
+                self.assertIs(fixture.prior.dispatch_event, fixture.previous)
+                first, host = self.recover(fixture, [None])
+                self.assertEqual(first["status"], "transport_error", first["message"])
+                self.assertEqual(host.prompts, [])
+                self.assertEqual(host.started, [])
+                self.assertEqual(len(host.lookups), 1)
+                result, restored = self.recover(fixture, [SAVED])
+                self.assert_original_completion(fixture, result)
+                self.assertEqual(len(restored.lookups), 1)
+                self.assertEqual(fixture.events[-2:], [(fixture.prior.pending[0], "sending", None),
+                                                       (fixture.prior.pending[0], "started", "original")])
+
+    def test_start_ack_rejects_different_turn_with_the_same_marker(self):
+        fixture = self.pending("work", acknowledgement=True)
+        wrong = {**fixture.prior.turns[fixture.prior.pending], "turn_id": "another"}
+        result, host = self.recover(fixture, [wrong])
+        self.assertEqual(result["status"], "transport_error")
+        self.assertEqual(host.prompts, [])
+        result, _ = self.recover(fixture, [SAVED])
+        self.assert_original_completion(fixture, result)
+
+    def test_start_ack_protects_root_even_when_history_is_inaccessible(self):
+        fixture = self.pending("work", acknowledgement=True)
+        result, host = self.recover(fixture, [None], no_rollout=True)
+        self.assertEqual(result["status"], "transport_error")
+        self.assertEqual(host.started, [])
+        self.assertEqual(host.prompts, [])
 
     def test_missing_history_after_observed_turn_does_not_repeat_any_stage(self):
         for stage in ("work", "review", "recheck"):

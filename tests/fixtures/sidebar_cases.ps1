@@ -75,6 +75,32 @@ function Attach-Actions($row) {
 $RefreshOnly = $false
 $RecentsScope = $false
 $expectations = [ordered]@{
+    'nav-dot-present' = 'checked/0'
+    'nav-dot-not-header' = 'blocked/0'
+    'nav-dot-not-direct' = 'blocked/0'
+    'nav-dot-unknown-item' = 'blocked/0'
+    'nav-dot-chat-class' = 'blocked/0'
+    'nav-dot-child' = 'blocked/0'
+    'nav-dot-target-hint' = 'blocked/0'
+    'nav-dot-disabled' = 'blocked/0'
+    'nav-dot-foreign-list' = 'blocked/0'
+    'project-proxy-empty' = 'checked/0'
+    'project-proxy-closed' = 'checked/0'
+    'project-proxy-decoration' = 'checked/0'
+    'project-proxy-unrelated-decoration' = 'blocked/0'
+    'project-proxy-decoration-content' = 'blocked/0'
+    'project-proxy-disabled-menu' = 'blocked/0'
+    'project-proxy-chats' = 'checked/0'
+    'project-proxy-disabled-chats' = 'blocked/0'
+    'project-proxy-loading' = 'blocked/0'
+    'project-proxy-mixed' = 'blocked/0'
+    'project-proxy-orphan' = 'blocked/0'
+    'project-proxy-unexpected-sibling' = 'blocked/0'
+    'project-proxy-inactive' = 'blocked/0'
+    'project-proxy-foreign-control' = 'blocked/0'
+    'project-proxy-marked-item' = 'blocked/0'
+    'project-proxy-strict-closed' = 'blocked/0'
+    'project-proxy-wrong-owner' = 'blocked/0'
     'heading-text-recent-absent' = 'checked/0'
     'heading-text-recent-target' = 'removed/1'
     'heading-text-project-absent' = 'checked/0'
@@ -193,6 +219,64 @@ $results = @(foreach ($caseName in $expectations.Keys) {
     $sidebarRoot = [Node]::new($fixtureWindow, 'Group', '', 'sidebar-foreground')
     $recentSection = Add-Section $sidebarRoot 'Recents' 'Expanded' -RawSection:($caseName -like 'raw-recents-*')
     $witness = Add-Row $recentSection.list 'Recent witness'
+    $RecentsScope = $caseName -like 'project-proxy-*' -and $caseName -ne 'project-proxy-strict-closed'
+    if ($caseName -like 'nav-dot-*') {
+        $where = $sidebarRoot
+        if ($caseName -eq 'nav-dot-not-direct') { $where = [Node]::new($where, 'Group', '', '') }
+        $header = [Node]::new($where, 'Group', '', 'relative gap-(--sidebar-navigation-header-gap) flex')
+        $menu = [Node]::new($header, 'List', '', 'flex flex-col')
+        $item = [Node]::new($menu, 'ListItem', 'dot', '')
+        $button = [Node]::new($item, 'Button', '', 'sidebar-item')
+        switch ($caseName) {
+            'nav-dot-not-header' { $header.ClassName = 'relative flex' }
+            'nav-dot-unknown-item' { $item.Name = 'other' }
+            'nav-dot-child' { $null = [Node]::new($button, 'Text', 'Unknown', '') }
+            'nav-dot-chat-class' { $button.ClassName += ' data-[app-action-sidebar-thread-selected=true]:bg-hover' }
+            'nav-dot-target-hint' { $button.AutomationId = $id }
+            'nav-dot-disabled' { $button.IsEnabled = $false }
+            'nav-dot-foreign-list' { $menu.LabeledBy = $recentSection.header }
+        }
+    }
+    if ($caseName -like 'project-proxy-*') {
+        $area = Add-Section $sidebarRoot 'Projects' 'Expanded'
+        $item = [Node]::new($area.list, 'ListItem', 'Project', 'touch-pan-y')
+        $folder = [Node]::new($item, 'Group', '', 'group/cwd relative')
+        $folder.IsControlElement = $false
+        if ($caseName -in 'project-proxy-decoration','project-proxy-unrelated-decoration','project-proxy-decoration-content') {
+            $decoration = [Node]::new($folder, 'Group', '', 'pointer-events-none absolute')
+            $decoration.IsControlElement = $false
+            if ($caseName -eq 'project-proxy-unrelated-decoration') { $decoration.ClassName = 'other' }
+            if ($caseName -eq 'project-proxy-decoration-content') { $null = [Node]::new($decoration, 'Button', 'Other', '') }
+        }
+        $front = [Node]::new($folder, 'Group', '', 'contents')
+        $toggle = [Node]::new($front, 'Button', 'Project', 'sidebar-item group/folder-row')
+        $null = [Node]::new($toggle, 'Button', 'More', '')
+        if ($caseName -eq 'project-proxy-empty') {
+            Add-State $toggle 'Expanded'
+            $back = [Node]::new($folder, 'Group', '', 'contents')
+            $hint = [Node]::new($back, 'Group', '', 'text-codex-description')
+            $hint.IsControlElement = $false
+            $null = [Node]::new($hint, 'Text', 'No chats yet', '')
+        } elseif ($caseName -in 'project-proxy-chats','project-proxy-disabled-chats') {
+            Add-State $toggle 'Expanded'
+            $back = [Node]::new($folder, 'Group', '', 'contents')
+            $list = [Node]::new($back, 'List', '', '')
+            $chat = Add-Row $list 'Existing chat'
+            if ($caseName -eq 'project-proxy-disabled-chats') { $chat.IsEnabled = $false }
+        } elseif ($caseName -eq 'project-proxy-loading') {
+            Add-State $toggle 'Expanded'
+        } else { Add-State $toggle 'Collapsed' }
+        switch ($caseName) {
+            'project-proxy-disabled-menu' { $toggle.Children[0].IsEnabled = $false }
+            'project-proxy-mixed' { $null = [Node]::new($item, 'Group', '', 'contents') }
+            'project-proxy-orphan' { $folder.ClassName = 'relative' }
+            'project-proxy-inactive' { $front.IsEnabled = $false }
+            'project-proxy-marked-item' { $item.AutomationId = "codex://threads/$id" }
+            'project-proxy-unexpected-sibling' { $null = [Node]::new($folder, 'Group', '', 'contents') }
+            'project-proxy-foreign-control' { $null = [Node]::new($front, 'Button', 'Other', '') }
+            'project-proxy-wrong-owner' { $area.header.Name = 'Other section' }
+        }
+    }
     if ($caseName -like 'desktop-button-*') {
         $css = 'sidebar-item row-example data-[app-action-sidebar-thread-selected=true]:bg-secondary-ghost-hover'
         $witness.ControlType = [ControlType]::Button
@@ -277,7 +361,7 @@ $results = @(foreach ($caseName in $expectations.Keys) {
         $cwd = [Node]::new($item, 'Group', 'Project', 'group/cwd')
         $null = [Node]::new($cwd, 'Button', 'Project', 'sidebar-item group/folder-row')
         if ($caseName -like '*-closed-list') { Add-State $projects.list 'Collapsed' }
-    } elseif ($caseName -like '*project*') {
+    } elseif ($caseName -like '*project*' -and $caseName -notlike 'project-proxy-*') {
         $projectParent = [Node]::new($sidebarRoot, 'Group', '', '')
         $state = if ($caseName -like 'closed-project-*' -or $caseName -eq 'recents-target-and-other-folded-project') {
             'Collapsed'

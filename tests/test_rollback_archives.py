@@ -22,6 +22,9 @@ class ArchiveRollback(unittest.TestCase):
 
                     new = extract(current)
                     old = extract(prior)
+                    # Only the pre-guard release writes ambiguous empty ACKs.
+                    # A newer immediate predecessor must not replace this fixture.
+                    empty_writer = extract("v1.6.20" if name == "codex-team" else "v2.2.30")
                     legacy = extract("v1.6.15" if name == "codex-team" else "v2.2.25")
                     previous = extract("v1.6.19" if name == "codex-team" else "v2.2.29")
 
@@ -33,7 +36,7 @@ class ArchiveRollback(unittest.TestCase):
                     empty = root / (name + "-empty")
                     empty.mkdir()
                     invoke(new, empty, "ready")
-                    invoke(old, empty, "legacy-empty")
+                    invoke(empty_writer, empty, "legacy-empty")
                     invoke(new, empty, "ambiguous-history")
 
                     dispute = root / (name + "-dispute")
@@ -46,5 +49,7 @@ class ArchiveRollback(unittest.TestCase):
                     self.assertEqual(after, before)
                     self.assertEqual(receipt, ("expected-" + before[3], "started"))
                     invoke(previous, dispute, "wrong")
+                    invoke(empty_writer, dispute, "wrong")
                     invoke(new, dispute, "match")
+                    invoke(empty_writer, dispute, "clean")
                     invoke(old, dispute, "clean")
