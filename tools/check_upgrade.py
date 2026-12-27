@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from build_release import DSH_TESTS, V1, V2, package_files
-from verify_matrix import merge_workers, read_worker
+from verify_matrix import BUNDLE_GROUPS, merge_workers, read_worker
 
 BUNDLE_SECONDS = 240
 PROGRESS_INTERVAL = 30
@@ -77,11 +77,18 @@ def release(path, directory, current):
 
 def isolated_environment(home):
     # PowerShell needs PATHEXT to resolve commands such as cmd in the pipeline fixture.
-    keys = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "LANG")
+    # Keep OS locations for Windows PowerShell and its offline C# fixture.
+    # User and module caches must stay inside the disposable worker root.
+    keys = ("PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "LANG", "OS", "SYSTEMDRIVE", "COMSPEC",
+            "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES",
+            "COMMONPROGRAMFILES(X86)", "COMMONPROGRAMW6432", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS")
     environment = {key: os.environ[key] for key in keys if key in os.environ}
     environment.update(HOME=str(home), USERPROFILE=str(home), CODEX_HOME=str(home / "Codex 临时"),
                        DSH_HOME=str(home / "DSH 临时"), TMPDIR=str(home), TEMP=str(home), TMP=str(home),
                        PYTHONNOUSERSITE="1", PYTHONUTF8="1")
+    environment.update(APPDATA=str(home / "AppData" / "Roaming"), LOCALAPPDATA=str(home / "AppData" / "Local"))
+    if os.name == "nt":
+        environment["PSMODULEPATH"] = str(Path(os.environ["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/Modules")
     return environment
 
 
@@ -145,7 +152,7 @@ def bundled_tests(source, home, *, parallel=False):
             observer.start()
         try:
             # Each worker has a private home and no captured Python output.
-            # One shared deadline covers both workers, including launch skew.
+            # One shared deadline covers all workers, including launch skew.
             root = progress.parent if group else home
             timeout = BUNDLE_SECONDS if start is None else max(0, start + BUNDLE_SECONDS - time.monotonic())
             result = subprocess.run(command, cwd=source, env={**isolated_environment(root), **extra},
@@ -166,7 +173,7 @@ def bundled_tests(source, home, *, parallel=False):
         return result.stdout
 
     # -I -S excludes the runner's directory, user paths and installed packages.
-    # Publish the ID list only after both test processes have succeeded.
+    # Publish the ID list only after all test processes have succeeded.
     platform = "windows" if sys.platform == "win32" else sys.platform
 
     def python_tests(group=None):
@@ -189,11 +196,11 @@ def bundled_tests(source, home, *, parallel=False):
     with TemporaryDirectory(dir=home) as staging:
         start = time.monotonic() if parallel else None
         if parallel:
-            # Wait for both subprocess.run calls to reap their children, even
+            # Wait for all subprocess.run calls to reap their children, even
             # if the first group fails. There is no second timeout budget.
-            with ThreadPoolExecutor(max_workers=2) as pool:
+            with ThreadPoolExecutor(max_workers=len(BUNDLE_GROUPS)) as pool:
                 try:
-                    results = merge_workers(platform, pool.map(python_tests, ("main", "research")))
+                    results = merge_workers(platform, pool.map(python_tests, BUNDLE_GROUPS))
                 except ValueError as exc:
                     raise AssertionError("Incomplete bundled Python coverage") from exc
             print(f"  Bundled Python elapsed={time.monotonic() - start:.3f}s total", flush=True)

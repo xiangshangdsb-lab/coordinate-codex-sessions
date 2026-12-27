@@ -94,6 +94,14 @@ class BundleTiming(unittest.TestCase):
         self.assertNotIn(str(self.home), log)
         self.assertFalse(self.report.exists())
 
+    def more_groups(self, action="pass"):
+        for module in ("test_dispatch_persistence", "test_schedule_progress"):
+            (self.source / f"tests/{module}.py").write_text(
+                "import unittest, os, time, pathlib\n"
+                "class Extra(unittest.TestCase):\n"
+                "    def test_d(self):\n"
+                f"        {action}\n", encoding="utf-8")
+
     def research_fixture(self, action):
         (self.source / "tests/test_research_reliability.py").write_text(
             "import os, sys, time, unittest\n"
@@ -112,17 +120,19 @@ class BundleTiming(unittest.TestCase):
                     "self.assertEqual(here, pathlib.Path.home().resolve()); "
                     f"pathlib.Path('{mine}').write_text(str(here), encoding='utf-8'); "
                     f"self.assertTrue(any(pathlib.Path('{other}').exists() or time.sleep(.02) for _ in range(200)))")
+        self.more_groups()
         self.check_bundle(parallel=True)
         self.assertNotEqual((self.source / "main").read_bytes(), (self.source / "research").read_bytes())
         line, = self.report.read_text(encoding="utf-8").splitlines()
         self.assertEqual(json.loads(line.split("=", 1)[1])["passed"], [
-            "test_peer_answers.Case.test_a", "test_peer_answers.Case.test_b",
-            "test_research_reliability.Research.test_c"])
+            "test_dispatch_persistence.Extra.test_d", "test_peer_answers.Case.test_a", "test_peer_answers.Case.test_b",
+            "test_research_reliability.Research.test_c", "test_schedule_progress.Extra.test_d"])
         self.assertIn("Bundled Node passed", self.log.getvalue())
         self.assertNotIn("synthetic-private-output", self.log.getvalue())
 
     def test_parallel_failure_or_missing_group_never_reports_coverage(self):
         self.fixture("pass")
+        self.more_groups()
         for action in ("self.fail('synthetic-private-output')", "os._exit(0)"):
             with self.subTest(action=action):
                 self.research_fixture(action)
@@ -134,6 +144,7 @@ class BundleTiming(unittest.TestCase):
 
     def test_parallel_discovery_disagreement_fails_before_node(self):
         self.fixture("pass")
+        self.more_groups()
         self.research_fixture("pass")
         with (self.source / "tests/test_research_reliability.py").open("a", encoding="utf-8") as stream:
             stream.write("if 'research' in sys.argv:\n"
@@ -144,9 +155,10 @@ class BundleTiming(unittest.TestCase):
         self.assertFalse(self.report.exists())
         self.assertNotIn("Bundled Node", self.log.getvalue())
 
-    def test_parallel_shared_deadline_stops_and_reaps_both_children(self):
+    def test_parallel_shared_deadline_stops_and_reaps_all_children(self):
         self.fixture("time.sleep(30)")
         self.research_fixture("time.sleep(30)")
+        self.more_groups("time.sleep(30)")
         processes = []
         launch = subprocess.Popen
 
@@ -161,14 +173,17 @@ class BundleTiming(unittest.TestCase):
                 patch.object(check_upgrade, "PROGRESS_INTERVAL", .2):
             with self.assertRaisesRegex(AssertionError, "timed out"):
                 self.check_bundle(parallel=True)
-        self.assertEqual(len(processes), 2)
+        self.assertEqual(len(processes), 4)
         self.assertTrue(all(process.returncode is not None for process in processes))
         self.assertFalse(self.report.exists())
+        for module in ("test_dispatch_persistence", "test_schedule_progress"):
+            self.assertIn(f"active={module}.Extra.test_d", self.log.getvalue())
         self.assertIn("active=test_research_reliability.Research.test_c", self.log.getvalue())
         self.assertIn("active=test_peer_answers.Case.test_b", self.log.getvalue())
 
     def test_grouping_cannot_discard_suite_level_validation(self):
         self.fixture("pass")
+        self.more_groups()
         self.research_fixture("pass")
         with (self.source / "tests/test_peer_answers.py").open("a", encoding="utf-8") as f:
             f.write("class Checked(unittest.TestSuite):\n"
@@ -182,6 +197,7 @@ class BundleTiming(unittest.TestCase):
         self.assertNotIn("Bundled Node", self.log.getvalue())
 
     def test_bundle_overlaps_native_waits_with_research_and_keeps_modules_intact(self):
+        self.more_groups()
         for module in ("test_board_pages", "test_dsh_receipts", "test_downgrade_guards",
                        "test_research_reliability"):
             (self.source / "tests" / (module + ".py")).write_text(
@@ -197,3 +213,42 @@ class BundleTiming(unittest.TestCase):
                                 ("research", ("test_research_reliability", "test_downgrade_guards"))):
             self.assertEqual((self.source / (worker + ".order")).read_text().splitlines(),
                              [module + label for module in modules for label in "ab"])
+
+    def test_missing_or_silently_exited_receipt_and_schedule_workers_fail_closed(self):
+        self.fixture("pass")
+        self.research_fixture("pass")
+        for group in ("receipts", "schedule"):
+            with self.subTest(group=group):
+                self.more_groups(f"if pathlib.Path.home().name == '{group}': os._exit(0)")
+                with self.assertRaisesRegex(AssertionError, "missing or invalid coverage"):
+                    self.check_bundle(parallel=True)
+                self.assertFalse(self.report.exists())
+                self.assertNotIn("Bundled Node", self.log.getvalue())
+
+    def test_isolated_windows_shell_retains_system_paths_only(self):
+        env = dict(COMSPEC="shell", PROGRAMFILES="programs", SYSTEMDRIVE="drive",
+                   APPDATA="private-user-dir", LOCALAPPDATA="private-local-dir", TEST_PRIVATE_VALUE="private")
+        with patch.dict(os.environ, env):
+            clean = check_upgrade.isolated_environment(self.home)
+        for key in ("COMSPEC", "PROGRAMFILES", "SYSTEMDRIVE"):
+            self.assertEqual(clean.get(key), env[key])
+        for key in ("APPDATA", "LOCALAPPDATA"):
+            self.assertTrue(Path(clean[key]).is_relative_to(self.home))
+        self.assertNotIn("TEST_PRIVATE_VALUE", clean)
+        self.assertNotIn("GITHUB_OUTPUT", clean)
+
+    def test_page_fixtures_share_only_the_closed_input(self):
+        import test_board_pages as pages
+        with patch.object(pages.board, "run", wraps=pages.board.run) as calls:
+            first, other = pages.Pages(), pages.Pages()
+            for sample in (first, other):
+                self.addCleanup(sample.doCleanups)
+                sample.setUp()
+            self.assertLessEqual(calls.call_count, 7)
+        self.assertFalse(first.db.samefile(other.db))
+        before = other.db.read_bytes()
+        self.assertEqual(first.db.read_bytes(), before)
+        first.call("claim", "--actor", "a", "--task", "z")
+        first.tell()
+        self.assertEqual(other.db.read_bytes(), before)
+        self.assertEqual(pages.board.get_inbox(other.db, "b")["messages"], [])

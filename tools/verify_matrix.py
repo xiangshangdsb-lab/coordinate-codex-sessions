@@ -102,10 +102,21 @@ def cases(suite):
             yield item
 
 
+BUNDLE_GROUPS = ("main", "research", "receipts", "schedule")
+
+
 def group_for(name):
-    # The receipt rollback cases share the research fixtures and account
-    # for a substantial part of Windows' synchronous database writes.
-    return "research" if name.startswith(("test_research_", "test_downgrade_guards.")) else "main"
+    # Split the synchronous board tests by whole module, keeping the long
+    # source, rejection and dispatch cases on different workers.
+    if name.startswith(("test_schedule_", "test_research_rejected_evidence.",
+                        "test_research_turn_visibility.")):
+        return "schedule"
+    if name.startswith(("test_delivery_", "test_dispatch_", "test_applied_receipts.",
+                        "test_fanin_cost.", "test_stage_delivery.", "test_board_cost.")):
+        return "receipts"
+    if name.startswith(("test_research_", "test_downgrade_guards.")):
+        return "research"
+    return "main"
 
 
 def bundle_order(case):
@@ -143,11 +154,15 @@ def read_worker(path, platform, group):
 
 
 def merge_workers(platform, reports):
-    (results, expected), (other, discovered) = reports
-    if discovered != expected:
-        raise ValueError("Python coverage inventories differ")
+    workers = iter(reports)
+    results, expected = next(workers)
+    for other, discovered in workers:
+        if discovered != expected:
+            raise ValueError("Python coverage inventories differ")
+        for key in ("passed", "skipped"):
+            results[key].extend(other[key])
     for key in ("passed", "skipped"):
-        results[key] = sorted(results[key] + other[key])
+        results[key].sort()
     if validate(results, platform) != set(expected):
         raise ValueError("Incomplete Python coverage")
     return results
@@ -283,7 +298,7 @@ if __name__ == "__main__":
     actions = parser.add_subparsers(dest="command", required=True)
     runner = actions.add_parser("run", help="run the tests in the current working directory")
     runner.add_argument("--progress", type=Path, help="exclusive, temporary timing file for the bundle verifier")
-    runner.add_argument("--group", choices=("main", "research", *REPO_GROUPS), help="isolated test worker")
+    runner.add_argument("--group", choices=(*BUNDLE_GROUPS, *REPO_GROUPS), help="isolated test worker")
     runner.add_argument("--parallel", action="store_true", help="run the two repository groups")
     actions.add_parser("check", help="compare Windows and Linux reports").add_argument(
         "--bundled", action="store_true", help="label the summary for the DSH ZIP")

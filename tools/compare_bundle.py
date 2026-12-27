@@ -1,4 +1,4 @@
-"""Compare the complete serial and two-worker Python ZIP suite on the same host."""
+"""Compare the complete serial and parallel Python ZIP suite on the same host."""
 import json
 import os
 from pathlib import Path

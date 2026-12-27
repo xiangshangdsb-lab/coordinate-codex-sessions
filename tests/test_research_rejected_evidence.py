@@ -38,6 +38,7 @@ class RejectedEvidence(unittest.TestCase):
                 with auto_run.transaction(seed.db, write=False) as conn:
                     self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
                     self.assertFalse(conn.execute("SELECT 1 FROM dispatches").fetchone())
+                self.assertFalse(list(path.glob("board.sqlite3-*")))
                 seeds[count] = seed.db.read_bytes()
             else:
                 (path / "board.sqlite3").write_bytes(seeds[count])
@@ -118,11 +119,12 @@ class RejectedEvidence(unittest.TestCase):
                 self.assertEqual(failed["output"], raw)
 
     def test_resume_preserves_replies_before_and_after_recording_the_rejection(self):
+        seeds = {}
         for stage in ("work", "review"):
             for count in (1, 2):
                 for pause in ("after_reply", "before_correction"):
                     with self.subTest(stage=stage, routes=count, pause=pause):
-                        failed, raw = self.invalid_once(stage, count=count, pause=pause)
+                        failed, raw = self.invalid_once(stage, count=count, pause=pause, seeds=seeds)
                         self.assertEqual(failed["output"], raw)
 
     def test_rejection_keeps_existing_size_and_encoding_guards(self):

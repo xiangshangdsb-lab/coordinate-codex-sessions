@@ -1,5 +1,6 @@
 """Public bounded-reading contract. No page may require a lock across calls."""
 from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
 import json
 import sqlite3
@@ -14,18 +15,38 @@ sys.path.insert(0, str(SCRIPTS))
 import board
 
 
+@lru_cache(maxsize=1)
+def page_seed():
+    # Cache bytes only. Never share an open connection, cursor or lease.
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "board.sqlite3"
+
+        def call(*args):
+            return board.run(board.parse(["--db", str(path), *args]))
+
+        call("init", "--lead", "a", "--goal", "Source", "--acceptance", "All evidence")
+        for i, actor in enumerate("abc"):
+            call("join", "--actor", actor, "--thread", str(UUID(int=i + 1)))
+        for name in ("z", "a", "z1"):
+            call("add", "--id", name, "--actor", "a", "--question", name,
+                 "--deliverable", "result", "--acceptance", "verify", "--resource", "test",
+                 *(("--depends", "z") if name == "a" else ()))
+
+        with closing(board.connect(path, "ro")) as db:
+            if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete" or db.execute(
+                    "SELECT 1 FROM tasks WHERE token IS NOT NULL OR attempt != 0").fetchone():
+                raise AssertionError("Unsafe page fixture")
+        if list(path.parent.iterdir()) != [path]:
+            raise AssertionError("Page fixture still has side files")
+        return path.read_bytes()
+
+
 class Pages(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.db = Path(temp.name) / "board.sqlite3"
-        self.call("init", "--lead", "a", "--goal", "Source", "--acceptance", "All evidence")
-        for i, actor in enumerate("abc"):
-            self.call("join", "--actor", actor, "--thread", str(UUID(int=i + 1)))
-        for name in ("z", "a", "z1"):
-            self.call("add", "--id", name, "--actor", "a", "--question", name,
-                      "--deliverable", "result", "--acceptance", "verify", "--resource", "test",
-                      *(("--depends", "z") if name == "a" else ()))
+        self.db.write_bytes(page_seed())
 
     def call(self, *args):
         return board.run(board.parse(["--db", str(self.db), *args]))
