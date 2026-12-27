@@ -6,6 +6,7 @@ from contextlib import closing
 from dataclasses import dataclass
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 from uuid import UUID
@@ -207,6 +208,70 @@ class PermissionGrant:
         if self.disabled_plugins is not None and sorted(plugins or []) != sorted(self.disabled_plugins):
             raise ValueError("Codex did not confirm the coordinator's disabled plugins for the turn")
         return True
+
+
+def desktop_tool_config(grant, request, cwd):
+    """Restrict the bundled desktop server to tools observed in this parent."""
+    disabled = getattr(grant, "disabled_plugins", None)
+    raw = os.environ.get("CODEX_TEAM_PARENT_TOOLS", "")
+    if (getattr(grant, "source", None) != "coordinator_turn" or not isinstance(disabled, list)
+            or os.environ.get("CODEX_INTERNAL_ORIGINATOR_OVERRIDE") != "Codex Desktop"
+            or not os.environ.get("CODEX_APP_TOOLS_PIPE_PATH", "").strip()
+            or not raw or len(raw) > 32768):
+        return {}
+    try:
+        UUID(os.environ.get("CODEX_THREAD_ID", ""))
+        tools = json.loads(raw)
+    except (ValueError, RecursionError):
+        return {}
+    permission = "permissions__request_permissions"
+    if not isinstance(tools, list) or not tools or not all(
+            isinstance(tool, str) and (tool == permission or re.fullmatch(r"mcp__codex_app__[a-z0-9_]+", tool))
+            for tool in tools):
+        return {}
+
+    reply = request("config/read", {"cwd": str(cwd)})
+    config = reply.get("config") if isinstance(reply, dict) else None
+    if not isinstance(config, dict):
+        return {}
+    delta = {}
+    features = config.get("features", {})
+    if not isinstance(features, dict):
+        return {}
+    if permission in tools and features.get("request_permissions_tool", True) is True:
+        delta["features"] = {"request_permissions_tool": True}
+
+    plugin_id = "codex-app-tools@openai-bundled"
+    servers = config.get("mcp_servers", {})
+    plugins = config.get("plugins", {})
+    if (features.get("plugins", True) is not True
+            or plugin_id in disabled or "codex-app-tools" in disabled
+            or not isinstance(servers, dict) or "codex_app" in servers or not isinstance(plugins, dict)):
+        return delta
+    plugin = plugins.get(plugin_id)
+    if not isinstance(plugin, dict) or plugin.get("enabled") is not True:
+        return delta
+    bundled = plugin.get("mcp_servers", {})
+    server = bundled.get("codex_app", {}) if isinstance(bundled, dict) else None
+    if (not isinstance(server, dict) or server.get("enabled", True) is not True
+            or server.keys() - {"enabled", "enabled_tools", "disabled_tools",
+                                "default_tools_approval_mode", "tools"}):
+        return delta
+    names = {tool[len("mcp__codex_app__"):] for tool in tools if tool != permission}
+    for key in ("enabled_tools", "disabled_tools"):
+        if key not in server:
+            continue
+        values = server[key]
+        if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
+            return delta
+        if key == "enabled_tools":
+            names.intersection_update(values)
+        else:
+            names.difference_update(values)
+    if names:
+        override = {"enabled": True, "enabled_tools": sorted(names)}
+        delta["plugins"] = {plugin_id: {"mcp_servers": {"codex_app": override}}}
+    return delta
 
 
 def effective_grant(request, cwd, host_mode, deadline, bounded_io):
