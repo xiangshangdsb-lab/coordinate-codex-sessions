@@ -10,8 +10,8 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.23](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.23/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
-| DeepSeek Harness | [DSH-Codex Task v2.2.33](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.33/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
+| Codex | [Codex Team v1.6.24](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.24/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| DeepSeek Harness | [DSH-Codex Task v2.2.34](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.34/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
 
@@ -29,13 +29,13 @@
 
 ## 本次更新
 
-- **工具权限随发起方走。** 组员和原生助手可以使用宿主已启用的联网搜索、浏览、MCP、Skills、应用、插件、Hooks、终端、代码与文件工具。新建或恢复时，如果宿主报告仅能使用动态工具，协调器会报告错误。保留用户禁用项、账号要求和正常审批。[核验范围](references/development.md#宿主权限与交互请求)
-- **减少重复派工。** 作者明确说明缺少关键条件时，协调器保留其他提案，把缺口交给组长。漏答仍会定向补问。复查原生助手时，沿父链继续检查刚发现的下一层。
-- **减少组员的蓝点。** 已读通知稍晚到达也能处理。冲突答复、手动未读、审批和异常继续保留。[提醒范围与恢复设置](references/development.md#组员完成提醒)
-- **按需查用量。** 支持按本回合的独立响应对账，跨来源去重。默认关闭，只报告可核实的小计。[启用方法与限制](references/development.md#可选用量统计)
-- **完善 Windows 收尾。** 处理被遮挡窗口的侧栏更新延迟。DSH 安装包也带上了核验“最近”所需的脚本。
+- **首轮工具更齐全。** 宿主报告 MCP 正在启动时，组员先等一小段时间，同一批共享等待上限。离线服务不会无限拖住整队。
+- **桌面工具随授权传递。** Codex Desktop 主聊天自动筛选当前可见的工具名，组员在新建和恢复时依照允许名单与禁用项使用。保留正常审批。内置浏览器、绑定画布和需要登录的服务仍受宿主限制。[工具范围](references/development.md#桌面工具传递)
+- **实测多层 Hooks。** 通过独立组员、助手和下一级助手的真实回调核验启动、工具执行和结束等行为。技能不会替你信任新的 Hook。
+- **DSH 减少无效派工。** 可分别验收的实现优先分给不同作者。把项目指令误填进任务文件时，在创建运行目录前指出问题。[DSH 说明](references/dsh.md#派工文件与工具权限)
+- **Windows 收尾。** 按系统路径加载需要的 PowerShell 模块，保留 30 秒上限及原有侧栏身份检查。[一次性测试](references/test-cleanup.md)
 
-[本版验收记录](references/verification.md#本版验收) · [更新范围与校验值](CHANGELOG.md#工具权限与协作验收)
+[本版验收记录](references/verification.md#本版验收) · [更新范围与校验值](CHANGELOG.md#多层工具与桌面验收) · [上一版的提醒设置](references/development.md#组员完成提醒) · [按需查用量](references/development.md#可选用量统计)
 
 ### 大任务板和旧版回退
 

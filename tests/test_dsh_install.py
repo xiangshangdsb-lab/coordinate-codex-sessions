@@ -70,7 +70,35 @@ helper = test_cleanup.SIDEBAR_SCRIPT
 assert helper == root / 'scripts' / 'desktop_recents.ps1'
 assert helper.is_file() and helper.resolve() == helper
 if os.name == 'nt':
-    assert test_cleanup._sidebar({}) == {'removed': [], 'remaining': []}
+    import ctypes
+    from unittest.mock import patch
+
+    system = ctypes.create_unicode_buffer(32768)
+    assert 0 < ctypes.windll.kernel32.GetSystemDirectoryW(system, len(system)) < len(system)
+    powershell = Path(system.value) / 'WindowsPowerShell/v1.0/powershell.exe'
+    sentinel = str(root / 'custom-modules')
+    os.environ['PSModulePath'] = sentinel
+    run = test_cleanup.subprocess.run
+    launches = []
+
+    def observe(command, **kwargs):
+        env = kwargs.get('env')
+        if env is None:
+            env = os.environ
+        paths = [value for key, value in env.items() if key.lower() == 'psmodulepath']
+        launches.append((list(command), kwargs.get('timeout'), paths))
+        return run(command, **kwargs)
+
+    with patch.object(test_cleanup.subprocess, 'run', observe):
+        assert test_cleanup._sidebar({}) == {'removed': [], 'remaining': []}
+    assert os.environ['PSModulePath'] == sentinel
+    (command, timeout, paths), = launches
+    assert Path(command[0]) == powershell
+    assert Path(command[command.index('-File') + 1]) == helper
+    assert '-NoProfile' in command and '-NonInteractive' in command
+    assert command[command.index('-ExecutionPolicy') + 1] == 'RemoteSigned'
+    assert timeout == 30
+    assert paths == [str(powershell.parent / 'Modules')], paths
 """
         with tempfile.TemporaryDirectory() as directory:
             root = Path(install(directory)["skill"])

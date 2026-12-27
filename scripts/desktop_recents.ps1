@@ -3,6 +3,7 @@ param([switch]$RefreshOnly, [switch]$RecentsScope)
 $ErrorActionPreference = 'Stop'
 $WarningPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'
+$script:PSModuleAutoLoadingPreference = 'None'
 
 function Of-Type($type) {
     [PropertyCondition]::new([AutomationElement]::ControlTypeProperty, $type)
@@ -687,6 +688,7 @@ try {
     if (![Console]::IsInputRedirected) { throw 'stdin' }
     $raw = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8).ReadToEnd().Trim()
     if (!$raw.StartsWith('{') -or !$raw.EndsWith('}')) { throw 'object' }
+    Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1"
     $titles = ConvertFrom-Json -InputObject $raw
     $uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
     $targets = @{}
@@ -712,6 +714,8 @@ try {
     $remaining = @()
     $retryable = @()
     if ($entries.Count) {
+        Import-Module "$PSHOME\Modules\Microsoft.PowerShell.Management\Microsoft.PowerShell.Management.psd1"
+        Import-Module "$PSHOME\Modules\Appx\Appx.psd1"
         Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
         $package = @(Get-AppxPackage -Name OpenAI.Codex)
         if ($package.Count -ne 1 -or $package[0].Name -cne 'OpenAI.Codex' -or $package[0].SignatureKind -ne 'Store' -or

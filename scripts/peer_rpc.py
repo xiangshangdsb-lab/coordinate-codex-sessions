@@ -195,6 +195,22 @@ def _error_summary(error):
     return "Codex reported a failure"
 
 
+_MCP_STARTUP = "mcpServer/startupStatus/updated"
+
+
+def _startup_fields(params):
+    if not isinstance(params, dict):
+        return None
+    root, name, env = params.get("threadId"), params.get("name"), params.get("environmentId")
+    status = params.get("status")
+    if (not isinstance(root, str) or not root.strip() or not isinstance(name, str) or not name.strip()
+            or (env is not None and (not isinstance(env, str) or not env.strip()))
+            or status not in ("starting", "ready", "failed", "cancelled")):
+        return None
+    # Do not queue diagnostic text or any other server-provided metadata.
+    return {k: params[k] for k in ("threadId", "environmentId", "name", "status") if k in params}
+
+
 class _Inbox(Queue):
     """Only the RPC consumer touches replay. The reader keeps appending normally."""
 
@@ -282,6 +298,8 @@ class PeerRPC:
         self.agent_outputs = {}
         self.finished_turns = {}
         self._started_turns = set()
+        self._mcp_starting = {}
+        self._mcp_checked = set()
         self.roots = set()
         self._test_roots = set()
         self.working_roots = set()
@@ -300,6 +318,8 @@ class PeerRPC:
         self.messages = _Inbox()
         self.stream_closed = False
         self.reader = None
+        self._mcp_starting.clear()
+        self._mcp_checked.clear()
         self.notices.pending.clear()
         self.notices.clear_batch()
         self.responses.clear()
@@ -358,6 +378,7 @@ class PeerRPC:
         env = os.environ.copy()
         env.pop("COORDINATE_HOST_USAGE", None)
         env.pop("COORDINATE_ROLLOUT_USAGE", None)
+        env.pop("CODEX_TEAM_PARENT_TOOLS", None)
         if self.proxy:
             env["HTTP_PROXY"] = env["HTTPS_PROXY"] = self.proxy
             if os.name != "nt":
@@ -520,6 +541,12 @@ class PeerRPC:
                             if sample is not None:
                                 messages.put({"method": "rawResponse/completed", "params": sample})
                         continue
+                    if message.get("method") == _MCP_STARTUP and "id" not in message:
+                        if self.team_members and self.inherit_permissions:
+                            fields = _startup_fields(message.get("params"))
+                            if fields:
+                                messages.put({"method": _MCP_STARTUP, "params": fields})
+                        continue
                     if "id" in message or message.get("method") in {
                         "item/completed", "turn/completed", "serverRequest/resolved", "thread/readState/changed"
                     }:
@@ -589,7 +616,7 @@ class PeerRPC:
         self._send({"id": self.request_id, "method": method, "params": params}, deadline=deadline)
         return self.request_id
 
-    def _receive(self, deadline, operation="Codex RPC", *, poll=False, wake_at=None):
+    def _receive(self, deadline, operation="Codex RPC", *, poll=False, wake_at=None, startup_deferred=None):
         if self.stream_closed:
             raise PeerRPCError(f"{operation}: the Codex app-server closed its protocol stream")
         # A poll can wake after the deadline, before the next Queue.get.
@@ -620,6 +647,13 @@ class PeerRPC:
         if message is _END_OF_STREAM:
             self.stream_closed = True
             raise PeerRPCError(f"{operation}: the Codex app-server closed its protocol stream")
+        if startup_deferred is not None:
+            # A future reply and its successors must stay in FIFO order.
+            future = ("method" not in message and type(message.get("id")) is int
+                      and message["id"] > self.request_id)
+            if future or (startup_deferred and ("id" in message or message.get("method") != _MCP_STARTUP)):
+                startup_deferred.append(message)
+                return
         if self._usage_event(message):
             return
         method = message.get("method")
@@ -648,6 +682,9 @@ class PeerRPC:
                 self.responses[message["id"]] = message
             return
         params = message.get("params")
+        if method == _MCP_STARTUP:
+            self._observe_startup(params)
+            return
         if method == "thread/readState/changed":
             self._observe_member(params, deadline)
             return
@@ -886,6 +923,13 @@ class PeerRPC:
             params["config"] = {"model_reasoning_effort": profile["effort"]}
         elif self.model:
             params["model"] = self.model
+        if (self.team_members and getattr(self, "inherit_permissions", False) and self.host_mode is None
+                and getattr(self.host_permissions, "source", None) == "coordinator_turn"):
+            from peer_permissions import desktop_tool_config
+
+            delta = desktop_tool_config(self.host_permissions, self._request, self.cwd)
+            if delta:
+                params.setdefault("config", {}).update(delta)
         return params
 
     def _register_root(self, result, expected=None, profile=None, *, created=False):
@@ -1145,6 +1189,65 @@ class PeerRPC:
             if deferred:
                 self.messages.replay.extendleft(reversed(deferred))
 
+    def _observe_startup(self, params):
+        if self.team_members and self.inherit_permissions and (fields := _startup_fields(params)):
+            root = fields["threadId"]
+            key = (fields.get("environmentId"), fields["name"])
+            if root not in self._mcp_checked and fields["status"] == "starting":
+                self._mcp_starting.setdefault(root, set()).add(key)
+            elif root in self._mcp_starting:
+                self._mcp_starting[root].discard(key)
+
+    def _restore_startup_frames(self, frames):
+        if not frames:
+            return
+        if hasattr(self.messages, "replay"):
+            self.messages.replay.extendleft(reversed(frames))
+        else:
+            # A plain FIFO Queue has no replay buffer. Prepend under its lock
+            # so concurrent arrivals remain behind the original snapshot.
+            with self.messages.not_empty:
+                self.messages.queue.extendleft(reversed(frames))
+                self.messages.not_empty.notify_all()
+
+    def _wait_for_mcp(self, prompts, deadline):
+        if not (self.team_members and self.inherit_permissions):
+            return
+        roots = self.roots.intersection(prompts) - self._mcp_checked
+        if not roots:
+            return
+        now = time.monotonic()
+        until = now + min(12.0, (deadline - now) / 5)
+        deferred = []
+        try:
+            for _ in range(self.messages.qsize()):
+                try:
+                    message = self.messages.get_nowait()
+                except Empty:
+                    break
+                if (isinstance(message, dict) and "id" not in message
+                        and message.get("method") == _MCP_STARTUP):
+                    self._observe_startup(message.get("params"))
+                else:
+                    deferred.append(message)
+                    if message is _END_OF_STREAM:
+                        break
+        finally:
+            self._restore_startup_frames(deferred)
+
+        deferred = []
+        try:
+            # Keep the ordinary RPC deadline for approvals and stream errors.
+            while any(self._mcp_starting.get(root) for root in roots) and time.monotonic() < until:
+                self._receive(deadline, "MCP startup", poll=True, wake_at=until, startup_deferred=deferred)
+        finally:
+            self._restore_startup_frames(deferred)
+            for root in self._mcp_starting.keys() - self.roots:
+                self._mcp_starting.pop(root)
+        self._mcp_checked.update(roots)
+        for root in roots:
+            self._mcp_starting.pop(root, None)
+
     def _run_turns(self, prompts, deadline, output_schema):
         hard_deadline = deadline
         disposable = self._registered_test_batch(prompts)
@@ -1286,6 +1389,7 @@ class PeerRPC:
 
         launched = False
         try:
+            self._wait_for_mcp(prompts, deadline)
             for thread_id, prompt in prompts.items():
                 if thread_id not in self.roots:
                     raise PeerRPCError("Load each peer root before starting a turn")

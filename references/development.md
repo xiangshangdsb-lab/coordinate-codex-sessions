@@ -101,6 +101,31 @@ python -X utf8 $relay --run-dir $run
 
 上例回复 MCP 表单。用户输入使用 `{"answers":{"<问题ID>":{"answers":["实际答案"]}}}`，命令或文件批准使用请求提供的决定，例如 `{"decision":"decline"}`。权限请求的回复包含获准的 `permissions`，作用域可以用 `scope` 指定。请求和答复留在私有运行目录，在宿主收取、取消或连接关闭时清理。设备认证请求仍需要宿主提供的真实设备证明。
 
+## 桌面工具传递
+
+Codex Desktop 主聊天每次启动或恢复都重新读取当前工具目录。下面是函数式 JS 调用一次性 PowerShell 的示例，`planPath` 为主聊天已准备的 UTF-8 计划文件路径。按实际安装位置选入口。调查或恢复时保留筛选和临时环境，换用 `auto.py` 的调查命令或原运行的恢复命令。动态参数逐个用 `ps` 编码，在 PowerShell 内解码到变量再传参，避免路径中的直引号或弯引号改变命令。
+
+```js
+const names = ALL_TOOLS.map(item=>item.name).filter(name=>/^mcp__codex_app__[a-z0-9_]+$/.test(name)||name==='permissions__request_permissions')
+const ps = s => `[Uri]::UnescapeDataString('${encodeURIComponent(s).replace(/'/g,"%27")}')`
+text(await tools.exec_command({cmd: `
+$root = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+$entry = Join-Path $root 'skills/coordinate-codex-sessions/scripts/develop.py'
+$plan = ${ps(planPath)}
+$env:CODEX_TEAM_PARENT_TOOLS = ${ps(JSON.stringify(names))}
+$OutputEncoding = [Text.UTF8Encoding]::new($false)
+Get-Content -LiteralPath $plan -Raw -Encoding UTF8 | python -X utf8 $entry --workspace . --plan -
+exit $LASTEXITCODE`}))
+```
+
+只传实测名称，空数组不增加能力。看不到 `ALL_TOOLS` 时按原命令运行并报告无法观测。不要复用旧名单、静态编造、让用户填写或复制描述、配置和凭据。只在本次启动的子进程中设置，不写全局环境、配置或计划。协调器启动 App Server 前移除此变量。
+
+V1 正常继承时，桌面工具取主聊天实测名单与有效授权、已启用插件和服务器允许项的交集，扣除禁用项。权限请求工具仍受功能开关控制，保留原有审批。DSH 仍受发起方授权限制，隔离模式和 V2 不套用此传递方式。内置浏览器和绑定当前聊天画布的工具可能只对主聊天开放。组员看到工具名但调用受限时，把具体缺口传回上级，主聊天在授权内完成对应步骤。记录实际执行者，并把网页搜索、网页读取、交互式浏览器分别验收。
+
+权限和身份核验不能代替账号登录或 Hook 信任。新建和恢复均沿用当前项目和用户配置。技能不安装回调，不自动信任新脚本。参考 [Codex Hooks](https://developers.openai.com/codex/hooks/) 和[插件 MCP 策略](https://developers.openai.com/plugins/build/plugins)。
+
+各独立根首轮前只等明确回报 `starting` 的 MCP 服务，同批共享最多 12 秒，且不超过剩余时间的 20%。缺少回报、等待结束或仅发现名称都不能证明工具可用，按实际调用结果报告。
+
 ## 启动与恢复
 
 当开发任务涉及多个互不依赖的模块时，将它们分给各自的实现者。若几份文件必须由同一人修改，可以增加一位独立核对契约和边界条件的工作者，配置 `"role": "check", "files": []` 并写明具体核查任务。每位工作者还要复核计划中上一项的候选，首项负责复核末项。开工前同时判断每位工作者的两项职责，负责困难或重要复核的工作者应在启动时选相应档位。

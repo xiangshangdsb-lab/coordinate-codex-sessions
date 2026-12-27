@@ -13,14 +13,16 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "工具权限、递归核验与已读通知",
-     "新建、恢复和原生助手实际使用了联网搜索、MCP、Skills、GitHub 插件、终端及文件工具。"
-     "复查时沿父链继续核对新发现的后代。明确阻塞时保留其他提案，避免无效重派。"
-     "修复迟到的已读通知和 Windows 侧栏状态滞后。系统横幅或手机推送仍可能出现。"),
-    (V2, "派工前检查、权限核验与 Windows 收尾",
-     "DSH 在分配运行编号前检查常见的读写路径冲突。保留原权限、独立复核和实际测试退出码。"
-     "无界面账号实测完成三人派工、交叉批准、测试并返回最终答复。曾有一次附加调研因传输中断失败，后续独立只读项目的三条路线均通过互审。"
-     "补齐 Windows 侧栏助手，回退至 v2.2.32 时旧版会保留该脚本。"),
+    (V1, "桌面工具继承、分层 Hooks 与 Windows 收尾",
+     "受管组员在首轮统一等待正在启动的 MCP。Codex Desktop 主聊天按实际工具名传递可用桌面操作，保留禁用项与审批策略。"
+     "两层原生助手在新建和冷恢复中实测了联网搜索、页面读取、文件读写和多个 MCP。"
+     "交互式内置浏览器在独立宿主返回不可用，绑定画布工具未列出。"
+     "Windows 侧栏程序按系统路径加载模块，保持 30 秒上限。"),
+    (V2, "DSH 桌面单目标派工与首轮工具就绪",
+     "首轮等待宿主明确报告正在启动的 MCP，保留现有模型、审批和独立复核。"
+     "派工前检查项目指令文件，避免把 AGENTS.md 或 CLAUDE.md 当作变更或复核输入。"
+     "安装后在 DSH 桌面只发一条业务目标，首次派工即选出三位独立作者，三项交叉批准通过，7 项单测通过并返回最终答复。"
+     "桌面聊天和无界面入口的验收记录分开列出。"),
 ]
 
 
@@ -57,7 +59,7 @@ def packages():
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#工具权限与协作验收)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#多层工具与桌面验收)\n")
         yield tag, path, title, notes, digest
 
 

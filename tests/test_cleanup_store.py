@@ -34,6 +34,71 @@ def link_test_directory(target, link):
         link.symlink_to(target, target_is_directory=True)
 
 
+class IdleLeafProofTests(unittest.TestCase):
+    def test_host_must_agree_on_complete_idle_history(self):
+        from unittest.mock import call
+
+        tid, parent, first, middle, last, other = (str(uuid4()) for _ in range(6))
+        with TemporaryDirectory() as tmp, patch("peer_rpc.PeerRPC") as peer:
+            workspace = Path(tmp).resolve()
+            rpc = peer.return_value.__enter__.return_value
+            read = call._request("thread/read", {"threadId": tid, "includeTurns": True})
+            listing = call._request("thread/turns/list", {"threadId": tid, "limit": 100})
+
+            def completed(*ids):
+                return [{"id": value, "status": "completed"} for value in ids]
+
+            def check(valid=False, *, history=None, data=None, cursor=None, error=None, **fields):
+                thread = dict(id=tid, parentThreadId=parent, cwd=str(workspace), ephemeral=False,
+                              status={"type": "notLoaded"}, turns=completed(first, middle, last))
+                thread.update(fields)
+                if history is not None:
+                    thread["turns"] = history
+                page = {"data": completed(last, middle, first) if data is None else data,
+                        "nextCursor": cursor}
+                if error == "missing cursor":
+                    del page["nextCursor"]
+                if error == "missing data":
+                    del page["data"]
+                rpc.reset_mock()
+                rpc._request.side_effect = [
+                    RuntimeError("read failed") if error == "read" else {"thread": thread},
+                    RuntimeError("list failed") if error == "list" else page,
+                ]
+                with self.subTest(thread=thread, page=page, error=error):
+                    args = (workspace / "fake.exe", workspace, tid, parent, last)
+                    if valid:
+                        store._confirm_idle_leaf(*args)
+                        self.assertEqual(rpc.mock_calls, [read, listing])
+                    else:
+                        with self.assertRaises(store.Hold):
+                            store._confirm_idle_leaf(*args)
+                        self.assertIn(rpc.mock_calls, ([read], [read, listing]))
+
+            check(valid=True)
+            for error in ("read", "list", "missing data", "missing cursor"):
+                check(error=error)
+            check(cursor="more")
+            check(id=other)
+            check(parentThreadId=other)
+            check(cwd=str(workspace / "other"))
+            check(status={"type": "active"})
+            check(ephemeral=True)
+            check(history=[], data=[])
+            check(data=completed(last, middle))
+            check(history=completed(middle, last))
+            check(data=completed(last, first, middle))
+            check(data=completed(last, other, first))
+            check(history=completed(first, first, last), data=completed(last, first, first))
+            check(history=completed(first, middle, other), data=completed(other, middle, first))
+            for status in ("inProgress", "failed", "interrupted"):
+                bad = completed(first, middle, last)
+                bad[1]["status"] = status
+                check(history=bad)
+                check(data=bad[::-1])
+                check(history=bad, data=bad[::-1])
+
+
 class StoreRootTests(unittest.TestCase):
     def test_configured_archive_root_allows_only_the_root_junction(self):
         with TemporaryDirectory() as tmp:

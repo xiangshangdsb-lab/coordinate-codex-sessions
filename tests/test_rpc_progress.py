@@ -56,6 +56,122 @@ class RPCProgress(unittest.TestCase):
         self.rpc.host_permissions.parameters.return_value = {}
         self.rpc.host_permissions.verify_turn.side_effect = verify
 
+    def mcp_batch(self, *, starting=True):
+        self.rpc.inherit_permissions = True
+        prompts = dict.fromkeys(("one", "two"), "Inspect")
+        self.rpc.roots.update(prompts)
+        for root in prompts:
+            if starting:
+                self.rpc.messages.put({"method": "mcpServer/startupStatus/updated", "params": {
+                    "threadId": root, "name": "tools", "status": "starting"}})
+                self.rpc._receive(self.now + 1)
+        return prompts
+
+    def check_mcp_budget(self, remaining, wait, *, starting=True):
+        prompts = self.mcp_batch(starting=starting)
+        begin = self.now
+        sent = []
+
+        def send(message, *, deadline):
+            if message["method"] != "turn/start":
+                return
+            root = message["params"]["threadId"]
+            sent.append((root, self.now, deadline))
+            # Only acknowledge actual sends. Leave completion pending until the original deadline.
+            self.rpc.messages.put({"id": message["id"], "result": {"turn": {"id": root + "-turn"}}})
+
+        self.rpc._send.side_effect = send
+        self.rpc.deadline = begin + remaining
+        with self.assertRaisesRegex(PeerRPCError, "turn/completed: timed out"):
+            self.rpc.run_turns(prompts, timeout=120)
+        self.assertCountEqual([root for root, _, _ in sent], prompts)
+        self.assertAlmostEqual(self.now, begin + remaining, delta=0.01)
+        for root, when, deadline in sent:
+            self.assertAlmostEqual(deadline, begin + remaining, delta=0.01)
+            self.assertAlmostEqual(when, begin + wait, delta=0.01, msg=root)
+
+    def test_stalled_mcp_shares_twenty_percent_of_remaining_deadline(self):
+        self.check_mcp_budget(10, 2)
+
+    def test_stalled_mcp_shares_twelve_second_cap(self):
+        self.check_mcp_budget(90, 12)
+
+    def test_no_mcp_starting_sends_immediately(self):
+        self.check_mcp_budget(10, 0, starting=False)
+
+    def check_queued_startup(self, *, managed=True, ready=False):
+        rpc = self.rpc
+        rpc.inherit_permissions = managed
+        sent = []
+        begin = self.now
+
+        def status(state, root="root"):
+            return {"method": "mcpServer/startupStatus/updated", "params": {
+                "threadId": root, "name": "tools", "status": state}}
+
+        def send(message, *, deadline):
+            if message["method"] == "thread/start":
+                rpc.messages.put({"id": message["id"], "result": {"thread": {"id": "root"}}})
+                return
+            self.assertEqual(message["method"], "turn/start")
+            sent.append(self.now)
+            turn = {"id": f"turn-{len(sent)}"}
+            rpc.messages.put({"id": message["id"], "result": {"turn": turn}})
+            rpc.messages.put({"method": "turn/completed", "params": {
+                "threadId": "root", "turn": {**turn, "status": "completed", "items": [
+                    {"type": "agentMessage", "phase": "final_answer", "text": "done"}]}}})
+
+        rpc._send.side_effect = send
+        root = rpc._request("thread/start", {})["thread"]["id"]
+        rpc.roots.add(root)
+        observed = []
+        rpc._observe_member = lambda params, deadline: observed.append(params["threadId"])
+        for marker in ("before", "after"):
+            rpc.messages.put({"method": "thread/readState/changed", "params": {"threadId": marker}})
+            if marker == "before":
+                rpc.messages.put(status("starting"))
+        rpc.messages.put(status("ready", "other"))
+        self.assertFalse(rpc._mcp_starting)
+        self.assertEqual(rpc.messages.qsize(), 4)
+
+        receive = rpc.messages.get
+        due = begin + 0.25
+
+        def get_message(block=True, timeout=None):
+            nonlocal ready
+            if ready and block and timeout and rpc.messages.empty() and self.now + timeout >= due:
+                self.now = max(self.now, due)
+                rpc.messages.put(status("ready"))
+                ready = False
+            return receive(block, timeout)
+
+        rpc.messages.get = get_message
+        expected = due if ready else begin + (2 if managed else 0)
+        self.assertEqual(rpc.run_turns({root: "Inspect"}, timeout=10), {root: "done"})
+        self.assertEqual(observed, ["before", "after"])
+        rpc.messages.put(status("starting"))
+        again = self.now
+        self.assertEqual(rpc.run_turns({root: "Review"}, timeout=10), {root: "done"})
+        self.assertEqual(len(sent), 2)
+        self.assertAlmostEqual(sent[1], again, delta=0.01)
+        self.assertAlmostEqual(sent[0], expected, delta=0.01)
+
+    def test_queued_starting_waits_for_own_ready_before_first_send(self):
+        self.check_queued_startup(ready=True)
+
+    def test_queued_starting_spends_budget_only_on_first_turn(self):
+        self.check_queued_startup()
+
+    def test_isolated_turn_skips_queued_starting(self):
+        self.check_queued_startup(managed=False)
+
+    def test_disconnect_during_mcp_wait_prevents_dispatch(self):
+        prompts = self.mcp_batch()
+        self.rpc.messages.put(_END_OF_STREAM)
+        with self.assertRaisesRegex(PeerRPCError, "closed its protocol stream"):
+            self.rpc.run_turns(prompts, timeout=10)
+        self.rpc._send.assert_not_called()
+
     def test_deadline_between_permission_poll_and_receive_retains_batch_evidence(self):
         self.verify_with(lambda path, root, turn: root == "ready")
         for root in ("ready", "unverified", "busy"):

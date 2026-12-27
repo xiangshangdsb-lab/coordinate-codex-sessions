@@ -32,7 +32,7 @@ class DesktopRecents(unittest.TestCase):
         self.refresh = self.stack.enter_context(patch.object(launcher, "_refresh_sidebar", create=True))
         self.refresh.return_value = {"refreshed": True, "remaining": []}
 
-    def start(self, *, tagged=True, pinned=False, prepare=None):
+    def start(self, *, tagged=True, pinned=False, prepare=None, second_pinned=False):
         c = self.case
 
         def launch(command, workspace, env):
@@ -45,6 +45,14 @@ class DesktopRecents(unittest.TestCase):
                 with patch.object(rpc, "_request", side_effect=[receipt, {}]) as send:
                     self.assertEqual(rpc.start_root(title="Title test"), c.root)
                     self.requested = send.call_args.args[1]["name"]
+                if second_pinned:
+                    other = c.add_thread()
+                    prefix = launcher.record_created(workspace, other)
+                    title = prefix + "separate test"
+                    c.set_titles(other, title, title)
+                    with fixtures.database(c.state) as db:
+                        db.execute("UPDATE threads SET is_pinned=1 WHERE id=?", (other,))
+                    (c.home / "thread-writer-locks" / f"{other}.lock").touch()
             with fixtures.database(c.state) as db:
                 db.execute("UPDATE threads SET name=?, is_pinned=? WHERE id=?", (self.title, pinned, c.root))
             with fixtures.database(c.catalog) as db:
@@ -327,6 +335,135 @@ class DesktopRecents(unittest.TestCase):
         self.assertTrue(c.paths[c.root].is_file())
         c.cli.assert_not_called()
         self.sidebar.assert_not_called()
+
+    def _idle_leaf(self, scenario):
+        c = self.case
+        elapsed = 0.0
+        events = []
+
+        def prepare():
+            c.child = c.add_thread(parent=c.root)
+            c.link(c.child)
+            c.lock = c.home / "thread-writer-locks" / f"{c.child}.lock"
+            c.lock.touch()
+            self.original = c.paths[c.child]
+            self.archive = c.home / "archived_sessions" / self.original.name
+            self.before = {key: path.read_bytes() for key, path in c.paths.items()}
+
+        def advance(seconds):
+            nonlocal elapsed
+            self.assertGreater(seconds, 0)
+            elapsed += seconds
+            self.assertLessEqual(elapsed, 18)
+            self.assertEqual(c.lock.read_bytes(), b"")
+            if elapsed == 18 and scenario == "replacement":
+                # The old inode is still held under a different name.
+                c.lock.rename(c.lock.with_suffix(".old"))
+                c.lock.touch()
+
+        def confirm(executable, workspace, thread_id, parent, turn_id):
+            events.append(("confirm", elapsed, Path(executable), Path(workspace), thread_id, parent, turn_id,
+                           c.lock.read_bytes()))
+            if scenario == "pin":
+                with fixtures.database(c.state) as db:
+                    db.execute("UPDATE threads SET is_pinned=1 WHERE id=?", (c.child,))
+            elif scenario == "child":
+                child = c.add_thread(parent=c.child)
+                c.link(child, parent=c.child)
+                self.before[child] = c.paths[child].read_bytes()
+            elif scenario == "owner":
+                c.owners.return_value = {"status": "owner_reported", "pids": [1234]}
+            elif scenario == "linked":
+                os.link(c.lock, c.lock.with_suffix(".alias"))
+            elif scenario == "changed":
+                c.lock.rename(c.lock.with_suffix(".before"))
+                c.lock.touch()
+
+        def cli(args, **kwargs):
+            events.append(tuple(args[1:]))
+            if args[1:] != ["archive", c.child]:
+                return c.remove_leaf(args, **kwargs)
+            self.assertEqual(c.lock.read_bytes(), b"")
+            if scenario != "no_move":
+                self.original.rename(self.archive)
+                c.paths[c.child] = self.archive
+                with fixtures.database(c.state) as db:
+                    db.execute("UPDATE threads SET rollout_path=? WHERE id=?", (str(self.archive), c.child))
+            c.lock.unlink()
+            return fixtures.subprocess.CompletedProcess(args, int(scenario == "error"), stdout=b"", stderr=b"")
+
+        c.cli.side_effect = cli
+        self.stack.enter_context(patch.object(fixtures.store, "_windows_leaf_recovery", create=True, return_value=True))
+        self.stack.enter_context(patch.object(fixtures.store, "_confirm_idle_leaf", create=True, side_effect=confirm))
+        self.stack.enter_context(patch.multiple(fixtures.store.time, monotonic=lambda: elapsed, sleep=advance))
+        code, result = self.start(prepare=prepare, second_pinned=scenario == "other")
+        turn = json.loads(self.before[c.child].splitlines()[-1])["payload"]["turn_id"]
+        expected = [("confirm", 18.0, Path(os.environ["COORDINATE_CODEX_BIN"]), c.workspace,
+                     c.child, c.root, turn, b"")]
+        if scenario in ("success", "error", "no_move"):
+            expected.append(("archive", c.child))
+        if scenario in ("replacement", "other"):
+            expected = []
+        self.assertEqual(elapsed, 18.0)
+        self.assertEqual(events[:1], expected[:1], result)
+        if scenario == "success":
+            expected.extend([("delete", "--force", c.child), ("delete", "--force", c.root)])
+            self.assertEqual((code, result["cleanup"]["status"]), (0, "complete"), result)
+            self.assertEqual(events, expected)
+            for _ in range(2):
+                code, result = self.invoke("finish")
+                self.assertEqual((code, result["cleanup"]["status"]), (0, "complete"), result)
+            for path in (self.original, self.archive, c.paths[c.root], c.lock):
+                self.assertFalse(path.exists())
+            self.assertEqual(c.rows(), {("local", c.sibling, str(c.workspace), "same title")})
+            remaining = {c.sibling}
+        else:
+            self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"), result)
+            if scenario in ("no_move", "error"):
+                for _ in range(2):
+                    code, result = self.invoke("finish")
+                    self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"), result)
+            self.sidebar.assert_not_called()
+            self.assertEqual(c.lock.exists(), scenario in ("pin", "child", "owner", "replacement", "changed", "linked", "other"))
+            remaining = set(self.before)
+            self.assertEqual({row[1] for row in c.rows()}, remaining)
+        self.assertEqual(events, expected)
+        c.command.assert_called_once()
+        with fixtures.database(c.state) as db:
+            self.assertEqual(dict(db.execute("SELECT id, rollout_path FROM threads")),
+                             {key: str(c.paths[key]) for key in remaining})
+        for key in remaining:
+            self.assertEqual(c.paths[key].read_bytes(), self.before[key])
+
+    def test_idle_leaf_archive_then_delete_once(self):
+        self._idle_leaf("success")
+
+    def test_idle_leaf_swapped_while_waiting_blocks_archive(self):
+        self._idle_leaf("replacement")
+
+    def test_idle_leaf_with_second_pinned_tree_retains_both(self):
+        self._idle_leaf("other")
+
+    def test_idle_leaf_new_hardlink_blocks_archive(self):
+        self._idle_leaf("linked")
+
+    def test_idle_leaf_swapped_during_host_read_blocks_archive(self):
+        self._idle_leaf("changed")
+
+    def test_idle_leaf_new_pin_blocks_archive(self):
+        self._idle_leaf("pin")
+
+    def test_idle_leaf_new_descendant_blocks_archive(self):
+        self._idle_leaf("child")
+
+    def test_idle_leaf_new_owner_blocks_archive(self):
+        self._idle_leaf("owner")
+
+    def test_idle_leaf_failed_archive_blocks_delete_even_after_move(self):
+        self._idle_leaf("error")
+
+    def test_idle_leaf_archive_without_move_blocks_delete(self):
+        self._idle_leaf("no_move")
 
     def _late_release(self, *, pinned=False, retained=False):
         c = self.case
