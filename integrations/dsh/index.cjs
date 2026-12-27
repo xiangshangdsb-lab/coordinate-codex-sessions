@@ -28,6 +28,7 @@ const parameters = {
       description: "Optional per-peer settings for a research wave, in peer order." },
     tasks: {
       type: "array", minItems: 2, maxItems: 8,
+      description: "Prefer separate authors for independently testable changes with stable interfaces, even with a shared README or tests. Follow AGENTS.md and CLAUDE.md and relay relevant constraints in goals. Both are protected and excluded from files and read_files.",
       items: {
         type: "object", additionalProperties: false, required: ["id", "goal", "files"],
         properties: {
@@ -65,6 +66,9 @@ function checkEditScope(tasks) {
     if (!Array.isArray(list) || list.length > 32 ||
         list.some(x => typeof x !== "string" || !x || x.length > 2048))
       throw new Error("Use up to 32 relative paths per files or read_files list.");
+    if (list.some(file => /(?:^|[\\/])(?:AGENTS|CLAUDE)\.md(?:[\\/]|$)/i.test(file)))
+      throw new Error("Protected project instructions AGENTS.md and CLAUDE.md cannot be listed in files or read_files. " +
+        "Follow them and pass relevant constraints in task goals.");
     return list.map(file => file.toLowerCase());
   };
   for (const task of tasks) {

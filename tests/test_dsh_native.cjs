@@ -184,6 +184,45 @@ test("DSH can parse large applied receipts after the host's 8 KiB UTF-8 boundary
   assert.deepEqual(JSON.parse(renderOne(approval)), approval);
 });
 
+test("edit scopes reject protected instructions before allocating a run", async t => {
+  const prior = process.env.COORDINATE_RUNS_ROOT;
+  const plan = (files, read_files) => ({ mode: "edit", goal: "Update guide", tasks: [
+    { id: "guide", goal: "Update examples", files, read_files },
+    { id: "audit", goal: "Verify examples", role: "check", files: [] },
+  ] });
+  const run = async verify => {
+    const runs = await fs.mkdtemp(path.join(os.tmpdir(), "dsh-instructions-"));
+    process.env.COORDINATE_RUNS_ROOT = runs;
+    try {
+      const call = registered("workspace-write", __dirname, { python: path.join(runs, "missing") });
+      await verify(call, runs);
+    } finally {
+      if (prior === undefined) delete process.env.COORDINATE_RUNS_ROOT;
+      else process.env.COORDINATE_RUNS_ROOT = prior;
+      await fs.rm(runs, { recursive: true, force: true });
+    }
+  };
+  for (const field of ["read_files", "files"]) {
+    for (const file of ["AGENTS.md", "CLAUDE.md", "docs/AgEnTs.MD", "src/docs/claude.md"]) {
+      await t.test(field + " rejects " + file, () => run(async (call, runs) => {
+        const request = plan(["guide.md"], ["rules.md"]);
+        request.tasks[0][field].push(file);
+        await assert.rejects(call(request), /instruction|protected/i);
+        assert.deepEqual(await fs.readdir(runs), []);
+      }));
+    }
+  }
+  await t.test("similar names reach launch with one author and one checker", () =>
+    run(async (call, runs) => {
+      const result = await call(plan(["docs/AGENTS.md.txt", "myCLAUDE.md"],
+        ["docs/CLAUDE.md.example", "myAGENTS.md"]));
+      assert.equal(result.status, "failed");
+      assert.match(result.message, /ENOENT/);
+      assert.ok(result.run_id);
+      assert.equal((await fs.readdir(runs)).length, 1);
+    }));
+});
+
 test("a conflicting read scope can be corrected without leaving a failed worker run", async () => {
   const runs = await fs.mkdtemp(path.join(os.tmpdir(), "dsh-scope-"));
   const prior = process.env.COORDINATE_RUNS_ROOT;
