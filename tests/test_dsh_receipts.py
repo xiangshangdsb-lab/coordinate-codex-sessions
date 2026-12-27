@@ -218,7 +218,7 @@ class ReceiptTests(unittest.TestCase):
         self.assertEqual(result["result_file"], str(result_path))
         self.assertEqual(result["report_file"], str(report_path))
 
-    def check_observation(self, tool, command, output, *, all_checks=False):
+    def check_observation(self, tool, command, output, *, all_checks=False, truncated=None):
         def shell(call):
             return {"type": "tool_call", "tool": tool, "callId": call, "input": {"command": command}}
         def response(call, value):
@@ -228,11 +228,26 @@ class ReceiptTests(unittest.TestCase):
                   response("work", json.dumps(self.receipt)), shell("after"),
                   response("wrong", "DSH_CHECK_EXIT=0"), response("after", output),
                   {"type": "final", "text": "DSH_CHECK_EXIT=0"}]
+        for event in events:
+            if event.get("callId") == "after" and event["type"] == truncated:
+                event["truncated"] = True
         observation = {"tool_calls": {}}
         verifier = Path(__file__).resolve().parents[1] / "scripts/dsh_check.py"
         dsh_headless.collect(io.BytesIO(b"startup log\n" + b"\n".join(json.dumps(e).encode() for e in events)),
                              observation, verifier=verifier, project=self.project)
         return observation if all_checks else observation["project_checks"]
+
+    def test_truncated_test_event_cannot_certify_a_visible_success_prefix(self):
+        verifier = Path(__file__).resolve().parents[1] / "scripts/dsh_check.py"
+        command = f"python -X utf8 '{verifier}' -- python check.py"
+        receipt = "DSH_CHECK_RECEIPT=" + json.dumps({
+            "verification": "process_exit", "exit": 0, "workspace": str(self.project),
+            "argv": ["python", "check.py"]})
+        for kind in ("tool_call", "tool_result"):
+            with self.subTest(kind=kind):
+                observation = self.check_observation("pwsh", command, receipt, all_checks=True, truncated=kind)
+                self.assertEqual(observation["project_checks"], [])
+                self.assertTrue(observation["unverified_checks"][0]["reason"])
 
     def test_pipeline_shell_status_cannot_count_as_passed_process(self):
         command = 'python failing.py | tee test.log\nrc=$?\nprintf "DSH_CHECK_EXIT=%s\\n" "$rc"\nexit "$rc"'

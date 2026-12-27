@@ -143,6 +143,47 @@ test("the owning DSH chat can retrieve and answer a pending server request", asy
   }
 });
 
+test("DSH can parse large applied receipts after the host's 8 KiB UTF-8 boundary", () => {
+  let render;
+  plugin.apply({ tools: { register: tool => { render = tool.output.render; } } }, {});
+  const renderOne = value => render({}, value)[0].text;
+  const base = {
+    status: "applied", mode: "edit", run_id: "b179c0de-1001-4a21-9234-010203040506",
+    result_file: "D:/项目/work/result.json", workspace: "D:/项目",
+    workers: [], evidence: {}, changed_files: [], verification: "Run project tests."
+  };
+  assert.equal(renderOne(base), JSON.stringify(base));
+  for (const count of [3, 8]) {
+    const original = structuredClone(base);
+    for (let i = 0; i < count; i++) {
+      const task = "owner" + i;
+      original.workers.push({task, thread_id: String(i), reviewer_thread_id: String((i + 1) % count)});
+      original.evidence[task] = {
+        approved: true, round: 1, summary: "核对".repeat(280), review: "验收".repeat(280),
+        author_thread_id: String(i), reviewer_thread_id: String((i + 1) % count)
+      };
+      original.changed_files.push({path: "目录/".repeat(count === 8 ? 300 : 1) + i + ".py"});
+    }
+    const frozen = JSON.stringify(original);
+    assert.ok(Buffer.byteLength(frozen) > 8192);
+    const text = renderOne(original);
+    const bytes = Buffer.from(text, "utf8");
+    assert.ok(bytes.length <= 8192, bytes.length);
+    const view = JSON.parse(bytes.subarray(0, 8192).toString("utf8"));
+    for (const field of ["status", "run_id", "mode", "result_file", "verification"])
+      assert.equal(view[field], original[field]);
+    assert.equal(view.changed_file_count, count);
+    assert.deepEqual(view.workers, original.workers);
+    assert.ok(view.truncated_fields.includes("evidence"));
+    assert.equal(view.truncated_fields.includes("changed_files"), count === 8);
+    for (const task of Object.keys(original.evidence))
+      assert.equal(view.evidence[task].approved, true);
+    assert.equal(JSON.stringify(original), frozen);
+  }
+  const approval = {status: "running", requests: [{question: "批准".repeat(5000)}]};
+  assert.deepEqual(JSON.parse(renderOne(approval)), approval);
+});
+
 test("a conflicting read scope can be corrected without leaving a failed worker run", async () => {
   const runs = await fs.mkdtemp(path.join(os.tmpdir(), "dsh-scope-"));
   const prior = process.env.COORDINATE_RUNS_ROOT;
