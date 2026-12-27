@@ -22,6 +22,29 @@ class DesktopProtocol(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             test_cleanup._sidebar({str(uuid4()): "ordinary chat"})
 
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell module loading")
+    def test_sidebar_without_module_autoloading(self):
+        shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        command = (
+            "$ErrorActionPreference = 'Stop'; $PSModuleAutoLoadingPreference = 'None'; "
+            "& $env:CT_SIDEBAR_SCRIPT -RecentsScope; exit $LASTEXITCODE"
+        )
+
+        def run_helper(titles):
+            return subprocess.run(
+                [str(shell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
+                 "-Command", command],
+                env=dict(os.environ, CT_SIDEBAR_SCRIPT=str(test_cleanup.SIDEBAR_SCRIPT)),
+                input=json.dumps(titles).encode("ascii"), capture_output=True,
+                creationflags=subprocess.CREATE_NO_WINDOW, timeout=30,
+            )
+
+        empty = run_helper({})
+        self.assertEqual(empty.returncode, 0, (empty.stdout, empty.stderr))
+        self.assertEqual(json.loads(empty.stdout), {"removed": [], "remaining": []})
+        invalid = run_helper({str(uuid4()): "ordinary chat"})
+        self.assertNotEqual(invalid.returncode, 0, (invalid.stdout, invalid.stderr))
+
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell provider")
     def test_offline_sidebar_lists_and_identity(self):
         tests = Path(__file__).resolve().parent

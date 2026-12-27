@@ -60,11 +60,13 @@ def _sidebar_process(titles, *options):
     if not 0 < ctypes.windll.kernel32.GetSystemDirectoryW(system, len(system)) < len(system):
         raise OSError("Windows system directory unavailable")
     powershell = Path(system.value) / "WindowsPowerShell/v1.0/powershell.exe"
+    env = os.environ.copy()
+    env["PSMODULEPATH"] = str(powershell.parent / "Modules")
     process = subprocess.run(
         [str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
          "-File", str(SIDEBAR_SCRIPT), "-RecentsScope", *options],
         input=json.dumps(titles, ensure_ascii=True).encode("ascii"), capture_output=True, check=True,
-        creationflags=subprocess.CREATE_NO_WINDOW, timeout=30,
+        creationflags=subprocess.CREATE_NO_WINDOW, timeout=30, env=env,
     )
     return json.loads(process.stdout, object_pairs_hook=_unique_fields)
 

@@ -644,7 +644,7 @@ def _repair_catalog(path, home, workspace, thread_id, proof, result, check_absen
 
 def _verify(state, home, workspace, thread_id, tree, started, ended, result, intent, *,
             desktop_catalog, record_flag, guard, allow_unused=False, repair=False, allow_marker_wait=False, expected_row=None, recovering=False,
-            sidebar_targets=()):
+            sidebar_targets=(), expected_marker=None, marker_history=None):
     if result.pop('existing_lock_markers', None):
         result.pop('lock_owners', None)
     proof = tree[thread_id]
@@ -757,10 +757,17 @@ def _verify(state, home, workspace, thread_id, tree, started, ended, result, int
                 _repair_catalog(path, home, workspace, thread_id, proof, result, check_absent, guard, sidebar_targets)
         return None
     _check_pins(home, thread_id, row, catalog_row, guard)
-    existing = [p for p in resources if _file(p) is not None]
+    observed = {p: info for p in resources if (info := _file(p)) is not None}
+    existing = list(observed)
     if [p for p in existing if p in paths] != [_absolute(row['rollout_path'])]:
         raise Hold('verified rollout moved or disappeared during live inspection')
     markers = [p for p in existing if p in locks]
+    if marker_history is not None and markers:
+        # Bind the first observation before the owner probe or any wait. A
+        # replacement permanently disqualifies recovery during this finish.
+        identity = _marker_identity(observed[locks[0]]) if markers == locks[:1] else None
+        if marker_history.setdefault(thread_id, identity) != identity:
+            marker_history[thread_id] = None
     owners = _owners(existing)
     if markers:
         result['existing_lock_markers'] = list(map(str, markers))
@@ -770,6 +777,10 @@ def _verify(state, home, workspace, thread_id, tree, started, ended, result, int
     if owners['status'] != 'no_owner_reported' and not (
             os.name != 'nt' and owners['status'] == 'unsupported_platform'):
         raise Hold('could not verify Windows lock owners for this target')
+    if expected_marker is not None:
+        if markers != [expected_marker] or owners != {'status': 'no_owner_reported', 'pids': []}:
+            raise Hold('unverified native leaf writer marker')
+        return row
     if markers:
         if allow_marker_wait:
             raise LingeringWriterMarker(f'writer lock marker remains for {thread_id}')
@@ -827,6 +838,44 @@ def _confirm_unused(executable, workspace, thread_id, title):
     except Exception as error:
         raise Hold(f'cannot confirm unused Desktop root: {error}') from error
     raise Hold('host does not confirm an unused Desktop root')
+
+
+def _windows_leaf_recovery():
+    return os.name == 'nt'
+
+
+def _confirm_idle_leaf(executable, workspace, thread_id, parent, turn_id):
+    def completed(turns):
+        if not isinstance(turns, list) or not turns or len(turns) > 100:
+            raise Hold('missing or oversized turn history')
+        ids = [_uuid(turn['id']) for turn in turns if turn['status'] == 'completed']
+        if len(set(ids)) != len(turns):
+            raise Hold('incomplete or duplicate turns')
+        return ids
+
+    try:
+        from peer_rpc import PeerRPC
+
+        with PeerRPC(workspace, codex=executable, team_members=True, inherit_permissions=True,
+                     register_v1_roots=False, deadline=time.monotonic() + 15) as rpc:
+            thread = rpc._request('thread/read', {'threadId': thread_id, 'includeTurns': True})['thread']
+            page = rpc._request('thread/turns/list', {'threadId': thread_id, 'limit': 100})
+        history = completed(thread['turns'])
+        if (thread['id'] == thread_id and thread['parentThreadId'] == parent
+                and _absolute(thread['cwd']) == workspace and thread['ephemeral'] is False
+                and thread['status']['type'] == 'notLoaded' and history[-1] == turn_id
+                and page['nextCursor'] is None and completed(page['data']) == history[::-1]):
+            return
+    except Exception as error:
+        raise Hold(f'cannot confirm idle native leaf: {error}') from error
+    raise Hold('host does not confirm the sealed native leaf history')
+
+
+def _marker_identity(info):
+    if (info is None or info.st_size or info.st_nlink != 1 or not info.st_ino
+            or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        return None
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns
 
 
 def _delete_cli(workspace, env):
@@ -1080,8 +1129,9 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                            allow_unused=allow_unused and thread_id in roots, **options)
 
         deferred = {}
+        marker_history = {}
 
-        def preflight(root, tree, *, initial=False):
+        def preflight(root, tree, *, initial=False, candidate=None):
             thread_id = root
             while True:
                 try:
@@ -1090,7 +1140,8 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                     marker = None
                     for thread_id in tree:
                         try:
-                            verify(tree, thread_id, allow_marker_wait=True, recovering=not fresh)
+                            verify(tree, thread_id, allow_marker_wait=True, recovering=not fresh,
+                                   marker_history=marker_history if allow_unused else None)
                         except LingeringWriterMarker as error:
                             # Check for other blockers before spending the shared wait budget.
                             marker = marker or (thread_id, error)
@@ -1099,6 +1150,10 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                     if wait_for_marker():
                         continue
                     thread_id, error = marker
+                    if candidate == thread_id:
+                        archive_leaf(root, tree, candidate)
+                        candidate = None
+                        continue
                     if initial and desktop and not cli_only:
                         deferred[root] = tree
                     raise error
@@ -1107,6 +1162,71 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                     if thread_id != root:
                         results[root]['reason'] = f'whole-tree preflight failed at {thread_id}'
                     return False
+
+        def archive_leaf(root, tree, leaf):
+            proof = tree[leaf]
+            terminal = proof['evidence']['terminal']
+            original = Path(proof['paths'][0])
+            archive = (home / 'archived_sessions').resolve() / original.name
+            marker = home / 'thread-writer-locks' / f'{leaf}.lock'
+            if (not _tagged(root, tree[root].get('title')) or leaf == root or proof['parent'] not in tree
+                    or any(item['parent'] == leaf for item in tree.values())
+                    or terminal['event'] != 'task_complete' or 'archive_attempted' in proof
+                    or (home / 'sessions').resolve() not in original.parents or archive == original
+                    or results[leaf]['existing_lock_markers'] != [str(marker)]):
+                raise Hold('not a unique live native leaf under a tagged test root')
+            identity = marker_history.get(leaf)
+            if identity is None or _marker_identity(_file(marker)) != identity:
+                raise Hold('writer marker changed or was invalid during the wait')
+            env = dict(os.environ, CODEX_HOME=str(home))
+            executable = _delete_cli(workspace, env)
+
+            def inspect():
+                if _absolute(os.environ.get('CODEX_HOME') or Path.home() / '.codex') != home:
+                    raise Hold('peer home differs from the bound Desktop home')
+                rows = {}
+                for node in sorted(tree, key=lambda node: node == leaf):
+                    row = verify(tree, node, expected_marker=marker if node == leaf else None)
+                    if row is None:
+                        raise Hold('archive requires the complete live tree')
+                    rows[node] = row
+                if (_absolute(rows[leaf]['rollout_path']) != original
+                        or rows[leaf].get('archived', 0) != 0 or rows[leaf].get('archived_at') is not None):
+                    raise Hold('leaf is already archived')
+                return rows
+
+            rows = inspect()
+            _confirm_idle_leaf(executable, workspace, leaf, proof['parent'], terminal['turn_id'])
+            if inspect() != rows or _marker_identity(_file(marker)) != identity:
+                raise Hold('tree or marker changed during host verification')
+            # The caller holds the finish lock. An interrupted dispatch stays pending on retry.
+            record_flag(proof, 'archive_attempted')
+            if inspect() != rows:
+                raise Hold('state changed while checkpointing archive')
+            with _read_db(desktop_catalog()) as catalog:
+                for node, row in rows.items():
+                    _check_pins(home, node, row, _catalog_row(catalog, node, workspace, tree[node]), guard)
+            with _read_db(state) as db:
+                for node, row in rows.items():
+                    if _row(db, node) != row:
+                        raise Hold('state changed before archive')
+                    _check_edges(db, node, tree, True)
+            if _marker_identity(_file(marker)) != identity:
+                raise Hold('writer marker changed before archive')
+            try:
+                process = subprocess.run([str(executable), 'archive', leaf], cwd=executable.parent,
+                                         env=env, shell=False, timeout=30, stdin=subprocess.DEVNULL,
+                                         capture_output=True)
+            except subprocess.SubprocessError as error:
+                raise Hold(f'archive failed: {error}') from error
+            results[leaf]['archive_exit_code'] = process.returncode
+            if process.returncode != 0:
+                raise Hold('CLI archive failed')
+            for node in tree:
+                row = verify(tree, node)
+                if row is None or (node == leaf and _absolute(row['rollout_path']) != archive):
+                    raise Hold('archive did not preserve the tree and move the sealed rollout')
+            record_flag(proof, 'archive_verified')
 
         ready = {}
         previous = saved.get('last_result', {}).get('results', {})
@@ -1135,6 +1255,9 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                 thread_id, reason = saved['errors'][root][:2]
                 results[root]['reason'] = f'ownership snapshot incomplete at {thread_id}'
                 results.setdefault(thread_id, {'status': 'pending'})['reason'] = reason
+                continue
+            if any(p.get('archive_attempted') and not p.get('archive_verified') for p in tree.values()):
+                results[root]['reason'] = 'prior archive attempt lacks verified completion'
                 continue
             if preflight(root, tree, initial=True):
                 ready[root] = tree
@@ -1174,15 +1297,22 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
         # A writer can release its own marker while another root is deleted.
         # Reconsider only marker-only preflight holds, once, without a new wait
         # budget. A failed deletion, an owner or a pin is never a retry trigger.
-        if any(row.get('cli_exit_code') == 0 and row['status'] == 'complete' for row in results.values()):
-            for root, tree in deferred.items():
-                for node in tree:
-                    results[node].pop('reason', None)
-                if preflight(root, tree):
-                    ready[root] = tree
-                    saved['preflight'].update({node: deepcopy(results[node]) for node in tree})
-                    _save(store, saved)
-                    delete_tree(root, tree)
+        released = any(row.get('cli_exit_code') == 0 and row['status'] == 'complete'
+                       for row in results.values())
+        for root, tree in deferred.items():
+            marked = [node for node in tree if results[node].get('existing_lock_markers')]
+            recover = (allow_unused and _windows_leaf_recovery() and len(marker_history) == 1
+                       and all(row['status'] == 'complete' for node, row in results.items() if node not in tree)
+                       and len(marked) == 1 and marked[0] != root)
+            if not released and not recover:
+                continue
+            for node in tree:
+                results[node].pop('reason', None)
+            if preflight(root, tree, candidate=marked[0] if recover else None):
+                ready[root] = tree
+                saved['preflight'].update({node: deepcopy(results[node]) for node in tree})
+                _save(store, saved)
+                delete_tree(root, tree)
 
         # A rescan can race even the first confirmation checkpoint. Never
         # launch another deletion during this last projection check.
