@@ -1079,7 +1079,9 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                            intent, desktop_catalog=desktop_catalog, record_flag=record_flag, guard=guard,
                            allow_unused=allow_unused and thread_id in roots, **options)
 
-        def preflight(root, tree):
+        deferred = {}
+
+        def preflight(root, tree, *, initial=False):
             thread_id = root
             while True:
                 try:
@@ -1097,6 +1099,8 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                     if wait_for_marker():
                         continue
                     thread_id, error = marker
+                    if initial and desktop and not cli_only:
+                        deferred[root] = tree
                     raise error
                 except CHECK_ERRORS as error:
                     results[thread_id].update(status='pending', reason=str(error))
@@ -1132,13 +1136,14 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                 results[root]['reason'] = f'ownership snapshot incomplete at {thread_id}'
                 results.setdefault(thread_id, {'status': 'pending'})['reason'] = reason
                 continue
-            if preflight(root, tree):
+            if preflight(root, tree, initial=True):
                 ready[root] = tree
 
         # Commit the scoped Desktop checks before the first external deletion.
         saved['preflight'] = deepcopy(results)
         _save(store, saved)
-        for root, tree in ready.items():
+
+        def delete_tree(root, tree):
             remaining = list(tree)
             while remaining:
                 thread_id = remaining[-1]
@@ -1162,6 +1167,22 @@ def clean_registered(home: Path, workspace: Path, roots: list[str], started: flo
                 except CHECK_ERRORS as error:
                     result.setdefault('reason', str(error))
                 remaining.pop()
+
+        for root, tree in ready.items():
+            delete_tree(root, tree)
+
+        # A writer can release its own marker while another root is deleted.
+        # Reconsider only marker-only preflight holds, once, without a new wait
+        # budget. A failed deletion, an owner or a pin is never a retry trigger.
+        if any(row.get('cli_exit_code') == 0 and row['status'] == 'complete' for row in results.values()):
+            for root, tree in deferred.items():
+                for node in tree:
+                    results[node].pop('reason', None)
+                if preflight(root, tree):
+                    ready[root] = tree
+                    saved['preflight'].update({node: deepcopy(results[node]) for node in tree})
+                    _save(store, saved)
+                    delete_tree(root, tree)
 
         # A rescan can race even the first confirmation checkpoint. Never
         # launch another deletion during this last projection check.

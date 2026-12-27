@@ -342,6 +342,54 @@ function Assert-NotCollapsed($element, $allowLeaf = $false) {
 
 # Desktop also exposes navigation buttons and project folders as lists.
 # Recognize their concrete controls only after checking every ancestor.
+function Test-DirectChildren($parent, $expected, $allowDecoration = $false) {
+    $raw = $walker.GetFirstChild($parent)
+    if ($allowDecoration -and $raw -and !$raw.Current.IsControlElement) {
+        $info = $raw.Current
+        if ($info.ControlType -ne [ControlType]::Group -or !$info.IsEnabled -or $info.Name -or
+            $info.AutomationId -or $info.LabeledBy -or $walker.GetFirstChild($raw) -or
+            $info.ClassName -cnotmatch '(?:^|\s)pointer-events-none(?:\s|$)' -or
+            $info.ClassName -cnotmatch '(?:^|\s)absolute(?:\s|$)') { return $false }
+        $raw = $walker.GetNextSibling($raw)
+    }
+    foreach ($child in $expected) {
+        if (!$raw -or ![Automation]::Compare($raw, $child)) { return $false }
+        $raw = $walker.GetNextSibling($raw)
+    }
+    return !$raw
+}
+
+function Test-ProjectedFolder($item, $groups, $cwd, $nearest) {
+    if (!$nearest -or $nearest.folder -or $nearest.header.Current.Name -cnotin 'Projects', (-join [char[]](0x9879,0x76ee)) -or
+        $item.Current.AutomationId -or $item.Current.LabeledBy -or
+        $cwd.Current.ControlType -ne [ControlType]::Group -or
+        !$cwd.Current.IsEnabled -or $cwd.Current.AutomationId -or $cwd.Current.LabeledBy -or
+        !(Test-DirectChildren $item @($cwd)) -or $groups.Count -notin 1,2 -or !(Test-DirectChildren $cwd $groups $true)) { return $false }
+    foreach ($group in $groups) {
+        $info = $group.Current
+        if ($info.ControlType -ne [ControlType]::Group -or $info.ClassName -cnotmatch '(?:^|\s)contents(?:\s|$)' -or
+            $info.Name -or $info.AutomationId -or $info.LabeledBy -or !$info.IsEnabled) { return $false }
+    }
+    foreach ($control in $cwd.FindAll([TreeScope]::Descendants, [Condition]::TrueCondition)) {
+        if (!$control.Current.IsEnabled) { return $false }
+    }
+    $button = $walker.GetFirstChild($groups[0])
+    if (!$button -or !$button.Current.IsControlElement -or $walker.GetNextSibling($button) -or
+        $button.Current.ControlType -ne [ControlType]::Button -or
+        $button.Current.ClassName -cnotmatch $rowClass -or $button.Current.ClassName -cnotmatch '(?:^|\s)group/folder-row(?:\s|$)' -or
+        [string]::IsNullOrWhiteSpace($button.Current.Name) -or $button.Current.LabeledBy -or $button.Current.AutomationId) { return $false }
+    if ($groups.Count -eq 2) {
+        $body = @($groups[1].FindAll([TreeScope]::Children, [Condition]::TrueCondition))
+        if ($body.Count -ne 1) { return $false }
+        if ($body[0].Current.ControlType -eq [ControlType]::List) {
+            $chat = Get-RowElements $body[0] | Where-Object { Test-OwnedRow $_ $body[0] } | Select-Object -First 1
+            if (!$chat) { return $false }
+            Assert-OpenList $body[0]
+        } elseif ($body[0].Current.ControlType -ne [ControlType]::Text -or !(Test-EmptyFolder $groups[1])) { return $false }
+    }
+    return $true
+}
+
 function Get-NavigationListKind($list, $nearest) {
     $kind = 'navigation'
     $items = @($list.FindAll([TreeScope]::Children, [Condition]::TrueCondition))
@@ -349,6 +397,13 @@ function Get-NavigationListKind($list, $nearest) {
     foreach ($item in $items) {
         if ($item.Current.ControlType -ne [ControlType]::ListItem -or !$item.Current.IsEnabled) { return }
         $children = @($item.FindAll([TreeScope]::Children, [Condition]::TrueCondition))
+        $raw = $walker.GetFirstChild($item)
+        if ($raw -and !$raw.Current.IsControlElement -and $raw.Current.ClassName -cmatch '(?:^|\s)group/cwd(?:\s|$)') {
+            if (![Automation]::Compare($walker.GetParent($item), $list) -or
+                !(Test-ProjectedFolder $item $children $raw $nearest)) { return }
+            # Reuse the ordinary folder and nested row checks on the raw owner.
+            $children = @($raw)
+        }
         if ($children.Count -ne 1) { return }
         $cell = $children[0].Current
         if (!$cell.IsEnabled) { return }
@@ -365,8 +420,19 @@ function Get-NavigationListKind($list, $nearest) {
             continue
         }
         if ($cell.ControlType -eq [ControlType]::Button -and $cell.ClassName -cmatch $rowClass -and
-            !(Test-ChatRow $cell) -and $cell.ClassName -cnotmatch '(?:^|\s)group/folder-row(?:\s|$)' -and
-            ![string]::IsNullOrWhiteSpace($cell.Name)) { continue }
+            !(Test-ChatRow $cell) -and $cell.ClassName -cnotmatch '(?:^|\s)group/folder-row(?:\s|$)') {
+            if (![string]::IsNullOrWhiteSpace($cell.Name)) { continue }
+            if ($nearest -or $items.Count -ne 1 -or $item.Current.Name -cne 'dot' -or $cell.Name -or
+                $list.Current.Name -or $list.Current.LabeledBy -or $list.Current.AutomationId -or
+                $item.Current.LabeledBy -or $item.Current.AutomationId -or $cell.LabeledBy -or $cell.AutomationId -or
+                !(Test-DirectChildren $list $items) -or !(Test-DirectChildren $item $children) -or
+                $walker.GetFirstChild($children[0])) { return }
+            $header = $walker.GetParent($list)
+            if ($header.Current.ControlType -eq [ControlType]::Group -and
+                $header.Current.ClassName -cmatch '(?:^|\s)gap-\(--sidebar-navigation-header-gap\)(?:\s|$)' -and
+                [Automation]::Compare($walker.GetParent($header), $view.anchors[1])) { return 'navigation' }
+            return
+        }
         if ($cell.ControlType -ne [ControlType]::Group -or $cell.ClassName -cnotmatch '(?:^|\s)group/cwd(?:\s|$)') { return }
         $folder = @($children[0].FindAll([TreeScope]::Descendants, $buttonCondition) | Where-Object {
             $_.Current.ClassName -cmatch $rowClass -and $_.Current.ClassName -cmatch '(?:^|\s)group/folder-row(?:\s|$)'

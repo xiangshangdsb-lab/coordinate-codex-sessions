@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import board
-from peer_rpc import DeliveryBindingError, MissingPeerAnswers, NoRolloutError
+from peer_rpc import DeliveryBindingError, MissingPeerAnswers, NoRolloutError, unbound_history_failure
 
 
 ENGINE_SCHEMA = """
@@ -1491,7 +1491,9 @@ class Run:
             previous = self.rpc_call("find_turn", thread, self.marker(job["id"]), timeout=lookup_timeout)
         except TransportFault as exc:
             failures = getattr(exc.__cause__, "failed_turns", {})
-            if thread not in failures or job["id"] in self.binding_evidence:
+            if (thread not in failures or job["id"] in self.binding_evidence
+                    or unbound_history_failure(exc.__cause__, thread, delivery[1] if delivery else None,
+                                               verified=job["id"] in self.verified)):
                 raise
             self.mark_failed_turn(job, failures[thread])
             self.running_since.pop(job["id"], None)
