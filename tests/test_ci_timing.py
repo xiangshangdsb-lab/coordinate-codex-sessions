@@ -96,6 +96,15 @@ class BundleTiming(unittest.TestCase):
         self.assertFalse(self.report.exists())
 
     def more_groups(self, action="pass"):
+        (self.source / "tests/test_dsh_install.py").write_text(
+            "import unittest, os, pathlib, tempfile\n"
+            "class Install(unittest.TestCase):\n"
+            "    def test_probe(self):\n"
+            "        self.assertNotIn('GITHUB_OUTPUT', os.environ)\n"
+            "        self.assertEqual(pathlib.Path.home().name, 'shell')\n"
+            "        self.assertEqual(pathlib.Path.home().resolve(), pathlib.Path(tempfile.gettempdir()).resolve())\n"
+            "        if pathlib.Path('stop-probe').exists(): os._exit(0)\n"
+            "        pathlib.Path('probe-done').touch()\n", encoding="utf-8")
         for module in ("test_dispatch_persistence", "test_schedule_progress"):
             (self.source / f"tests/{module}.py").write_text(
                 "import unittest, os, time, pathlib\n"
@@ -117,6 +126,7 @@ class BundleTiming(unittest.TestCase):
                                     (self.research_fixture, "research", "main")):
             fixture("import os, pathlib, tempfile; "
                     "self.assertNotIn('GITHUB_OUTPUT', os.environ); "
+                    "self.assertTrue(pathlib.Path('probe-done').is_file()); "
                     "here = pathlib.Path(tempfile.gettempdir()).resolve(); "
                     "self.assertEqual(here, pathlib.Path.home().resolve()); "
                     f"pathlib.Path('{mine}').write_text(str(here), encoding='utf-8'); "
@@ -126,7 +136,8 @@ class BundleTiming(unittest.TestCase):
         self.assertNotEqual((self.source / "main").read_bytes(), (self.source / "research").read_bytes())
         line, = self.report.read_text(encoding="utf-8").splitlines()
         self.assertEqual(json.loads(line.split("=", 1)[1])["passed"], [
-            "test_dispatch_persistence.Extra.test_d", "test_peer_answers.Case.test_a", "test_peer_answers.Case.test_b",
+            "test_dispatch_persistence.Extra.test_d", "test_dsh_install.Install.test_probe",
+            "test_peer_answers.Case.test_a", "test_peer_answers.Case.test_b",
             "test_research_reliability.Research.test_c", "test_schedule_progress.Extra.test_d"])
         self.assertIn("Bundled Node passed", self.log.getvalue())
         self.assertNotIn("synthetic-private-output", self.log.getvalue())
@@ -174,13 +185,28 @@ class BundleTiming(unittest.TestCase):
                 patch.object(check_upgrade, "PROGRESS_INTERVAL", .2):
             with self.assertRaisesRegex(AssertionError, "timed out"):
                 self.check_bundle(parallel=True)
-        self.assertEqual(len(processes), 4)
+        self.assertEqual(len(processes), 5)
+        self.assertEqual(processes[0].returncode, 0)
+        self.assertIn("shell", processes[0].args)
+        self.assertEqual({p.args[-1] for p in processes[1:]}, {"main", "receipts", "schedule", "research"})
         self.assertTrue(all(process.returncode is not None for process in processes))
         self.assertFalse(self.report.exists())
         for module in ("test_dispatch_persistence", "test_schedule_progress"):
             self.assertIn(f"active={module}.Extra.test_d", self.log.getvalue())
         self.assertIn("active=test_research_reliability.Research.test_c", self.log.getvalue())
         self.assertIn("active=test_peer_answers.Case.test_b", self.log.getvalue())
+
+    def test_install_probe_must_publish_coverage_before_starting_other_groups(self):
+        self.fixture("pass")
+        self.more_groups()
+        self.research_fixture("pass")
+        (self.source / "stop-probe").touch()
+        with patch.object(subprocess, "run", wraps=subprocess.run) as calls:
+            with self.assertRaisesRegex(AssertionError, "missing or invalid coverage"):
+                self.check_bundle(parallel=True)
+        self.assertEqual(calls.call_count, 1)
+        self.assertFalse(self.report.exists())
+        self.assertFalse((self.source / "probe-done").exists())
 
     def test_grouping_cannot_discard_suite_level_validation(self):
         self.fixture("pass")
