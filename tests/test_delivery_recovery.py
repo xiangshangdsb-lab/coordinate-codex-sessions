@@ -122,6 +122,8 @@ class DeliveryRecovery(unittest.TestCase):
         previous = self.interrupt(hook=False)
         key = previous.sent[0]
         with auto_run.transaction(self.root / "board.sqlite3") as conn:
+            # Simulate a pre-receipt board without the persisted replay guard.
+            conn.execute("DROP TRIGGER require_send_authority")
             conn.execute("DROP TABLE IF EXISTS dispatch_delivery")
             conn.execute("UPDATE dispatches SET sends=?", (auto_run.MAX_SENDS,))
         no_history = Team()

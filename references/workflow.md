@@ -32,7 +32,7 @@ python $board --db $db page snapshot --stream
 流式输出每行是一个 JSON 对象。每页最多 1–256 条中指定的数量（默认 64），items 的 ASCII JSON 最多 1 MiB。按任务和未读状态筛选时，每页最多推进 512 个候选键，可能遇到空页。收件箱截止键仅针对该收件人，筛选条件不会改变截止键。不要用空页或条数判断结束。
 
 - 检查 sequence 从 1 连续递增，各段的 cutoff 保持不变，after 与同一段上一页的 through 相等。through 是已扫描到的键，可能不在 items 中。
-- 只在退出码为 0 且收到最后一页 `more=false` 后接受整份结果。中途不确认消息、不发任务、不应用部分结果。Python 可使用 `board.read_page(path, "events", reverse=True)`，或在 `with contextlib.closing(board.read_pages(path, "snapshot")) as pages:` 中逐页处理。
+- 只在退出码为 0 且收到最后一页 `more=false` 后接受整份结果。中途不确认消息、不发任务、不应用部分结果。Python 可使用 `board.read_page(path, "events", reverse=True)`，或在 `with contextlib.closing(board.read_pages(path, "snapshot")) as pages:` 中逐页处理。需要传递 JSON 行时使用相同参数的 `board.read_page_lines`，返回不含换行符的 ASCII 字符串。不要再次调用 `json.dumps` 编码整行。
 - `page_invalidated` 表示遍历期间数据库有变化。即使只是追加或无关提交也可能失效。异常、缺页、截断或重启均须丢弃整个前缀。可在写入间隙重新从头读取一次。持续写入时只查看独立窗口，或在能接受更高内存和读锁成本时显式使用 `status` 或 `inbox --actor b` 做一次完整读取，再在结果中应用相同筛选。
 - `page_too_large` 表示单条记录无法安全装入分页预算，`page_unsupported` 表示运行时不支持限制。此时可使用完整入口。遇到 `page_corrupt` 或 `page_database` 要先核对数据库及原文，不能绕过损坏检查或自动重发。请勿在数据库打开期间用文件复制覆盖它。
 
@@ -74,6 +74,14 @@ python $board --db $db tell --actor b --to a --kind evidence --task r01 --reply-
 ```
 
 从 `tell` 的输出读取消息 ID。收到消息后以任务、产生证据的会话和现有授权为上下文判断。ACK 表示已读，采纳、异议或后续操作用单独消息说明。
+
+### 调研任务板回退前的送达检查
+
+从 v1.6.21 / v2.2.31 起，新版对受送达协议保护的任务板成功提交初始化后，三条 SQLite 触发器会保留在该板。仅安装软件不会改动已有任务板。回退前先停掉执行者，在新版中用原目录及同一份方案核清所有未决回执。对于上一版记录的待核实指针，新版也会接管。无需也不要手改指纹、删除触发器、清除回执或复制一份任务重发。
+
+旧进程在写入发送意图时仍须通过项目状态、任务、身份和租约检查。未决启动回执可能令旧版提示 `That state directory belongs to a different plan` 或拒绝写入。请回到新版核对实际方案、对应线程、回合和保留的原文。证据缺失、损坏或冲突时停止并保留现场。拒绝授权、中断或失败的结果不能靠一条迟到的成功历史改判。上一版只有空正文的未绑定回执无法区分单纯等待和同时发生的失败，遇到后来声称成功的历史也会暂停，需人工核实。只有核清后才可回退，回退版本仍只有自身的恢复能力。
+
+这项保护依赖同一数据库和先落库再发送的协议。未成功完成新版初始化、绕过数据库的实现、原文和校验信息同时遭改写、已提交发送意图后的外部副作用均不在保证范围内。校验值不能证明来源。不能承诺宿主严格只执行一次。
 
 ### 同一 App Server 上唤醒会话
 

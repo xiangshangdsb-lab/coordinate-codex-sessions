@@ -33,6 +33,66 @@ CREATE TABLE IF NOT EXISTS observed_turns (
 );
 """
 
+# This check survives a downgrade. Preflight can finish in an older worker
+# before another connection pauses the project or revokes the worker's lease.
+# Use SQLite's built-in UTC clock (millisecond resolution) with a conservative
+# 1 ms margin, including on versions predating unixepoch('now', 'subsec').
+SEND_GUARD = """CREATE TRIGGER require_send_authority
+BEFORE UPDATE OF state,sends,error,id,actor,task_id,attempt,stage,inputs ON dispatches
+WHEN (OLD.state='ready' AND (NEW.state='sent' OR OLD.id<>NEW.id OR OLD.actor<>NEW.actor
+       OR OLD.task_id<>NEW.task_id OR OLD.attempt<>NEW.attempt OR OLD.stage<>NEW.stage OR OLD.inputs IS NOT NEW.inputs))
+  OR (OLD.state='sent' AND (OLD.error IS NOT NULL OR NEW.state='ready' OR OLD.sends<>NEW.sends
+                          OR (NEW.state='sent' AND NEW.error IS NOT NULL)))
+  OR (NEW.state='sent' AND OLD.state NOT IN ('ready','sent'))
+BEGIN
+    SELECT RAISE(ABORT, 'Resolve the failed dispatch binding before rollback')
+    WHERE (OLD.state='sent' AND OLD.error IS NOT NULL
+           AND (SELECT fingerprint FROM automation WHERE id=1) IS NOT ('checking:'||OLD.id))
+       OR (OLD.state='ready' AND (SELECT fingerprint FROM automation WHERE id=1) GLOB 'unbound:*');
+    SELECT RAISE(ABORT, 'A protected dispatch cannot be replayed')
+    WHERE OLD.state='sent' AND (NEW.state='ready' OR OLD.sends<>NEW.sends);
+    SELECT RAISE(ABORT, 'Dispatch authorization changed before delivery')
+    WHERE OLD.state<>'sent' AND NOT EXISTS (
+        SELECT 1 FROM tasks t JOIN project p ON p.id=1
+        WHERE OLD.state='ready' AND OLD.sends=0 AND NEW.state='sent' AND NEW.sends=1 AND NEW.error IS NULL
+          AND OLD.id=NEW.id AND OLD.actor=NEW.actor AND OLD.task_id=NEW.task_id AND OLD.attempt=NEW.attempt
+          AND OLD.stage=NEW.stage AND OLD.inputs IS NEW.inputs AND p.state='active'
+          AND t.id=NEW.task_id AND t.attempt=NEW.attempt AND (
+            (NEW.stage='work' AND t.state='active' AND t.owner=NEW.actor
+              AND typeof(t.token)='text' AND length(t.token)>0
+              AND typeof(t.lease_until) IN ('real','integer')
+              AND t.lease_until>(julianday('now')-2440587.5)*86400+0.001)
+            OR (NEW.stage='review' AND t.state='review' AND t.owner<>NEW.actor)
+            OR (NEW.stage='recheck' AND t.state='accepted' AND t.owner<>NEW.actor)
+          )
+    );
+    UPDATE automation SET fingerprint='unbound:'||fingerprint
+    WHERE OLD.state='sent' AND OLD.error IS NULL AND NEW.error GLOB 'unbound:*'
+      AND id=1 AND length(fingerprint)=64;
+END"""
+
+
+# Public claims advance the attempt. If a token changes in place, invalidate
+# preflight too. Keep only a generic marker. A new tracked send must first
+# check the fresh credential under the writer lock before clearing it.
+ROTATION_GUARD = """CREATE TRIGGER invalidate_pending_grant AFTER UPDATE OF token ON tasks
+WHEN OLD.state='active' AND NEW.state='active' AND OLD.attempt=NEW.attempt AND OLD.token IS NOT NEW.token
+BEGIN
+    UPDATE dispatches SET error='Recheck dispatch authority'
+    WHERE task_id=OLD.id AND attempt=OLD.attempt AND state='ready' AND error IS NULL;
+END"""
+
+
+# A rolled-back v1.6.20 / v2.2.30 can itself write an unbound pointer.
+# The trigger above quarantines that plan immediately. An already-open
+# executor must also be unable to bind a different turn, even if the
+# fingerprint update was ignored. Never depend on a Python SQL function.
+HOLD_RECEIPT = """CREATE TRIGGER hold_receipt BEFORE UPDATE ON dispatch_delivery
+WHEN EXISTS (SELECT 1 FROM dispatches WHERE id=OLD.dispatch_id AND state='sent' AND error IS NOT NULL)
+  AND (SELECT fingerprint FROM automation WHERE id=1) IS NOT ('checking:'||OLD.dispatch_id)
+BEGIN SELECT RAISE(ABORT, 'Resolve the failed dispatch binding before rollback'); END"""
+
+
 MAX_STAGE_TRIES = 2
 MAX_SENDS = 2
 MAX_ROOT_REPLACEMENTS = 2
@@ -384,16 +444,85 @@ class Run:
         except Exception as exc:
             raise TransportFault(f"{method}: {diagnostic_text(exc)}") from exc
 
+    @staticmethod
+    def install_guard(conn, sql):
+        name = sql.split()[2]
+        guard = conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=? COLLATE NOCASE",
+                             (name,)).fetchone()
+        if guard is None:
+            conn.execute(sql)
+        elif guard[0] != sql:
+            raise AutoRunError("Conflicting dispatch protection trigger")
+
+    def held_fingerprint(self, pointers):
+        if not pointers:
+            return self.fingerprint
+        digest = hashlib.sha256(encode(sorted(pointers.items())).encode()).hexdigest()
+        return f"unbound:{self.fingerprint}:{digest}"
+
+    @staticmethod
+    def pending_bindings(conn):
+        return dict(conn.execute("SELECT id,error FROM dispatches WHERE state='sent' AND error IS NOT NULL"))
+
+    def hold_bindings(self, conn):
+        self.binding_evidence = self.pending_bindings(conn)
+        stored = conn.execute("SELECT fingerprint FROM automation WHERE id=1").fetchone()[0]
+        held = self.held_fingerprint(self.binding_evidence)
+        if not self.binding_evidence:
+            raise AutoRunError("Missing pending dispatch binding evidence")
+        if stored in (self.fingerprint, "unbound:" + self.fingerprint):
+            try:
+                conn.execute("UPDATE automation SET fingerprint=? WHERE id=1", (held,))
+            except sqlite3.IntegrityError:
+                if not conn.in_transaction:
+                    raise
+                return False
+        elif stored != held:
+            raise AutoRunError("Pending dispatch binding evidence changed")
+        # Keep the pointer and the trigger protection even if a fault
+        # silently suppressed the plan marker. Fail after the commit.
+        return conn.execute("SELECT fingerprint FROM automation WHERE id=1").fetchone()[0] == held
+
+    @contextmanager
+    def checked_binding_write(self, conn, key):
+        # Only this writer can see the per-dispatch permit. A failed write
+        # or crash restores the previous hold. Never span a transport call.
+        if key not in self.binding_evidence:
+            yield
+            return
+        pointers = self.pending_bindings(conn)
+        permit = f"checking:{key}"
+        if (pointers.get(key) != self.binding_evidence[key] or conn.execute(
+                "UPDATE automation SET fingerprint=? WHERE id=1 AND fingerprint=?",
+                (permit, self.held_fingerprint(pointers))).rowcount != 1):
+            raise AutoRunError("Pending dispatch binding evidence changed")
+        yield
+        if conn.execute("SELECT state FROM dispatches WHERE id=?", (key,)).fetchone()[0] != "sent":
+            del pointers[key]
+        locked = self.held_fingerprint(pointers)
+        if (conn.execute("UPDATE automation SET fingerprint=? WHERE id=1 AND fingerprint=?",
+                         (locked, permit)).rowcount != 1 or
+                conn.execute("SELECT fingerprint FROM automation WHERE id=1").fetchone()[0] != locked):
+            raise AutoRunError("Could not preserve the dispatch binding hold")
+        # The original check preceded the write lock. Ensure the same event
+        # still exists and still authenticates the payload at the commit.
+        self.binding_archive(conn, key, self.binding_evidence[key])
+
     def setup(self):
+        held_ok = True
         with closing(board.connect(self.db, "rwc")) as conn, conn:
             board.begin_write(conn, board.SCHEMA + ENGINE_SCHEMA)
+            self.binding_evidence.clear()
             # Old boards retain their layout and original recovery rules.
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(dispatches)")}
             self.has_proof = "proof" in columns
             self.has_reply_format = "reply_format" in columns
             self.has_prompt_digest = "prompt_sha256" in columns
             record = conn.execute("SELECT fingerprint FROM automation WHERE id = 1").fetchone()
-            if record is not None and record["fingerprint"] != self.fingerprint:
+            fingerprint = record["fingerprint"] if record is not None else self.fingerprint
+            held = isinstance(fingerprint, str) and (
+                fingerprint == "unbound:" + self.fingerprint or fingerprint.startswith(f"unbound:{self.fingerprint}:"))
+            if fingerprint != self.fingerprint and not held:
                 raise AutoRunError("That state directory belongs to a different plan")
             if record is None:
                 if conn.execute("SELECT 1 FROM project").fetchone() is not None:
@@ -410,13 +539,16 @@ class Run:
             if self.has_proof and conn.execute(
                     "SELECT 1 FROM dispatches WHERE proof IS NOT NULL LIMIT 1").fetchone():
                 self.protected = True
-            if self.protected or conn.execute(
+            if held or self.protected or conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dispatch_delivery'").fetchone():
                 self.protected = True
                 conn.execute("CREATE TABLE IF NOT EXISTS dispatch_delivery ("
                              "dispatch_id INTEGER PRIMARY KEY REFERENCES dispatches(id), "
                              "thread_id TEXT NOT NULL, turn_id TEXT, answer_sha256 BLOB, "
                              "confirmed TEXT CHECK(confirmed IN ('started','verified')))")
+                self.install_guard(conn, SEND_GUARD)
+                self.install_guard(conn, ROTATION_GUARD)
+                self.install_guard(conn, HOLD_RECEIPT)
                 # Older executors can add evidence without advancing this
                 # field. It is a durable minimum, never a substitute for proof.
                 self.has_confirmed = any(row["name"] == "confirmed" for row in
@@ -458,6 +590,10 @@ class Run:
                     self.deliveries[job_id] = (saved, turn_id)
                     if digest is not None:
                         self.verified[job_id] = digest
+                if self.binding_evidence or held:
+                    held_ok = self.hold_bindings(conn)
+        if not held_ok:
+            raise AutoRunError("Could not preserve the dispatch binding hold")
 
     def ensure_peers(self):
         with transaction(self.db, write=False) as conn:
@@ -565,6 +701,8 @@ class Run:
                     or (stage == "work" and (not task["token"] or task["lease_until"] <= time.time()))):
                 raise TransportFault("Dispatch authorization changed before delivery")
         proof = ", proof='T'" if tracked and self.has_proof else ""
+        # Without callbacks the original preflight still holds this writer lock.
+        proof += ", error=CASE WHEN error='Recheck dispatch authority' THEN NULL ELSE error END"
         changed = conn.execute(
             f"UPDATE dispatches SET state='sent', sends=1{proof} WHERE id=? AND state='ready' AND sends=0 "
             "AND actor=? AND task_id=? AND attempt=? AND stage=? AND inputs IS ? "
@@ -582,7 +720,7 @@ class Run:
             return
         if saved != (thread, None):
             raise TransportFault("Dispatch acknowledgment does not match this thread and turn")
-        with self.write_transaction() as conn:
+        with self.write_transaction() as conn, self.checked_binding_write(conn, dispatch_id):
             phase = ", confirmed='started'" if self.has_confirmed else ""
             changed = conn.execute(
                 f"UPDATE dispatch_delivery SET turn_id=?{phase} WHERE dispatch_id=? AND thread_id=? AND turn_id IS NULL",
@@ -615,7 +753,7 @@ class Run:
         digest = self.reply_digest(output)
         if self.verified.get(dispatch_id) == digest:
             return
-        with self.write_transaction() as conn:
+        with self.write_transaction() as conn, self.checked_binding_write(conn, dispatch_id):
             phase = ", confirmed='verified'" if self.has_confirmed else ""
             changed = conn.execute(
                 f"UPDATE dispatch_delivery SET answer_sha256=?{phase} WHERE dispatch_id=? "
@@ -1204,8 +1342,16 @@ class Run:
                     error = "peer response was not text"
                 intact = digest is not None and error is None and isinstance(output, str) and len(output) <= 160_000
                 proof = ", proof='V'" if self.has_proof and intact else ""
-                conn.execute(f"UPDATE dispatches SET state = 'buffered', output = ?, error = ?{proof} WHERE id = ?",
-                             (output, error, current["id"]))
+                with self.checked_binding_write(conn, current["id"]):
+                    conn.execute(f"UPDATE dispatches SET state = 'buffered', output = ?, error = ?{proof} WHERE id = ?",
+                                 (output, error, current["id"]))
+                if current["id"] in self.binding_evidence:
+                    saved = conn.execute(
+                        "SELECT state,output,error,thread_id,turn_id,answer_sha256 FROM dispatches "
+                        "JOIN dispatch_delivery ON dispatch_id=id WHERE id=?", (current["id"],)).fetchone()
+                    expected = ("buffered", output, error, *self.deliveries[current["id"]], digest)
+                    if saved is None or tuple(saved) != expected:
+                        raise TransportFault("Recovered answer changed while buffering")
                 return
             result = None
             if error is None:
@@ -1278,7 +1424,7 @@ class Run:
                      "reviewer = ?, review_note = ? WHERE id = ?", (actor, note, task_id))
 
     def mark_failed_turn(self, dispatch, diagnosis):
-        with self.write_transaction() as conn:
+        with self.write_transaction() as conn, self.checked_binding_write(conn, dispatch["id"]):
             conn.execute("UPDATE dispatches SET state = 'peer_failed', error = ? WHERE id = ? AND state = 'sent'",
                          (diagnostic_text(diagnosis)[:1000], dispatch["id"]))
 
@@ -1290,6 +1436,21 @@ class Run:
             return "; ".join(f"{row['task_id']} ({row['stage']}, {row['actor']}): {row['error']}" for row in rows)
         return None
 
+    @staticmethod
+    def binding_archive(conn, dispatch_id, pointer):
+        try:
+            label, key, checksum = pointer.split(":")
+            if label not in ("unbound", "guarded"):
+                raise ValueError
+            row = conn.execute(
+                "SELECT e.detail FROM events e JOIN dispatches d ON d.id=? AND d.actor=e.actor AND d.task_id=e.task_id "
+                "WHERE e.id=? AND e.kind='unverified_peer_reply'", (dispatch_id, int(key))).fetchone()
+            if not row or hashlib.sha256(row[0].encode()).hexdigest() != checksum:
+                raise ValueError
+            return row[0]
+        except (AttributeError, ValueError, TypeError, OverflowError) as exc:
+            raise TransportFault("The preserved dispatch binding is missing or damaged") from exc
+
     def check_binding_evidence(self, job, thread, previous):
         # A second fault during a batch drain can leave an ACK in the audit
         # event but no durable turn binding. A matching marker alone no
@@ -1298,20 +1459,19 @@ class Run:
         if pointer is None:
             return
         try:
-            label, key, checksum = pointer.split(":")
-            if label != "unbound":
-                raise ValueError
             with transaction(self.db, write=False) as conn:
-                row = conn.execute(
-                    "SELECT detail FROM events WHERE id=? AND kind='unverified_peer_reply' "
-                    "AND actor=? AND task_id=?", (int(key), job["actor"], job["task_id"])).fetchone()
-            if not row or hashlib.sha256(row[0].encode()).hexdigest() != checksum:
-                raise ValueError
-            evidence = json.loads(row[0])
+                evidence = json.loads(self.binding_archive(conn, job["id"], pointer))
             if (evidence["dispatch_id"] != job["id"] or evidence["thread_id"] != thread
+                    or not isinstance(evidence["turn_id"], str) or not evidence["turn_id"].strip()
                     or evidence["turn_id"] != previous.get("turn_id")
                     or (evidence["text"] and evidence["text"] != previous.get("output"))):
                 raise ValueError
+            # The old drain left this same empty ACK on an interrupted
+            # turn or a permission denial. A later success cannot disambiguate.
+            if (pointer.startswith("unbound:") and not evidence["text"]
+                    and str(previous.get("status")).replace("_", "").lower() == "completed"):
+                raise TransportFault("Empty legacy receipt cannot rule out a failed or denied turn")
+            return evidence.get("failure")
         except (AttributeError, KeyError, ValueError, TypeError, OverflowError, RecursionError) as exc:
             raise TransportFault("Turn history conflicts with preserved delivery evidence") from exc
 
@@ -1331,7 +1491,7 @@ class Run:
             previous = self.rpc_call("find_turn", thread, self.marker(job["id"]), timeout=lookup_timeout)
         except TransportFault as exc:
             failures = getattr(exc.__cause__, "failed_turns", {})
-            if thread not in failures:
+            if thread not in failures or job["id"] in self.binding_evidence:
                 raise
             self.mark_failed_turn(job, failures[thread])
             self.running_since.pop(job["id"], None)
@@ -1348,7 +1508,7 @@ class Run:
             return "missing"
         if not isinstance(previous, dict):
             raise TransportFault("Invalid turn history. Resume to check the original turn")
-        self.check_binding_evidence(job, thread, previous)
+        binding_failure = self.check_binding_evidence(job, thread, previous)
         # Pin the first known identity even if this history page is incomplete.
         if delivery and (delivery[1] or previous.get("turn_id") is not None
                          or getattr(self.rpc, "supports_dispatch_events", False) is True):
@@ -1358,9 +1518,21 @@ class Run:
         status = previous["status"].replace("_", "").lower()
         if job["id"] in self.verified and status != "completed":
             raise TransportFault("Verified dispatch cannot be reopened")
+        if binding_failure:
+            # A failed/denied response cannot become eligible by looking up
+            # a later completion. Retain the hold until identity is confirmed.
+            if status not in ("completed", "failed", "interrupted"):
+                raise TransportFault("The failed dispatch is still unconfirmed")
+            self.mark_failed_turn(job, binding_failure)
+            self.running_since.pop(job["id"], None)
+            self.observed_turns.discard(binding)
+            return "peer_failed"
         if status == "completed":
             output = previous.get("output")
             if isinstance(output, str) and output.strip():
+                if job["id"] in self.binding_evidence:
+                    # Keep the recovered digest durable across a failed buffer commit.
+                    self.pin_verified(job["id"], thread, output)
                 self.apply(job, output, buffer=True)
             else:
                 self.apply(job, error="Peer completed without a final answer", buffer=True)
@@ -1632,6 +1804,46 @@ class Run:
         self.apply_buffered(unknown)
         return errors
 
+    def archive_unverified(self, origin, launches, unverified, disputed, held_failures):
+        try:
+            with self.write_transaction() as conn:
+                needs_hold = False
+                for thread, evidence in unverified.items():
+                    if thread not in launches:
+                        continue
+                    job = launches[thread]
+                    # Keep raw text losslessly, including lone surrogates.
+                    detail = dict(evidence, dispatch_id=job["id"], thread_id=thread)
+                    if thread in held_failures:
+                        detail = dict(dispatch_id=job["id"], thread_id=thread,
+                                      turn_id=evidence.get("turn_id"), binding_failed=True,
+                                      failure=held_failures[thread], text=evidence.get("text", ""))
+                    encoded = json.dumps(detail, ensure_ascii=True)
+                    event = conn.execute(
+                        "INSERT INTO events(at, kind, actor, task_id, detail) "
+                        "VALUES (?, 'unverified_peer_reply', ?, ?, ?)",
+                        (time.time(), job["actor"], job["task_id"], encoded),
+                    )
+                    if thread in disputed:
+                        checksum = hashlib.sha256(encoded.encode()).hexdigest()
+                        # Older unbound: writes activate the SQL plan hold.
+                        # Save our pointer first so marker failure cannot undo it.
+                        pointer = f"guarded:{event.lastrowid}:{checksum}"
+                        changed = conn.execute(
+                            "UPDATE dispatches SET error=? WHERE id=? AND state='sent'",
+                            (pointer, job["id"]))
+                        if changed.rowcount != 1:
+                            raise TransportFault("Dispatch changed while saving ACK evidence")
+                        needs_hold = True
+                held_ok = not needs_hold or self.hold_bindings(conn)
+            if not held_ok:
+                raise TransportFault("Could not preserve the dispatch binding hold")
+        except (OSError, sqlite3.Error) as save_error:
+            if any(e.get("binding_failed") for e in unverified.values()):
+                raise TransportFault("Could not persist the failed turn binding") from save_error
+            if hasattr(origin, "add_note"):
+                origin.add_note(f"Could not save unverified peer evidence: {save_error}")
+
     def dispatch(self, pending, peers):
         if len({job["actor"] for job in pending}) != len(pending):
             raise AutoRunError("A peer already has a pending dispatch")
@@ -1731,40 +1943,28 @@ class Run:
                             if thread not in outputs:
                                 self.apply(job, error="Peer completed without a final answer", buffer=buffer_batch)
                     else:
-                        completed = getattr(origin, "completed_replies", {})
-                        for thread, output in completed.items():
-                            if thread in launches:
-                                self.apply(launches[thread], output, buffer=True)
                         unverified = getattr(origin, "unverified_replies", {})
-                        if unverified:
-                            try:
-                                with self.write_transaction() as conn:
-                                    for thread, evidence in unverified.items():
-                                        if thread in launches:
-                                            job = launches[thread]
-                                            # Keep raw text losslessly, including lone surrogates.
-                                            detail = dict(evidence, dispatch_id=job["id"], thread_id=thread)
-                                            encoded = json.dumps(detail, ensure_ascii=True)
-                                            event = conn.execute(
-                                                "INSERT INTO events(at, kind, actor, task_id, detail) "
-                                                "VALUES (?, 'unverified_peer_reply', ?, ?, ?)",
-                                                (time.time(), job["actor"], job["task_id"], encoded),
-                                            )
-                                            if tracked and evidence.get("binding_failed") is True:
-                                                checksum = hashlib.sha256(encoded.encode()).hexdigest()
-                                                pointer = f"unbound:{event.lastrowid}:{checksum}"
-                                                changed = conn.execute(
-                                                    "UPDATE dispatches SET error=? WHERE id=? AND state='sent'",
-                                                    (pointer, job["id"]))
-                                                if changed.rowcount != 1:
-                                                    raise TransportFault("Dispatch changed while saving ACK evidence")
-                                                self.binding_evidence[job["id"]] = pointer
-                            except (OSError, sqlite3.Error) as save_error:
-                                if any(e.get("binding_failed") for e in unverified.values()):
-                                    raise TransportFault("Could not persist the failed turn binding") from save_error
-                                if hasattr(origin, "add_note"):
-                                    origin.add_note(f"Could not save unverified peer evidence: {save_error}")
-                        failures = getattr(origin, "failed_turns", {})
+                        disputed = {t for t, e in unverified.items() if tracked and e.get("binding_failed") is True}
+                        completed = {t: text for t, text in getattr(origin, "completed_replies", {}).items()
+                                     if t not in disputed}
+                        failures = dict(getattr(origin, "failed_turns", {}))
+                        held_failures = {}
+                        for thread in disputed & failures.keys():
+                            failures.pop(thread)
+                            category = unverified[thread].get("failure")
+                            held_failures[thread] = {
+                                "interrupted": "Peer turn interrupted while binding the receipt",
+                                "permissions": "Effective permissions could not be verified",
+                            }.get(category, "Peer turn failed while binding the receipt")
+                        # Establish the hold before an unrelated buffer can fail.
+                        # Still attempt the independent sibling commits if archiving fails.
+                        try:
+                            if unverified:
+                                self.archive_unverified(origin, launches, unverified, disputed, held_failures)
+                        finally:
+                            for thread, output in completed.items():
+                                if thread in launches:
+                                    self.apply(launches[thread], output, buffer=True)
                         unknown = {thread: job for thread, job in launches.items()
                                    if thread not in completed and thread not in failures}
                         if failures:
@@ -1778,6 +1978,9 @@ class Run:
                         try:
                             states = self.collect_replies(attempted, retry_missing=False).values()
                         except TransportFault:
+                            if held_failures:
+                                raise TransportFault("Unconfirmed dispatch binding: " +
+                                                     "; ".join(held_failures.values())) from exc
                             raise exc
                         if "peer_failed" in states:
                             raise PeerTurnFailure(self.terminal_turn_error()) from exc

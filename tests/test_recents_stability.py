@@ -7,6 +7,12 @@ from unittest.mock import call, patch
 import test_desktop_recents as desktop
 
 
+def diagnostics(result):
+    return {stage: {k: v for k, v in (result.get(stage) or {}).items()
+                    if k in ("status", "reason", "result_write_error", "refreshes", "stable_checks")}
+            for stage in ("cleanup", "metadata", "recents")}
+
+
 class RecentsStability(unittest.TestCase):
     def setUp(self):
         self.ui = desktop.DesktopRecents()
@@ -42,7 +48,7 @@ class RecentsStability(unittest.TestCase):
         code, result = outcome
         report = result["recents"]
         self.assertEqual((code, result["cleanup"]["status"], report["status"]),
-                         (int(status == "pending"), "complete", status), report)
+                         (int(status == "pending"), "complete", status), diagnostics(result))
         for key, value in (("refreshes", observations), ("stable_checks", stable)):
             self.assertIs(type(report.get(key)), int, report)
             self.assertEqual(report[key], value)

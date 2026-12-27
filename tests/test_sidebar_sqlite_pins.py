@@ -86,12 +86,15 @@ class SidebarSQLitePins(unittest.TestCase):
 
         self.ui.refresh.side_effect = observe
         code, result = self.ui.start(prepare=self.prepare)
-        self.assertEqual(changed, [change])
+        self.assertEqual(changed, [change], stability.diagnostics(result))
         self.preserved()
         self.fx.check_calls(n, 1)
-        self.assertEqual((code, result["cleanup"]["status"]), (1, "complete"))
+        self.assertEqual((code, result["cleanup"]["status"]), (1, "complete"), stability.diagnostics(result))
         report = result["recents"]
         self.assertIn(report["status"], ("pending", "unverified"))
+        expected = ("thread is pinned in Desktop preferences" if change == "pin"
+                    else "Sidebar identity database changed between observations")
+        self.assertEqual(report.get("reason"), expected, stability.diagnostics(result))
         self.assertEqual((report["refreshes"], report["stable_checks"]), (n, 0))
         self.assertEqual(report["remaining"], [] if clear else [c.root])
 

@@ -1,5 +1,6 @@
 """Public bounded-reading contract. No page may require a lock across calls."""
 from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
 import json
 import sqlite3
@@ -14,18 +15,38 @@ sys.path.insert(0, str(SCRIPTS))
 import board
 
 
+@lru_cache(maxsize=1)
+def page_seed():
+    # Cache bytes only. Never share an open connection, cursor or lease.
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "board.sqlite3"
+
+        def call(*args):
+            return board.run(board.parse(["--db", str(path), *args]))
+
+        call("init", "--lead", "a", "--goal", "Source", "--acceptance", "All evidence")
+        for i, actor in enumerate("abc"):
+            call("join", "--actor", actor, "--thread", str(UUID(int=i + 1)))
+        for name in ("z", "a", "z1"):
+            call("add", "--id", name, "--actor", "a", "--question", name,
+                 "--deliverable", "result", "--acceptance", "verify", "--resource", "test",
+                 *(("--depends", "z") if name == "a" else ()))
+
+        with closing(board.connect(path, "ro")) as db:
+            if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete" or db.execute(
+                    "SELECT 1 FROM tasks WHERE token IS NOT NULL OR attempt != 0").fetchone():
+                raise AssertionError("Unsafe page fixture")
+        if list(path.parent.iterdir()) != [path]:
+            raise AssertionError("Page fixture still has side files")
+        return path.read_bytes()
+
+
 class Pages(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.db = Path(temp.name) / "board.sqlite3"
-        self.call("init", "--lead", "a", "--goal", "Source", "--acceptance", "All evidence")
-        for i, actor in enumerate("abc"):
-            self.call("join", "--actor", actor, "--thread", str(UUID(int=i + 1)))
-        for name in ("z", "a", "z1"):
-            self.call("add", "--id", name, "--actor", "a", "--question", name,
-                      "--deliverable", "result", "--acceptance", "verify", "--resource", "test",
-                      *(("--depends", "z") if name == "a" else ()))
+        self.db.write_bytes(page_seed())
 
     def call(self, *args):
         return board.run(board.parse(["--db", str(self.db), *args]))
@@ -299,3 +320,103 @@ class Pages(unittest.TestCase):
             self.assertEqual(error.exception.code, "page_invalidated")
         self.assertEqual([r["body"] for r in board.read_page(self.db, "inbox", actor="b")["items"]],
                          ["0", "replacement", "2"])
+
+    def test_encoded_pages_are_byte_exact_including_escapes_and_sparse_end(self):
+        self.tell(body=' "items": [], \\uDFFF\n\x00 🧪 中文 ' * 7100)
+        self.tell(task="z1", body="do not select")
+        self.tell(body='雪' * 151000)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            for detail in (r'{"a":"\\udfff","b":"\uD83D\uDE00","n":-0.0}', r'{"text":"\udfff"}'):
+                db.execute("INSERT INTO events(at,kind,detail) VALUES (1,'unverified_peer_reply',?)", (detail,))
+            db.execute("ALTER TABLE messages ADD COLUMN token TEXT DEFAULT 'hide-lease'")
+        self.call("claim", "--task", "z", "--actor", "a")
+        for view, options in (("inbox", dict(actor="b", task="z", unread=True)),
+                              ("snapshot", {}), ("events", {"task": "missing"})):
+            for reverse in (False, True):
+                kwargs = dict(options, reverse=reverse, limit=3)
+                expected = [json.dumps(item) for item in board.read_pages(self.db, view, **kwargs)]
+                lines = list(board.read_page_lines(self.db, view, **kwargs))
+                self.assertEqual(lines, expected)
+                self.assertNotIn("hide-lease", "".join(lines))
+                self.assertTrue(all(line.isascii() and "\n" not in line for line in lines))
+                self.assertFalse(json.loads(lines[-1])["more"])
+                if view == "inbox":
+                    self.assertEqual(len(lines), 2)
+                    self.assertEqual(sum(len(json.loads(x)["items"]) for x in lines), 2)
+
+    def test_streaming_budget_and_cli_reuse_the_same_encoding_of_evidence(self):
+        import io
+        from unittest.mock import patch
+
+        marker = "single encoding of the entire record"
+        self.tell(body=marker)
+        self.tell(body=marker + " second")
+        before = list(board.read_pages(self.db, "inbox", actor="b"))
+        metrics = []
+        encode = json.JSONEncoder.encode
+
+        def count(encoder, value):
+            text = encode(encoder, value)
+            metrics.append(text.count(marker))
+            return text
+
+        output = io.StringIO()
+        with patch.object(json.JSONEncoder, "encode", count), patch.object(sys, "stdout", output):
+            self.assertEqual(board.main(["--db", str(self.db), "page", "inbox", "--actor", "b", "--stream"]), 0)
+        self.assertEqual(output.getvalue(), "".join(json.dumps(page) + "\n" for page in before))
+        self.assertEqual(sum(metrics), 2)
+
+    def test_encoded_reader_fails_closed_on_change_or_malformed_public_data(self):
+        with closing(board.read_page_lines(self.db, "events", limit=1)) as lines:
+            self.assertTrue(json.loads(next(lines))["more"])
+            self.tell()
+            with self.assertRaises(board.BoardError) as error:
+                next(lines)
+            self.assertEqual(error.exception.code, "page_invalidated")
+        for invalid in (r'{"\uDFFF":1}', r'{"a":{"nested":"\ud800"}}',
+                        r'{"\u0074oken":"x"}', '{"n":-1e999}', '{"x":1,"x":2}'):
+            with closing(sqlite3.connect(self.db)) as db, db:
+                db.execute("UPDATE events SET detail=? WHERE id=2", (invalid,))
+            with self.assertRaises(board.BoardError) as error:
+                list(board.read_page_lines(self.db, "events"))
+            self.assertEqual(error.exception.code, "page_corrupt")
+
+    def test_ordinary_event_details_are_checked_without_a_second_serialization(self):
+        from unittest.mock import patch
+        calls = []
+        encode = json.JSONEncoder.encode
+
+        def count(encoder, value):
+            text = encode(encoder, value)
+            calls.append(text.count("test-evidence"))
+            return text
+
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executemany("INSERT INTO events(at,kind,detail) VALUES(1,'note',?)",
+                           [(json.dumps({"body": ["test-evidence", i, "原文"]}, ensure_ascii=False),)
+                            for i in range(20)])
+        expected = self.call("status")["events"]
+        with patch.object(json.JSONEncoder, "encode", count):
+            rows = [item for p in board.read_pages(self.db, "events", limit=8) for item in p["items"]]
+        self.assertEqual(rows, expected)
+        self.assertLessEqual(sum(calls), 20)
+
+    def test_dense_ranges_have_constant_sql_parameter_cost_even_with_key_holes(self):
+        from unittest.mock import patch
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.executemany("INSERT INTO messages(id,sender,recipient,kind,body,task_id,sent_at) "
+                           "VALUES (?,'a',?,'review',?,'z',2)",
+                           [(i*3, "b" if i % 4 else "c", str(i)) for i in range(1, 611)])
+        original = board.connect
+        expected = self.call("inbox", "--actor", "b")["messages"]
+
+        def small_budget(path, mode):
+            db = original(path, mode)
+            db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 8)
+            return db
+
+        with patch.object(board, "connect", small_budget):
+            for reverse in (False, True):
+                frames = board.read_pages(self.db, "inbox", actor="b", limit=256, reverse=reverse)
+                self.assertEqual([row for page in frames for row in page["items"]],
+                                 expected[::-1] if reverse else expected)

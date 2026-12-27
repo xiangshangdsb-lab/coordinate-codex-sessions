@@ -113,3 +113,54 @@ class MatrixTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 if label == "both skipped":
                     self.assertIn(B, result.stdout)
+
+    def test_repository_workers_preserve_every_case_and_reject_a_crashed_group(self):
+        for module in ("test_board_pages", "test_sample", "test_desktop_protocol"):
+            (self.root / "tests" / (module + ".py")).write_text(
+                "import unittest, os, tempfile, pathlib\n"
+                "class Case(unittest.TestCase):\n"
+                "    def test_a(self):\n"
+                "        self.assertNotIn('GITHUB_OUTPUT', os.environ)\n"
+                "        if __name__ == 'test_desktop_protocol':\n"
+                "            self.assertEqual(os.environ['MATRIX_PARENT'], 'fixture')\n"
+                "        else:\n"
+                "            self.assertNotIn('MATRIX_PARENT', os.environ)\n"
+                "        pathlib.Path(__name__+'.home').write_text(tempfile.gettempdir(), encoding='utf8')\n"
+                "        if pathlib.Path(__name__+'.stop').exists(): os._exit(0)\n", encoding="utf-8")
+
+        def launch():
+            return subprocess.run([sys.executable, "-B", str(CLI), "run", "--parallel"],
+                                  cwd=self.root, capture_output=True, timeout=30,
+                                  env=dict(os.environ, GITHUB_OUTPUT=str(self.output), MATRIX_PARENT="fixture"))
+
+        result = launch()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual((self.root / "test_board_pages.home").read_bytes(),
+                            (self.root / "test_sample.home").read_bytes())
+        line, = self.output.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(json.loads(line.split("=", 1)[1])["passed"],
+                         ["test_board_pages.Case.test_a", "test_desktop_protocol.Case.test_a", A])
+        self.output.write_bytes(b"")
+        # A native worker must report coverage even when its exit status is zero.
+        native = self.root / "test_desktop_protocol.stop"
+        native.touch()
+        self.assertNotEqual(launch().returncode, 0)
+        self.assertFalse(self.output.read_bytes())
+        native.unlink()
+        (self.root / "test_board_pages.stop").touch()
+        self.assertNotEqual(launch().returncode, 0)
+        self.assertFalse(self.output.read_bytes())
+
+    def test_interrupted_job_keeps_the_first_failure_site_without_values(self):
+        for error in ("AssertionError", "OSError"):
+            with self.subTest(error=error):
+                (self.root / "tests" / "test_sample.py").write_text(
+                    "import os, unittest\n"
+                    "class Case(unittest.TestCase):\n"
+                    f"    def test_a(self): raise {error}('synthetic-private-value')\n"
+                    "    def test_b(self): os._exit(3)\n", encoding="utf-8")
+                outcome = self.invoke("run")
+                self.assertNotEqual(outcome.returncode, 0)
+                self.assertIn(f"{error} at test_sample.py:3", outcome.stdout)
+                self.assertNotIn("synthetic-private-value", outcome.stdout)
+                self.assertFalse(self.output.read_bytes())

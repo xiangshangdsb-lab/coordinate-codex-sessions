@@ -20,12 +20,28 @@ class RejectedEvidence(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.path = Path(folder.name)
 
-    def invalid_once(self, stage, *, count=1, pause=None, raw_reply=_UNSET):
+    def invalid_once(self, stage, *, count=1, pause=None, raw_reply=_UNSET, seeds=None):
         folder = tempfile.TemporaryDirectory(dir=self.path)
         self.addCleanup(folder.cleanup)
         path = Path(folder.name)
         plan = auto.normalize({"goal": "Retain evidence", "acceptance": "Independent checks",
-                               "routes": [route("target"), *([route("sibling")] if count == 2 else [])]}, path)
+                               "routes": [route("target"), *([route("sibling")] if count == 2 else [])]},
+                              path if seeds is None else self.path)
+        if seeds is not None:
+            # Freeze only the closed, pre-dispatch board. Every rejection,
+            # correction and review still runs against its own on-disk DB.
+            if count not in seeds:
+                seed = auto_run.Run(plan, path, Host(None), 30, 2, 1)
+                seed.setup()
+                seed.ensure_peers()
+                seed.seed_tasks()
+                with auto_run.transaction(seed.db, write=False) as conn:
+                    self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+                    self.assertFalse(conn.execute("SELECT 1 FROM dispatches").fetchone())
+                self.assertFalse(list(path.glob("board.sqlite3-*")))
+                seeds[count] = seed.db.read_bytes()
+            else:
+                (path / "board.sqlite3").write_bytes(seeds[count])
         calls = Counter()
         rejected = []
 
@@ -79,6 +95,9 @@ class RejectedEvidence(unittest.TestCase):
         self.assertEqual(calls["target", stage], 2)
         self.assertEqual(calls["target", "work" if stage == "review" else "review"], 1)
         self.assertEqual(len(history), count * 2 + 1)
+        if count == 2:
+            self.assertEqual(calls["sibling", "work"], 1)
+            self.assertEqual(calls["sibling", "review"], 1)
         self.assertTrue(all(row["sends"] <= auto_run.MAX_SENDS for row in history))
         failed = [row for row in history if row["state"] == "rejected"]
         self.assertEqual(len(failed), 1)
@@ -100,22 +119,24 @@ class RejectedEvidence(unittest.TestCase):
                 self.assertEqual(failed["output"], raw)
 
     def test_resume_preserves_replies_before_and_after_recording_the_rejection(self):
+        seeds = {}
         for stage in ("work", "review"):
             for count in (1, 2):
                 for pause in ("after_reply", "before_correction"):
                     with self.subTest(stage=stage, routes=count, pause=pause):
-                        failed, raw = self.invalid_once(stage, count=count, pause=pause)
+                        failed, raw = self.invalid_once(stage, count=count, pause=pause, seeds=seeds)
                         self.assertEqual(failed["output"], raw)
 
     def test_rejection_keeps_existing_size_and_encoding_guards(self):
         fixtures = (("oversize", "x" * 160_010, "x" * 160_001),
                     ("unicode", "Unencodable \udcff", "Unencodable \\udcff"),
                     ("missing", None, None), ("nontext", {"not": "text"}, None))
+        seeds = {}
         for name, raw, expected in fixtures:
             for stage in ("work", "review"):
                 for count in (1, 2):
                     with self.subTest(fixture=name, stage=stage, routes=count):
-                        failed, _ = self.invalid_once(stage, count=count, raw_reply=raw)
+                        failed, _ = self.invalid_once(stage, count=count, raw_reply=raw, seeds=seeds)
                         self.assertEqual(failed["output"], expected)
                         self.assertTrue(failed["error"])
                         self.assertLessEqual(len(failed["error"]), 1000)

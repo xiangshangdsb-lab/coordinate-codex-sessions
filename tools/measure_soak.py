@@ -31,7 +31,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from measure_contention import DB, address, clock, io_counts, meter, peak_rss, percentile, prepare, receipts
+from measure_contention import DB, address, clock, io_counts, mailbox, meter, peak_rss, percentile, prepare, receipts
 
 SECOND = 10**9
 READERS = ("events", "inbox")
@@ -117,6 +117,16 @@ def verify(db, cfg, workers):
                 events=db.execute("SELECT count(*) FROM events").fetchone()[0])
 
 
+def window_gap(start, stop, points):
+    previous, longest = start, 0
+    for t in points:
+        if t > stop:
+            break
+        longest = max(longest, t - previous)
+        previous = t
+    return max(longest, stop - previous)
+
+
 def worker(root, name, cfg):
     sys.path[:0] = [str(Path(root) / rel) for rel in ("scripts", "tests")]
     import board
@@ -140,15 +150,15 @@ def worker(root, name, cfg):
     due = start
     cpu = time.process_time_ns()
     initial = io_counts()
-    with patch.object(sqlite3, "connect", instrument):
+    outbox = mailbox(board, cfg.reuse_writer if name.startswith("writer") else None)
+    with patch.object(sqlite3, "connect", instrument), outbox as send:
         if name == "dispatch":
             action()
         elif name.startswith("writer"):
             while (before := clock()) < stop:
                 i = len(points)
                 sender, recipient, task = address(int(name[6:]), i, cfg.routes, cfg.seed, True)
-                board.run(SimpleNamespace(db=DB, command="tell", action=board.tell, actor=sender, to=recipient,
-                                          kind="evidence", body=f"{name}/{i}", task=task, reply_to=None))
+                send(actor=sender, to=recipient, kind="evidence", body=f"{name}/{i}", task=task, reply_to=None)
                 samples["hot" if task == "r0" else "cold"].append(clock() - before)
                 require(len(points) == i + 1, "Expected exactly one message commit")
         else:
@@ -170,6 +180,7 @@ def worker(root, name, cfg):
     if name in READERS:
         stats.update(windows=windows, missed_slots=cfg.seconds - len(points))
     stats["per_second"] = round(stats["in_window"] / cfg.seconds, 4)
+    stats["window_gap_ms"] = round(window_gap(start, stop, points) / 1e6, 3)
     stats["max_gap_ms"] = round(max((t - prev for prev, t in zip([start, *points], points)), default=0) / 1e6, 3)
     stats["first_ms"] = round((points[0] - start) / 1e6, 3) if points else None
     stats["progress"] = [0] * ((cfg.seconds + 29) // 30)
@@ -183,8 +194,9 @@ def worker(root, name, cfg):
 def launch(root, name, cfg):
     entry = ("import json,sys;from types import SimpleNamespace;sys.path.insert(0,sys.argv[1]);"
              "import measure_soak as m;m.worker(*sys.argv[2:4],SimpleNamespace(**json.loads(sys.argv[4])))")
-    spec = dict(seconds=cfg.seconds, routes=cfg.routes, seed=cfg.seed, mode=cfg.mode, limit=cfg.limit)
-    return [sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", entry, Path(__file__).resolve().parent,
+    spec = dict(reuse_writer=cfg.reuse_writer, seconds=cfg.seconds, routes=cfg.routes, seed=cfg.seed, mode=cfg.mode, limit=cfg.limit)
+    return [sys.executable, "-I", "-S", "-B", "-X", "utf8", "-X", "pycache_prefix=cold",
+            "-c", entry, Path(__file__).resolve().parent,
             root, name, json.dumps(spec)]
 
 
@@ -272,7 +284,7 @@ def run(folder, cfg):
         report["frozen_match"] = True
     sent = sum(w["in_window"] for name, w in workers.items() if name.startswith("writer"))
     report.update(synthetic=True, seed=cfg.seed, writers=cfg.writers, routes=cfg.routes, mode=cfg.mode,
-                  seconds=cfg.seconds, limit=cfg.limit, windows_verified=True, sqlite=sqlite3.sqlite_version,
+                  reuse_writer=cfg.reuse_writer, seconds=cfg.seconds, limit=cfg.limit, windows_verified=True, sqlite=sqlite3.sqlite_version,
                   os=sys.platform, growth=growth, sampled_peak_bytes=dict(peaks), final_bytes=sizes(folder),
                   messages_per_second=round(sent / cfg.seconds, 4), workers=workers,
                   role_ms={name: {key: percentile(v) for key, v in group.items()} for name, group in roles.items()})
@@ -289,6 +301,8 @@ def main():
     parser.add_argument("--limit", type=int, default=64, choices=range(1, 257), metavar="1-256")
     parser.add_argument("--seed", type=int, default=601)
     parser.add_argument("--mode", choices=("full", "page"), required=True)
+    parser.add_argument("--reuse-writer", choices=("reuse", "poll", "yield", "gap"),
+                        help="Reproduce a synthetic-only writer experiment")
     cfg = parser.parse_args()
     for root in (cfg.root, cfg.compare_root):
         if root and not (root / "tests/test_research_reliability.py").is_file():

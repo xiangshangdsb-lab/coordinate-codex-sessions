@@ -220,6 +220,11 @@ class ResearchReliabilityTests(unittest.TestCase):
             name, context = data["route"]["id"], data["context"]
             if name != "target":
                 return review(context) if "submission" in context else work(context)
+            sources = context["cross_route_context"]
+            self.assertCountEqual([source["from_route"] for source in sources], names)
+            self.assertTrue(all(source["findings"] == "Versioned finding" and
+                                source["evidence"] == [{"reference": "fixture", "observation": "Versioned finding"}]
+                                for source in sources))
             if "submission" in context:
                 result = review(context)
                 downstream_reviews.append(result)
@@ -233,8 +238,11 @@ class ResearchReliabilityTests(unittest.TestCase):
 
         plan = self.plan(*(route(source) for source in names), route("target", names))
         # This case checks source coverage across hundreds of persistent dispatches.
-        result = run(plan, self.directory, Host(answer), timeout_seconds=90)
+        host = Host(answer)
+        result = run(plan, self.directory, host, timeout_seconds=90)
         self.assertEqual(result["status"], "completed", result["message"])
+        self.assertEqual(len(host.prompts), 257)
+        self.assertTrue(all(task["owner"] != task["reviewer"] for task in result["routes"]))
         self.assertEqual(len(downstream_work), 1)
         self.assertEqual(len(downstream_reviews), 2)
         expected = set(names)

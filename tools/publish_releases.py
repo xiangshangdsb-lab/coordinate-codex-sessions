@@ -13,12 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Only the current pair may be created. Historical releases stay untouched.
 RELEASES = [
-    (V1, "按页查看任务板，及时释放长提示",
-     "新增公开事件、收件箱、任务和快照分页。每页独立读取，发现跨页变化时明确中止。"
-     "继续提供完整读取，保留全部证据和独立审阅。"),
-    (V2, "任务板分页与长调研内存优化",
-     "与 Codex Team 共用分页入口和调研运行时。减少重复解析，完成一批派工后释放旧提示。"
-     "保持写入授权、独立复核和送达回执的持久化边界。"),
+    (V1, "加快分页导出，保护旧版回退",
+     "流式导出复用已经校验的 JSON，保留每页变化检测和原文。"
+     "受保护任务板经本版初始化后，旧版发送也须满足数据库的授权检查。"),
+    (V2, "分页读取提速与调研回退保护",
+     "与 Codex Team 共用分页和恢复机制。逐页核验数据，减少重复编码。"
+     "保留派工、回执、核验和缓冲各自的提交。"),
 ]
 
 
@@ -47,14 +47,14 @@ def packages():
         notes = (f"[下载 {path.name}]({base}/releases/download/{tag}/{path.name}) · "
                  f"[另一版 {other[0]} {other[1]}]({base}/releases/tag/{other[1]})\n\n"
                  f"{summary}\n\n"
-                 "分页需要 Python 3.11 或更新版本。流式遍历中途失效时请丢弃已读部分。"
+                 "未核清的启动回执请用本版恢复，核实后再回退。单独安装不会处理旧任务板。分页需要 Python 3.11 或更新版本。流式遍历中途失效时请丢弃已读部分。"
                  f"[用法与回退]({base}/blob/{tag}/references/workflow.md#大任务板的分页读取) · "
-                 f"[长跑数据与限制]({base}/blob/{tag}/references/bounded-reads.md)\n\n"
+                 f"[实测数据与限制]({base}/blob/{tag}/references/stream-cost.md)\n\n"
                  "## 安装与升级\n\n升级前备份本地修改。把 ZIP 解压到已安装目录以外，"
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#分页与长跑验收)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#分页编码与旧版回退保护)\n")
         yield tag, path, title, notes, digest
 
 

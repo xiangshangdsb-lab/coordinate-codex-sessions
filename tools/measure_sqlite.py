@@ -42,6 +42,7 @@ class Meter(sqlite3.Connection):
             if verb == "BEGIN":
                 self.phase = stage()
                 self.dml = False
+                self.before_changes = self.total_changes
                 verb = "immediate" if "IMMEDIATE" in sql[:40].upper() else "deferred"
             elif verb in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
                 verb = "dml"
@@ -68,11 +69,14 @@ class Meter(sqlite3.Connection):
     def __exit__(self, *args):
         active = self.in_transaction
         start = time.perf_counter_ns()
-        try:
-            return super().__exit__(*args)
-        finally:
-            if active and args[0] is None:
-                self.count("commit_ns", time.perf_counter_ns() - start)
+        result = super().__exit__(*args)
+        if active and args[0] is None:
+            self.count("commit_ns", time.perf_counter_ns() - start)
+            # SQLite can trace the outer statement again on trigger entry.
+            # These workloads use whole transactions, no nested savepoints.
+            # Report SQLite row changes separately from trace callback counts.
+            self.count("committed_row_changes", self.total_changes - self.before_changes)
+        return result
 
 
 def metered(*args, **kwargs):

@@ -197,6 +197,11 @@ class DispatchPersistence(unittest.TestCase):
     def test_a_recorded_send_cannot_revert_to_ready(self):
         self.crash("started")
         with auto_run.transaction(self.db) as conn:
+            for change in ("state='ready', sends=0", "sends=sends+1", "state='sent', sends=sends+1"):
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "replayed"):
+                    conn.execute("UPDATE dispatches SET " + change)
+            # Model the same corruption on a legacy board lacking the guard.
+            conn.execute("DROP TRIGGER require_send_authority")
             conn.execute("UPDATE dispatches SET state='ready', sends=0")
         with self.assertRaises(auto_run.AutoRunError):
             run(self.root, Peer(self.root))

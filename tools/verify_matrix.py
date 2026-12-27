@@ -36,6 +36,29 @@ class Results(unittest.TextTestResult):
         self.active = None
         super().stopTest(test)
 
+    def failure_site(self, err):
+        # A cancelled runner may never reach unittest's end-of-suite summary.
+        # Save only test locations, not exception values or source lines.
+        kind, _, frame = err
+        sites = []
+        while frame:
+            name = Path(frame.tb_frame.f_code.co_filename).name
+            if re.fullmatch(r"test_[a-zA-Z0-9_]+\.py", name):
+                sites.append(f"{name}:{frame.tb_lineno}")
+            frame = frame.tb_next
+        if sites:
+            if self.progress:
+                print("site", sites[-1], file=self.progress, flush=True)
+            print(kind.__name__, "at", " -> ".join(sites[-4:]), file=self.stream, flush=True)
+
+    def addError(self, test, err):
+        super().addError(test, err)
+        self.failure_site(err)
+
+    def addFailure(self, test, err):
+        super().addFailure(test, err)
+        self.failure_site(err)
+
     def addSkip(self, test, reason):
         if test is not self.active:
             self.partial = True
@@ -70,7 +93,136 @@ def append(path, text):
         print(text, file=stream)
 
 
-def run(progress=None):
+def cases(suite):
+    # Flattening an overridden run() can silently drop required suite fixtures.
+    if type(suite) is not unittest.TestSuite:
+        raise ValueError("Custom test suites cannot be split into bundle groups")
+    for item in suite:
+        if isinstance(item, unittest.BaseTestSuite):
+            yield from cases(item)
+        else:
+            yield item
+
+
+BUNDLE_GROUPS = ("main", "research", "receipts", "schedule")
+
+
+def group_for(name):
+    # Split the synchronous board tests by whole module, keeping the long
+    # source, rejection and dispatch cases on different workers.
+    if name.startswith(("test_schedule_", "test_research_rejected_evidence.",
+                        "test_research_turn_visibility.")):
+        return "schedule"
+    if name.startswith(("test_delivery_", "test_dispatch_", "test_applied_receipts.",
+                        "test_fanin_cost.", "test_stage_delivery.", "test_board_cost.")):
+        return "receipts"
+    if name.startswith(("test_research_", "test_downgrade_guards.")):
+        return "research"
+    return "main"
+
+
+def bundle_order(case):
+    # Start the longest source-coverage module opposite DSH child-process
+    # waits. A stable sort preserves each module's fixture and case order.
+    return not case.id().startswith(("test_dsh_", "test_research_reliability."))
+
+
+REPO_GROUPS = ("shell", "board", "integration")
+
+
+def belongs(name, group):
+    if group not in REPO_GROUPS:
+        return group_for(name) == group
+    if group == "shell" or name.startswith("test_desktop_protocol."):
+        return group == "shell" and name.startswith("test_desktop_protocol.")
+    board = name.startswith(("test_research_", "test_board_", "test_dispatch_", "test_delivery_",
+                             "test_applied_receipts.", "test_schedule_", "test_downgrade_guards.",
+                             "test_fanin_cost.", "test_rollback_archives.", "test_begin_contention."))
+    return group == ("board" if board else "integration")
+
+
+def read_worker(path, platform, group):
+    line, = path.read_text(encoding="utf-8").splitlines()
+    key, raw = line.split("=", 1)
+    results = json.loads(raw, object_pairs_hook=unique_keys)
+    inventory = results.pop("inventory") if group else None
+    ids = validate(results, platform)
+    if key != platform or not results["passed"]:
+        raise ValueError("Incomplete coverage")
+    if group:
+        if not isinstance(inventory, list) or not all(isinstance(name, str) for name in inventory):
+            raise ValueError("Invalid inventory")
+        if len(inventory) != len(set(inventory)) or ids != {name for name in inventory if belongs(name, group)}:
+            raise ValueError("Incomplete group")
+    return results, inventory
+
+
+def merge_workers(platform, reports):
+    workers = iter(reports)
+    results, expected = next(workers)
+    for other, discovered in workers:
+        if discovered != expected:
+            raise ValueError("Python coverage inventories differ")
+        for key in ("passed", "skipped"):
+            results[key].extend(other[key])
+    for key in ("passed", "skipped"):
+        results[key].sort()
+    if validate(results, platform) != set(expected):
+        raise ValueError("Incomplete Python coverage")
+    return results
+
+
+def parallel_repository():
+    """Split by whole module, using the same discovery and coverage gates as the ZIP."""
+    from concurrent.futures import ThreadPoolExecutor
+    import subprocess
+    from tempfile import TemporaryDirectory
+    from check_upgrade import ci_scratch, isolated_environment
+
+    platform = "windows" if sys.platform == "win32" else sys.platform
+    started = time.monotonic()
+
+    scratch = ci_scratch()
+
+    def worker(group):
+        # Use short, independent temp roots to preserve Windows path headroom.
+        with TemporaryDirectory(prefix="ct-", dir=scratch) as folder:
+            root = Path(folder).resolve()
+            report = root / "report"
+            command = [sys.executable, "-B", str(Path(__file__).resolve()), "run", "--group", group]
+            if group == "shell":
+                # Run the offline PowerShell protocol in the original job environment,
+                # before the disk-heavy workers. Keep its output private until merged.
+                output = os.environ.get("GITHUB_OUTPUT")
+                try:
+                    os.environ["GITHUB_OUTPUT"] = str(report)
+                    proc = subprocess.run(command, stdin=subprocess.DEVNULL)
+                finally:
+                    if output is None:
+                        os.environ.pop("GITHUB_OUTPUT", None)
+                    else:
+                        os.environ["GITHUB_OUTPUT"] = output
+            else:
+                proc = subprocess.run(command, stdin=subprocess.DEVNULL,
+                                      env={**isolated_environment(root), "GITHUB_OUTPUT": str(report)})
+            if proc.returncode:
+                raise ValueError(f"Repository group {group} failed")
+            result = read_worker(report, platform, group)
+            print(f"Repository {group} elapsed={time.monotonic()-started:.3f}s", flush=True)
+            return result
+
+    shell = worker("shell")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        report = merge_workers(platform, [shell, *pool.map(worker, ("board", "integration"))])
+    print(f"Repository total elapsed={time.monotonic()-started:.3f}s", flush=True)
+    raw = json.dumps(report, separators=(",", ":"))
+    if "GITHUB_OUTPUT" in os.environ:
+        append(os.environ["GITHUB_OUTPUT"], f"{platform}={raw}")
+    else:
+        print(raw)
+
+
+def run(progress=None, group=None):
     platform = "windows" if sys.platform == "win32" else sys.platform
     # Only the runner may publish results. Inherited test subprocesses get neither file.
     output = os.environ.pop("GITHUB_OUTPUT", None)
@@ -78,6 +230,14 @@ def run(progress=None):
     sys.path.insert(0, str(Path.cwd()))
     suite = unittest.defaultTestLoader.discover("tests")
     expected = suite.countTestCases()
+    if group:
+        discovered = list(cases(suite))
+        inventory = sorted(case.id() for case in discovered)
+        if len(set(inventory)) != expected or len(inventory) != expected:
+            raise ValueError("Invalid test discovery")
+        selected = (case for case in discovered if belongs(case.id(), group))
+        suite = unittest.TestSuite(sorted(selected, key=bundle_order))
+        expected = suite.countTestCases()
     if progress:
         print("count", expected, file=progress, flush=True)
         for error in unittest.defaultTestLoader.errors:
@@ -101,6 +261,9 @@ def run(progress=None):
               "skipped": sorted(test.id() for test, _ in result.skipped)}
     if len(validate(report, platform)) != result.testsRun or result.testsRun != expected:
         raise ValueError("Incomplete test results")
+    if group:
+        # A single worker's result is deliberately not a valid matrix report.
+        report["inventory"] = inventory
     raw = json.dumps(report, separators=(",", ":"))
     if output is None:
         print(raw)
@@ -155,16 +318,21 @@ if __name__ == "__main__":
     actions = parser.add_subparsers(dest="command", required=True)
     runner = actions.add_parser("run", help="run the tests in the current working directory")
     runner.add_argument("--progress", type=Path, help="exclusive, temporary timing file for the bundle verifier")
+    runner.add_argument("--group", choices=(*BUNDLE_GROUPS, *REPO_GROUPS), help="isolated test worker")
+    runner.add_argument("--parallel", action="store_true", help="run the offline shell cases before the parallel repository groups")
     actions.add_parser("check", help="compare Windows and Linux reports").add_argument(
         "--bundled", action="store_true", help="label the summary for the DSH ZIP")
     args = parser.parse_args()
     try:
         if args.command == "run":
-            if args.progress is None:
-                run()
+            in_ci = os.environ.get("GITHUB_ACTIONS") == "true" and Path.cwd().resolve() == Path(__file__).resolve().parents[1]
+            if not args.group and not args.progress and (args.parallel or in_ci):
+                parallel_repository()
+            elif args.progress is None:
+                run(group=args.group)
             else:
                 with args.progress.open("x", encoding="utf-8") as progress:
-                    run(progress)
+                    run(progress, group=args.group)
         else:
             check(bundled=args.bundled)
     except (OSError, ValueError) as error:

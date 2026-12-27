@@ -5,6 +5,7 @@ from pathlib import Path
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import measure_soak as soak
 
 
@@ -78,3 +79,96 @@ class SoakProbe(unittest.TestCase):
                 runner.seed_tasks()
             self.assertEqual(probe.phases["seed_tasks"]["commit_dml"], 1)
             self.assertNotIn("write_transaction", probe.phases)
+
+    @unittest.skipUnless(hasattr(sqlite3, "SQLITE_BUSY"), "Requires SQLite error codes")
+    def test_admission_probe_separates_short_dispatch_from_readers_and_occupancy(self):
+        from collections import Counter, defaultdict
+        from contextlib import closing
+        import board
+        from measure_contention import meter
+
+        samples = defaultdict(list)
+        admissions = {}
+        connect = meter("dispatch", samples, [], Counter(), admissions)
+        with closing(connect(":memory:")) as conn, conn:
+            board.begin_read(conn)
+        self.assertEqual(admissions, {})
+        for short in (False, True, True):
+            with closing(connect(":memory:")) as conn, conn:
+                board.begin_write(conn, dispatch=short)
+                conn.execute("CREATE TABLE example (id)")
+                conn.execute("INSERT INTO example VALUES(1)")
+        self.assertEqual(admissions["short_begins"], 2)
+        self.assertGreater(admissions["first_short_ns"], 0)
+        self.assertEqual(samples["held"], [a + b for a, b in zip(samples["write_body"], samples["commit"])])
+        self.assertEqual(len(samples["held"]), 3)
+
+    def test_contention_exposure_distinguishes_preexisting_writes(self):
+        from measure_contention import exposure
+        rows = {"writer0": {"samples": {"write": [2, 4, 6]}, "progress": [4, 8, 18]},
+                "writer1": {"samples": {}, "progress": []},
+                "dispatch": {"progress": [6]}, "reader0": {"progress": [2]}}
+        self.assertEqual(exposure(rows, 6), {"before": 1, "overlap": 1, "after": 1})
+        self.assertEqual(exposure(rows, None), {"before": 3, "overlap": 0, "after": 0})
+
+    def test_message_cost_probe_rejects_crossed_and_missing_evidence(self):
+        from measure_message_io import verify_pair, message
+        import json
+        expected = message(4, 601)
+        row = [5, expected.actor, expected.to, expected.task, expected.body]
+        event = [expected.actor, expected.task, json.dumps({"recipient": expected.to, "message_id": 5})]
+        verify_pair(expected, 5, row, event)
+        for wrong in (None, [expected.actor, "unrelated", event[2]],
+                      [expected.actor, expected.task, '{"message_id":6}']):
+            with self.assertRaises(ValueError):
+                verify_pair(expected, 5, row, wrong)
+        for raw in ("true", "1.0", '501, "message_id":1'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                verify_pair(expected, 1, [1, *row[1:]], [*event[:2],
+                            '{"recipient":' + json.dumps(expected.to) + ',"message_id":' + raw + '}'])
+
+    def test_trigger_trace_entries_do_not_inflate_committed_row_changes(self):
+        from contextlib import closing
+        from unittest.mock import patch
+        import measure_sqlite as probe
+        with patch.dict(probe.phases, clear=True), patch.dict(probe.totals, clear=True), \
+                closing(probe.metered(":memory:")) as conn:
+            conn.executescript("CREATE TABLE data(n INTEGER); INSERT INTO data VALUES(1); "
+                               "CREATE TRIGGER guard BEFORE UPDATE ON data WHEN NEW.n<0 "
+                               "BEGIN SELECT RAISE(ABORT,'negative'); END;")
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("UPDATE data SET n=2")
+            with self.assertRaises(sqlite3.IntegrityError), conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("UPDATE data SET n=3")
+                conn.execute("UPDATE data SET n=-1")
+            self.assertEqual(conn.execute("SELECT n FROM data").fetchone()[0], 2)
+            self.assertEqual(probe.totals["committed_row_changes"], 1)
+
+    def test_read_polling_does_not_contaminate_writes_on_the_same_connection(self):
+        from collections import Counter, defaultdict
+        from contextlib import closing
+        import board
+        from measure_contention import meter
+        samples, admissions = defaultdict(list), {}
+        connect = meter("dispatch", samples, [], Counter(), admissions)
+        with closing(connect(":memory:")) as db:
+            with db:
+                board.begin_read(db)
+            with db:
+                board.begin_write(db)
+                db.execute("CREATE TABLE example (id)")
+                db.execute("INSERT INTO example VALUES(1)")
+            with db:
+                board.begin_read(db)
+        self.assertEqual(admissions, {})
+        self.assertEqual(len(samples["begin"]), 1)
+        self.assertEqual(len(samples["held"]), 1)
+        self.assertEqual(len(samples["write"]), 1)
+        self.assertEqual(len(samples["snapshot"]), 2)
+
+    def test_progress_window_includes_final_silence_and_excludes_drain(self):
+        self.assertEqual(soak.window_gap(10, 20, [11, 14, 91]), 6)
+        self.assertEqual(soak.window_gap(10, 20, []), 10)
+        self.assertEqual(soak.window_gap(10, 20, [19, 20]), 9)
