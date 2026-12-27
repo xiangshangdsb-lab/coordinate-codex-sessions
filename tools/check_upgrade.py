@@ -24,8 +24,8 @@ PROGRESS_INTERVAL = 30
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.22", V1),
-    ("dsh-codex-task", "v2.2.32", V2),
+    ("codex-team", "v1.6.23", V1),
+    ("dsh-codex-task", "v2.2.33", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
 NOTES = "\ufeff# 自定义说明  \r\n".encode()
