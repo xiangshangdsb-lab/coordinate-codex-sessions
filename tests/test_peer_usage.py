@@ -462,6 +462,20 @@ with ledger.session():
         self.assertEqual((report["coverage"], report["responses"], report["conflicts"]), ("unknown", 0, 0))
         self.assertTrue(all(value is None for value in report["tokens"].values()))
 
+    def test_rollout_does_not_mislabel_sources_or_depend_on_arrival_order(self):
+        self.ledger.bind("thread", "turn")
+        self.ledger.record_rollout("thread", "turn", [self.rollout()])
+        self.assertEqual(self.ledger.summary()["source"], "token_usage_record")
+        self.ledger.observe(raw())
+        self.ledger.observe(raw("r2"))
+        report = self.ledger.summary()
+        self.assertEqual(set(report["source"].split(" + ")), {"token_usage_record", "rawResponse/completed"})
+        self.assertEqual(report["tokens"]["total"], 30)
+        with closing(sqlite3.connect(self.directory / "usage.sqlite3")) as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.ledger.record_rollout("thread", "turn", [self.rollout("r2"), self.rollout()])
+            self.assertEqual(self.ledger.summary(), report)
+
     def test_rollout_validates_counters_and_preserves_missing_cache_write(self):
         self.ledger.bind("thread", "turn")
         events = []

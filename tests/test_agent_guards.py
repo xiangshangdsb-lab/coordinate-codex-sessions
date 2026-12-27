@@ -70,6 +70,24 @@ class AgentGuards(unittest.TestCase):
             self.assertEqual(rows[leaf]["status"], "pending")
             self.assertNotIn("finished", rows[leaf])
 
+    def test_refresh_rejects_a_foreign_page_even_if_turn_omits_thread_id(self):
+        root, child, leaf = self.cold_history()
+        original = self.rpc._request.side_effect
+        del self.history[child]["threadId"]
+
+        def request(method, params, timeout):
+            page = original(method, params, timeout)
+            if method == "thread/turns/list":
+                page["threadId"] = root
+            return page
+
+        self.rpc._request.side_effect = request
+        with self.assertRaisesRegex(ValueError, "thread"):
+            self.ledger.refresh(self.rpc, time.monotonic() + 5)
+        saved = NativeAgents(self.ledger.path, {root}).agents
+        self.assertEqual(saved[child]["status"], "pending")
+        self.assertNotIn(leaf, saved)
+
     def test_refresh_cannot_finish_child_from_another_threads_turn(self):
         root, child, leaf = self.cold_history()
         self.history[child]["threadId"] = root
