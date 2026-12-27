@@ -34,14 +34,19 @@ class MemberReceipts(unittest.TestCase):
 
     def run_batch(self, notifications, *, result="answer", terminal="completed", verified=True,
                   conflict=False, sibling=False, host_mode=None, root=None, team=True, ack=True, starts_first=False,
-                  after_completion=(), streamed=False):
+                  after_completion=(), streamed=False, delayed_check=False):
         root = root or self.worker
         rpc = PeerRPC(self.home, codex=sys.executable, team_members=team, inherit_permissions=team,
                       register_v1_roots=host_mode is None, host_mode=host_mode)
         self.addCleanup(rpc.close)
         grant = Mock()
         grant.parameters.return_value = {}
-        grant.verify_turn.side_effect = lambda *args: True if verified else self.deny()
+        def check(*args):
+            if delayed_check and grant.verify_turn.call_count == 1:
+                return False
+            return True if verified else self.deny()
+
+        grant.verify_turn.side_effect = check
         rpc.host_permissions = grant if team else None
         self.sent = []
         self.updates = []
@@ -206,6 +211,18 @@ class MemberReceipts(unittest.TestCase):
                 self.run_batch([], sibling=True, starts_first=True,
                                after_completion=[incoming, self.event(self.worker, self.turn)])
                 self.assertFalse(self.updates)
+
+    def test_disputed_finals_cannot_be_rearmed_by_a_later_permission_check(self):
+        for text in (" ", "different", "answer"):
+            for before_terminal in (True, False):
+                with self.subTest(text=text, before_terminal=before_terminal):
+                    final = {"method": "item/completed", "params": {
+                        "threadId": self.worker, "turnId": self.turn,
+                        "item": {"type": "agentMessage", "phase": "final_answer", "text": text}}}
+                    notice = self.event(self.worker, self.turn)
+                    self.run_batch([final] if before_terminal else [], sibling=True, starts_first=True,
+                                   delayed_check=True, after_completion=[notice] if before_terminal else [final, notice])
+                    self.assertEqual(len(self.updates), int(text == "answer"))
 
     def test_optional_receipt_does_not_execute_or_lose_queued_tools(self):
         tool = {"id": 83, "method": "item/tool/call", "params": {"threadId": self.worker}}
