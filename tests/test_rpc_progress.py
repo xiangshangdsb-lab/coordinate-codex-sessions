@@ -56,6 +56,27 @@ class RPCProgress(unittest.TestCase):
         self.rpc.host_permissions.parameters.return_value = {}
         self.rpc.host_permissions.verify_turn.side_effect = verify
 
+    def test_deadline_between_permission_poll_and_receive_retains_batch_evidence(self):
+        self.verify_with(lambda path, root, turn: root == "ready")
+        for root in ("ready", "unverified", "busy"):
+            self.start(root)
+            if root != "busy":
+                self.finish(root)
+        receive = self.rpc._receive
+
+        def delayed_poll(deadline, *args, **kwargs):
+            if self.rpc.messages.empty():
+                # A delayed wakeup can expire the budget before Queue.get.
+                self.now = deadline
+            return receive(deadline, *args, **kwargs)
+
+        with patch.object(self.rpc, "_receive", side_effect=delayed_poll), \
+                self.assertRaisesRegex(PeerRPCError, "turn/completed: timed out") as caught:
+            self.rpc.run_turns(dict.fromkeys(("ready", "unverified", "busy"), "Inspect"), timeout=0.5)
+        self.assertEqual(self.now, 100.5)
+        self.assertEqual(caught.exception.completed_replies, {"ready": "ready result"})
+        self.assertEqual(set(caught.exception.unverified_replies), {"unverified"})
+
     def test_sibling_progress_does_not_trigger_repeated_rollout_reads(self):
         reads = []
 

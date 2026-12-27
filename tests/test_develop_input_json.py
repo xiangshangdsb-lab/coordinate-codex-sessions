@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from nested_inputs import invalid_arrays
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import develop
 
@@ -36,21 +38,21 @@ class DevelopmentInputJSON(unittest.TestCase):
         return receipt
 
     def test_deep_stdin_plan_records_failure_for_text_and_bom_bytes(self):
-        deep = "[" * 10_000 + "null" + "]" * 10_000
-        streams = {"text": io.StringIO(deep),
-                   "bytes": SimpleNamespace(buffer=io.BytesIO(("\ufeff" + deep).encode("utf-8")))}
-        for channel, stream in streams.items():
-            with self.subTest(channel=channel), patch.object(develop, "PeerRPC") as transport:
-                run = self.directory / channel
-                receipt = self.invoke(run, stream, 1)
-                self.assertEqual(receipt["status"], "failed")
-                self.assertIn("nested too deeply", receipt["error"])
-                self.assertEqual(receipt["workspace"], str(self.root))
-                self.assertEqual(receipt["run_dir"], str(run))
-                transport.assert_not_called()
-                self.assertFalse((run / "transaction.json").exists())
-                self.assertEqual((self.root / "a.txt").read_bytes(), b"original")
-                self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["a.txt"])
+        for deep, expected in invalid_arrays("Expected a plan JSON object"):
+            streams = {"text": io.StringIO(deep),
+                       "bytes": SimpleNamespace(buffer=io.BytesIO(("\ufeff" + deep).encode("utf-8")))}
+            for channel, stream in streams.items():
+                with self.subTest(channel=channel, size=len(deep)), patch.object(develop, "PeerRPC") as transport:
+                    run = self.directory / f"{channel}-{len(deep)}"
+                    receipt = self.invoke(run, stream, 1)
+                    self.assertEqual(receipt["status"], "failed")
+                    self.assertIn(expected, receipt["error"])
+                    self.assertEqual(receipt["workspace"], str(self.root))
+                    self.assertEqual(receipt["run_dir"], str(run))
+                    transport.assert_not_called()
+                    self.assertFalse((run / "transaction.json").exists())
+                    self.assertEqual((self.root / "a.txt").read_bytes(), b"original")
+                    self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["a.txt"])
 
     def test_large_shallow_bom_plan_keeps_complete_constraints_and_review(self):
         self.plan["goal"] = "Preserve all evidence 证据\n" * 3000

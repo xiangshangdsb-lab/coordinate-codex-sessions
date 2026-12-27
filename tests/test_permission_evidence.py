@@ -15,7 +15,7 @@ from peer_permissions import PermissionGrant
 from peer_rpc import PeerRPC, PeerRPCError
 
 
-class PermissionEvidence(unittest.TestCase):
+class PermissionFixture(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -33,16 +33,19 @@ class PermissionEvidence(unittest.TestCase):
             "active_permission_profile": {"id": ":workspace"},
         }
 
-    def run_report(self, reported, *, reviewer="user", profile=":workspace", mode="workspace-write"):
+    def run_report(self, reported, *, reviewer="user", profile=":workspace", mode="workspace-write",
+                   disabled_plugins=None):
         self.rpc = PeerRPC(self.home, codex=sys.executable, team_members=True, register_v1_roots=False)
         self.addCleanup(self.rpc.close)
         self.rpc.host_permissions = PermissionGrant(profile, mode, deepcopy(self.sandbox),
-                                                   deepcopy(self.approval), reviewer, "test")
+                                                   deepcopy(self.approval), reviewer, "test", disabled_plugins)
         self.ids = {name: str(uuid4()) for name in ("valid", "reported")}
         self.rpc.roots.update(self.ids.values())
         self.rpc.permissions = {root: {} for root in self.ids.values()}
         self.rpc._send = Mock()
         correct = deepcopy(self.context)
+        if disabled_plugins is not None:
+            correct["disabled_plugin_ids"] = disabled_plugins
         correct["approvals_reviewer"] = reviewer
         correct["active_permission_profile"] = {"id": profile} if profile else None
         for number, (name, context) in enumerate((("valid", correct), ("reported", reported)), 1):
@@ -61,9 +64,9 @@ class PermissionEvidence(unittest.TestCase):
             }})
         return self.rpc.run_turns(dict.fromkeys(self.ids.values(), "Inspect"), timeout=5)
 
-    def check_unverified(self, report, reason):
+    def check_unverified(self, report, reason, **options):
         with self.assertRaises(PeerRPCError) as caught:
-            self.run_report(report)
+            self.run_report(report, **options)
         error = caught.exception
         self.assertEqual(error.completed_replies, {self.ids["valid"]: "valid answer"})
         self.assertEqual(set(error.failed_turns), {self.ids["reported"]})
@@ -74,6 +77,8 @@ class PermissionEvidence(unittest.TestCase):
         self.assertEqual([call.args[0]["method"] for call in self.rpc._send.call_args_list],
                          ["turn/start", "turn/start"])
 
+
+class PermissionEvidence(PermissionFixture):
     def test_numeric_sandbox_flags_cannot_verify_as_booleans(self):
         for field, reason in (("network_access", "networkAccess"),
                               ("exclude_tmpdir_env_var", "excludeTmpdirEnvVar"),

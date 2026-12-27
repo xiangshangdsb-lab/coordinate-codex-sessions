@@ -1,4 +1,4 @@
-"""Relay Codex server requests through the coordinator of an owned run."""
+"""Relay Codex server requests and acknowledge verified results for an owned run."""
 
 import argparse
 import errno
@@ -18,6 +18,74 @@ FILE_CHANGE = "item/fileChange/requestApproval"
 LEGACY = {"execCommandApproval", "applyPatchApproval"}
 SUPPORTED = {MCP, USER_INPUT, PERMISSIONS, COMMAND, FILE_CHANGE, *LEGACY}
 MAX_JSON = 256 * 1024
+
+
+def _external_notifier():
+    """Leave host lifecycle handlers and unrecognized configurations alone."""
+    try:
+        import tomllib
+
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+        config = home / "config.toml"
+        if not home.is_absolute() or not config.is_file():
+            return False
+        with config.open("rb") as stream:
+            command = tomllib.load(stream).get("notify")
+    except (ImportError, OSError, ValueError, RecursionError):
+        return False
+    if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
+        return False
+    # Computer Use receives turn-ended for cleanup. It can wrap another notifier.
+    program = command[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return bool(program and not program.startswith(("codex-computer-use", "skycomputeruseclient"))
+                and "turn-ended" not in command)
+
+
+class MemberNotifications:
+    def __init__(self, managed):
+        self.enabled = managed and os.environ.get("CODEX_TEAM_KEEP_NOTIFICATIONS") != "1"
+        self.revisions = {}
+        self.pending = {}
+        self.status = {}
+
+    def options(self):
+        # The override applies only to this private worker process.
+        return ("-c", "notify=[]") if self.enabled and _external_notifier() else ()
+
+    def observe(self, params, active):
+        root = params.get("threadId")
+        if (not self.enabled or not isinstance(root, str) or root not in active
+                or root == os.environ.get("CODEX_THREAD_ID")):
+            return
+        state = params.get("readState")
+        if not isinstance(state, dict):
+            return
+        position, revision = state.get("firstUnread"), state.get("revision")
+        if (not isinstance(position, dict) or position.get("type") != "turn"
+                or not isinstance(position.get("turnId"), str)
+                or not isinstance(revision, str) or not revision.strip()):
+            return
+        # Never adopt a newer revision to retry an older result. The server
+        # rejects a stale revision if a user mark or another turn intervenes.
+        self.revisions.setdefault((root, position["turnId"]), revision)
+
+    def take(self, key):
+        revision = self.revisions.pop(key, None)
+        if revision is not None:
+            return {"threadId": key[0], "expectedRevision": revision, "operation": {"type": "read"}}
+
+    def accept(self, message):
+        request = message.get("id")
+        if "method" in message or type(request) is not int or request not in self.pending:
+            return False
+        key = self.pending.pop(request)
+        result = message.get("result")
+        state = result.get("readState") if isinstance(result, dict) else None
+        confirmed = ("error" not in message and isinstance(state, dict)
+                     and isinstance(state.get("revision"), str) and bool(state["revision"].strip())
+                     and state.get("firstUnread") is None)
+        self.status[key] = "read" if confirmed else "unconfirmed"
+        return True
 
 
 if os.name == "nt":

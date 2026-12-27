@@ -10,8 +10,8 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.21](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.21/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
-| DeepSeek Harness | [DSH-Codex Task v2.2.31](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.31/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
+| Codex | [Codex Team v1.6.22](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.22/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| DeepSeek Harness | [DSH-Codex Task v2.2.32](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.32/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
 
@@ -29,13 +29,21 @@
 
 ## 本次更新
 
+- **集中汇报。** 支持已读回执的 Codex 会自动清除组员本轮正常答复的未读蓝点，保留独立聊天和主聊天提醒。用户手动标记、失败和待处理决定会保留。[提醒范围与恢复设置](references/development.md#组员完成提醒)
+- **断线后接着干。** 已确认派工的回合与权限错误要成对核实。遇到另一回合的错误，不会据此永久否定原任务。找不到可信证据时保留现场，避免重复派工。
+- **桌面适配。** 修复新版 Windows 侧栏核验和测试收尾的写锁竞态。DSH 升级能识别自动折行的长路径，并保护桌面仍引用的模块。
+
+[查看本版验收范围和限制](CHANGELOG.md#组员提醒与回合核验)
+
+### 大任务板和旧版回退
+
 在大任务板上，用 `python scripts/board.py --db <任务板路径> page events --reverse --limit 64` 查看最新 64 条事件。也能按收件人或任务筛选，逐页读取公开快照。分页需要 Python 3.11 或更新版本。完整遍历期间若任务板发生变化，丢弃本次结果并重新开始。原有 `status` 和 `inbox` 仍可完整读取。
 
 批量导出用 `page snapshot --stream`。已核验的 JSON 直接用于输出，减少重复编码。原文、全局约束、独立审阅和送达回执保持完整。本地用量统计默认关闭。
 
 受保护的调研任务板经本版成功初始化后，旧程序写入发送意图时也会核对任务权限。若有未核清的启动回执，请用本版恢复并核实原回合，处理完再回退。单独安装新版不会扫描或改动旧任务板。
 
-[分页命令与错误处理](references/workflow.md#大任务板的分页读取) · [本次实测与限制](references/stream-cost.md) · [用量开关与恢复](references/delivery-usage.md) · [本次更新与验收范围](CHANGELOG.md#分页编码与旧版回退保护)
+[分页命令与错误处理](references/workflow.md#大任务板的分页读取) · [分页实测与限制](references/stream-cost.md) · [用量开关与恢复](references/delivery-usage.md) · [上一版更新](CHANGELOG.md#分页编码与旧版回退保护)
 
 [更新细节与校验值](CHANGELOG.md) · [安装、升级与恢复](references/guide.md) · [开发分工](references/development.md) · [调研](references/automatic.md) · [DSH 使用说明](references/dsh.md)
 

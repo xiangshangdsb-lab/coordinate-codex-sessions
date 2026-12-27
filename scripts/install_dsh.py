@@ -111,6 +111,16 @@ def profile_item_ids(text):
             yield field.group(3)
 
 
+def desktop_body(body):
+    """Undo only Desktop's line breaks inside generated double-quoted paths."""
+    for field, indent in (("name", 6), ("python", 8), ("codex", 8)):
+        # Escape pairs consume even runs before a lone backslash can wrap.
+        wrap = r"\\\n" + " " * (indent + 2) + r"(?=[^ \t\n])"
+        path = rf'^{" " * indent}{field}: "(?:[^"\\\n]|\\[^\n]|{wrap})*"$'
+        body = re.sub(path, lambda m: re.sub(wrap, "", m.group()), body, flags=re.M)
+    return body.rstrip("\n") + "\n"
+
+
 def merge_profile(data, addition, previous_hash=None):
     """Replace only our delimited top-level additive Cordis patch, retaining user bytes elsewhere."""
     bom = b"\xef\xbb\xbf" if data.startswith(b"\xef\xbb\xbf") else b""
@@ -131,7 +141,9 @@ def merge_profile(data, addition, previous_hash=None):
         match = re.search(pattern, original)
         if match and previous_hash:
             body = match.group(1).replace("\r\n", "\n")
-            if body != addition and hashlib.sha256(body.encode()).hexdigest() != previous_hash:
+            def matches(value):
+                return value == addition or hashlib.sha256(value.encode()).hexdigest() == previous_hash
+            if not matches(body) and not matches(desktop_body(body)):
                 raise ValueError("Locally edited DSH desktop block. Preserve your changes before updating.")
         patched, count = re.subn(pattern, lambda _: block(), original)
         if count != 1:
@@ -206,11 +218,13 @@ def install(home, headless_only=False, codex=None):
         hashes[DESKTOP_BASELINE] = old_overlay
     if updated != original:
         changes.append((profile, original_profile, updated))
+    # Unfold YAML continuations for reference checks only, including user entries.
+    references = re.sub(rb"\\\r?\n[ \t]*", b"", updated)
     for rel, old_hash in prior.items():
         alias = re.fullmatch(r"integrations/dsh/(?:index|project-routing|edit-routing)\.[0-9a-f]{16}\.cjs", rel)
         if rel in files or not (alias or rel in V1_ONLY):
             continue
-        if Path(rel).name.encode() in updated:
+        if (alias and headless_only) or Path(rel).name.encode() in references:
             # Keep tracking the alias until Desktop has switched away from it.
             hashes[rel] = old_hash
             continue

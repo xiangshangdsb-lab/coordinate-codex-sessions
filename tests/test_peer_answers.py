@@ -93,6 +93,23 @@ class PeerAnswers(unittest.TestCase):
             **self.completed(root + " answer"), "id": turn_id, "status": status,
         }}})
 
+    def test_malformed_turn_context_cannot_discard_other_verified_answers(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"CODEX_HOME": tmp}):
+            for malformed in ({"type": "turn_context", "payload": None}, {"type": "turn_context"},
+                              {"type": "turn_context", "payload": []}):
+                with self.subTest(record=malformed):
+                    rpc = self.streaming_batch(Path(tmp))
+                    self.stream_finished(rpc, "valid", 1)
+                    self.stream_finished(rpc, "unverified", 2)
+                    path = Path(rpc.rollout_paths["unverified"])
+                    header = path.read_text(encoding="utf-8").splitlines()[0]
+                    path.write_text(header + "\n" + json.dumps(malformed) + "\n", encoding="utf-8")
+                    with patch.object(rpc, "_send"), self.assertRaises(PeerRPCError) as caught:
+                        rpc.run_turns({"valid": "first", "unverified": "second"}, timeout=2)
+                    self.assertEqual(caught.exception.completed_replies, {"valid": "valid answer"})
+                    self.assertEqual(set(caught.exception.unverified_replies), {"unverified"})
+                    self.assertNotIn("last_verified_turn_id", rpc.permissions["unverified"])
+
     def test_stream_eof_preserves_verified_sibling_and_quarantines_permission_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"CODEX_HOME": tmp}):
             rpc = self.streaming_batch(Path(tmp))

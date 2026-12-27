@@ -328,6 +328,73 @@ class DesktopRecents(unittest.TestCase):
         c.cli.assert_not_called()
         self.sidebar.assert_not_called()
 
+    def _late_release(self, *, pinned=False, retained=False):
+        c = self.case
+        clock = [0.0]
+        removed = []
+
+        def launch(command, workspace, env):
+            with patch.dict(os.environ, env):
+                c.root, c.sibling = c.add_thread(), c.add_thread()
+                for root in (c.root, c.sibling):
+                    launcher.record_created(workspace, root)
+                    title = f"[CT:{root}] Test"
+                    with fixtures.database(c.state) as db:
+                        db.execute("UPDATE threads SET name=? WHERE id=?", (title, root))
+                    with fixtures.database(c.catalog) as db:
+                        db.execute("UPDATE local_thread_catalog SET display_title=? WHERE thread_id=?", (title, root))
+            c.lock = c.home / "thread-writer-locks" / f"{c.root}.lock"
+            c.lock.touch()
+            return {"status": "passed", "exit_code": 0}
+
+        def delete(args, **options):
+            root = args[-1]
+            removed.append(root)
+            if root == c.sibling and not retained:
+                c.lock.unlink()  # The fixture's writer releases its own marker.
+                if pinned:
+                    with fixtures.database(c.state) as db:
+                        db.execute("UPDATE threads SET is_pinned=1 WHERE id=?", (c.root,))
+            with patch.object(c, "root", root):
+                return c.delete_source(args, **options)
+
+        def advance(seconds):
+            clock[0] += seconds
+            self.assertLessEqual(clock[0], 18.0)
+
+        c.command.side_effect = launch
+        c.cli.side_effect = delete
+        c.owners.return_value = {"status": "no_owner_reported", "pids": []}
+        with patch.multiple(fixtures.store.time, monotonic=lambda: clock[0], sleep=advance):
+            code, result = self.invoke("run", "--workspace", str(c.workspace), "--", "fixture")
+        self.assertLessEqual(clock[0], 18.0)
+        c.command.assert_called_once()
+        if pinned or retained:
+            self.assertEqual((code, result["cleanup"]["status"]), (1, "pending"))
+            self.assertEqual(removed, [c.sibling])
+            self.assertTrue(c.paths[c.root].is_file())
+            self.assertEqual(c.lock.exists(), retained)
+            if pinned:
+                self.assertIn("pinned", result["cleanup"]["results"][c.root]["reason"].lower())
+            self.sidebar.assert_not_called()
+        else:
+            self.assertEqual((code, result["cleanup"]["status"]), (0, "complete"))
+            self.assertEqual(result["recents"]["status"], "checked")
+            self.assertNotIn("reason", result["cleanup"]["results"][c.root])
+            self.assertEqual(removed, [c.sibling, c.root])
+            self.assertEqual(self.invoke("finish")[0], 0)
+            self.assertEqual(removed, [c.sibling, c.root])
+            c.command.assert_called_once()
+
+    def test_late_writer_release_while_a_sibling_is_cleaned(self):
+        self._late_release()
+
+    def test_late_release_still_observes_a_new_pin(self):
+        self._late_release(pinned=True)
+
+    def test_sibling_cleanup_cannot_clear_a_persistent_marker(self):
+        self._late_release(retained=True)
+
     def test_desktop_persistent_markers_share_one_eighteen_second_budget(self):
         c = self.case
         elapsed = 0.0

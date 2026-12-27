@@ -68,6 +68,44 @@ with patch.object(dsh_work, "load", return_value={}), patch.object(
                 install(directory)
             self.assertEqual(profile.read_bytes(), edited)
 
+    def test_desktop_yaml_path_wrap_does_not_block_an_upgrade(self):
+        with tempfile.TemporaryDirectory() as directory:
+            current = install(directory)
+            profile = Path(current["desktop_profile"])
+            native = Path(current["native_overlay"])
+            before = native.read_text(encoding="utf-8")
+            # The Desktop YAML writer breaks a double-quoted path at the margin.
+            wrapped = before.replace("integrations", "integ\\\n        rations")
+            wrapped = wrapped.replace("codex: \"", "codex: \"\\\n          ")
+            self.assertNotEqual(wrapped, before)
+            outside = b"\xef\xbb\xbf# user rules\r\n"
+            profile.write_bytes(outside + (install_dsh.BEGIN + "\n" + wrapped + "\n" +
+                                          install_dsh.END + "\n").replace("\n", "\r\n").encode("utf-8"))
+            # A changed CLI path must still update the managed block.
+            newer = str(Path(directory) / "new" / "codex.exe")
+            with patch.object(install_dsh, "codex_executable", return_value=newer):
+                install(directory)
+                updated = profile.read_bytes()
+                self.assertTrue(updated.startswith(outside))
+                self.assertIn(json.dumps(newer, ensure_ascii=False).encode(), updated)
+                self.assertIn(native.read_bytes().replace(b"\n", b"\r\n"), updated)
+                install(directory)
+                self.assertEqual(updated, profile.read_bytes())
+
+    def test_wrapping_cannot_hide_changes_in_a_desktop_profile(self):
+        initial = install_dsh.overlay(Path("project"), ("index", "routing", "edits"), r"C:\path\codex.exe")
+        previous = hashlib.sha256(initial.encode()).hexdigest()
+        for edited in (initial.replace("codex.exe", "co\\\n          dex2.exe"),
+                       initial.replace(r"C:\\path", "C:\\\\\n          \\path"),
+                       initial.replace("config:", "con\\\n        fig:"),
+                       initial.replace("index", "ind\\\nex"),
+                       initial.replace("codex.exe", "co\\\n          dex.exe") + "# local\n"):
+            with self.subTest(edited=edited):
+                self.assertNotEqual(edited, initial)
+                profile = (install_dsh.BEGIN + "\n" + edited + install_dsh.END + "\n").encode()
+                with self.assertRaisesRegex(ValueError, "Locally edited"):
+                    merge_profile(profile, "- insert: []\n", previous)
+
     def test_headless_upgrade_preserves_desktop_until_full_upgrade(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory) / "home"
@@ -89,6 +127,38 @@ with patch.object(dsh_work, "load", return_value={}), patch.object(
                 install(home)
                 self.assertNotIn(old.name.encode(), profile.read_bytes())
                 self.assertFalse(old.exists())
+
+    def test_wrapped_desktop_aliases_survive_two_headless_upgrades(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "home"
+            initial = install(home)
+            profile = Path(initial["desktop_profile"])
+            root = Path(initial["skill"])
+            original = profile.read_bytes()
+            old = {}
+            for stem in ("index", "project-routing", "edit-routing"):
+                alias, = (root / "integrations/dsh").glob(stem + ".*.cjs")
+                old[alias] = alias.read_bytes()
+                name = alias.name.encode()
+                original = original.replace(name, name[:3] + b"\\\n        " + name[3:])
+            profile.write_bytes(b"\xef\xbb\xbf" + original.replace(b"\n", b"\r\n"))
+            wrapped = profile.read_bytes()
+            files = install_dsh.runtime_files(install_dsh.ROOT)
+            for path in files:
+                if path.endswith(".cjs"):
+                    files[path] += b"\n// upgraded\n"
+            with patch.object(install_dsh, "runtime_files", side_effect=lambda source: dict(files)):
+                for _ in range(2):
+                    install(home, headless_only=True)
+                    self.assertEqual(profile.read_bytes(), wrapped)
+                    records = json.loads((root / install_dsh.MANIFEST).read_bytes())
+                    for alias, data in old.items():
+                        self.assertTrue(alias.is_file(), alias.name)
+                        self.assertEqual(alias.read_bytes(), data)
+                        self.assertEqual(records[alias.relative_to(root).as_posix()], hashlib.sha256(data).hexdigest())
+                install(home)
+                for alias in old:
+                    self.assertFalse(alias.exists())
 
     def test_source_install_and_zip_use_the_same_runtime_modules(self):
         with tempfile.TemporaryDirectory() as directory:

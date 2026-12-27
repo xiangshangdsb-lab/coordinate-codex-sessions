@@ -8,7 +8,7 @@ import secrets
 import time
 
 import auto
-from peer_rpc import MissingPeerAnswers, PeerRPCError
+from peer_rpc import MissingPeerAnswers, PeerRPCError, unbound_history_failure
 
 
 def _encode(value):
@@ -228,6 +228,9 @@ class Checkpoint:
                 try:
                     turn = rpc.find_turn(root, markers[root][-1], timeout=remaining())
                 except PeerRPCError as exc:
+                    if unbound_history_failure(exc, root, sent[root]):
+                        blocked.append(root + ' historical failure has no matching turn ID')
+                        continue
                     record_error(exc)
                     raise
                 status = turn.get('status') if isinstance(turn, dict) else None

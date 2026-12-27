@@ -16,7 +16,7 @@ import time
 from auto_run import (AutoRunError, MAX_ROUTES, approved_disposition, decode_peer_json, diagnostic_text,
                       encode, route_disposition)
 from peer_interaction import pending_requests
-from peer_rpc import IncompleteLegacyHistory, MissingPeerAnswers, PeerRPC, PeerRPCError
+from peer_rpc import IncompleteLegacyHistory, MissingPeerAnswers, PeerRPC, PeerRPCError, unbound_history_failure
 from worker_models import LEGACY_V1_PRESETS, PRESETS, V1_PRESETS, options, reject_misplaced_profile
 
 V1_PROFILE_VERSION = 2
@@ -348,10 +348,13 @@ def _protected_turn(rpc, root, marker, prompt, schema, validate, remaining, path
             index = 0
             return rpc.find_turn(root, labels[index], timeout=remaining())
         except PeerRPCError as exc:
-            if root in exc.failed_turns and record.get("state") != "answered":
+            if root in exc.failed_turns:
                 index = labels.index(getattr(exc, "history_marker", labels[index]))
                 saved = record.get("turn_id") if record.get("marker") == labels[index] else None
-                save("failed", saved or getattr(exc, "history_turn_id", None), incomplete=exc)
+                if unbound_history_failure(exc, root, saved, verified=record.get("state") == "answered"):
+                    raise PeerRPCError(f"Cannot attribute the history failure to the saved stage: {exc}") from exc
+                if record.get("state") != "answered":
+                    save("failed", saved or getattr(exc, "history_turn_id", None), incomplete=exc)
             raise
 
     recovering = (bool(record) or legacy) and record.get("state") != "prepared"
