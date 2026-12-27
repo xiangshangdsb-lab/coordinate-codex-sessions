@@ -45,6 +45,8 @@ class MemberNotifications:
     def __init__(self, managed):
         self.enabled = managed and os.environ.get("CODEX_TEAM_KEEP_NOTIFICATIONS") != "1"
         self.revisions = {}
+        self.verified = {}
+        self.finals = {}
         self.pending = {}
         self.status = {}
 
@@ -67,7 +69,26 @@ class MemberNotifications:
             return
         # Never adopt a newer revision to retry an older result. The server
         # rejects a stale revision if a user mark or another turn intervenes.
-        self.revisions.setdefault((root, position["turnId"]), revision)
+        key = (root, position["turnId"])
+        self.revisions.setdefault(key, revision)
+        return key
+
+    def note_final(self, key, item):
+        """A conflicting explicit final disqualifies this turn even before permission verification."""
+        if (not self.enabled or not isinstance(item, dict) or item.get("type") != "agentMessage"
+                or item.get("phase") != "final_answer"):
+            return
+        text = item.get("text")
+        if (not isinstance(text, str) or not text.strip()
+                or (item.get("threadId", key[0]), item.get("turnId", key[1])) != key
+                or self.finals.setdefault(key, text) != text):
+            self.finals[key] = None
+            self.verified.pop(key, None)
+
+    def clear_batch(self):
+        self.finals.clear()
+        self.verified.clear()
+        self.revisions.clear()
 
     def take(self, key):
         revision = self.revisions.pop(key, None)

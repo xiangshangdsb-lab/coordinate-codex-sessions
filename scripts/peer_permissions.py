@@ -89,8 +89,8 @@ def _reviewer(value):
     return "auto_review" if value == "guardian_subagent" else value or "user"
 
 
-def read_turn_context(file, thread_id, turn_id=None):
-    """Read only settings for the exact persisted session and, when given, turn."""
+def read_turn_context(file, thread_id, turn_id=None, *, usage_records=None):
+    """Read settings for one session and optionally exact-turn response counters."""
     if not file:
         return None
     reported = _native_path(file)
@@ -110,6 +110,8 @@ def read_turn_context(file, thread_id, turn_id=None):
                 or not isinstance(first.get("payload"), dict) or first["payload"].get("id") != thread_id):
             return None
         for line in stream:
+            if usage_records is not None:
+                usage_records.read_line(line)
             if '"turn_context"' not in line:
                 continue
             try:
@@ -191,9 +193,9 @@ class PermissionGrant:
             raise ValueError("Codex did not confirm the coordinator's approval reviewer")
         return sandbox
 
-    def verify_turn(self, path, root, turn_id):
+    def verify_turn(self, path, root, turn_id, *, usage_records=None):
         try:
-            context = read_turn_context(path, root, turn_id)
+            context = read_turn_context(path, root, turn_id, usage_records=usage_records)
         except FileNotFoundError:
             return False
         if not context:

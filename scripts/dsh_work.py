@@ -14,7 +14,7 @@ from dsh_work_files import as_text, decode, edited, encode, install_one, local_n
 from file_transaction import settle_reviewed
 from peer_files import bind_workspace
 from peer_rpc import MissingPeerAnswers, PeerRPC, PeerRPCError
-from review_context import REVIEW_INSTRUCTIONS, ReviewBatch
+from review_context import BlockedAssignment, REVIEW_INSTRUCTIONS, ReviewBatch
 from worker_models import PRESETS, options, reject_misplaced_profile
 
 
@@ -114,7 +114,9 @@ def draft(task, proposal, before):
     if outcome not in {"edit", "satisfied", "blocked"} or not isinstance(edits, list):
         raise ValueError("Invalid author outcome")
     if outcome == "blocked":
-        raise ValueError(proposal["summary"])
+        if edits:
+            raise ValueError("Blocked work must return an empty edit list")
+        raise BlockedAssignment(proposal["summary"])
     if len(edits) > 256 or (outcome == "satisfied" and edits):
         raise ValueError("Invalid number of edits")
     grouped = {}
@@ -296,16 +298,21 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, workspace=Non
                                                    baseline=baseline) for label in pending}
             replies = collect_answers(rpc, prompts, deadline, PROPOSAL, directory, "authors", author_round)
             retry = []
+            blockers = {}
             for label in pending:
                 attempts[label] += 1
                 try:
                     answer = final_answer(replies, roots[label])
                     changes[label] = draft(tasks[label], answer, before)
                     proposals[label] = answer
+                except BlockedAssignment as error:
+                    blockers[label] = str(error)
                 except (ValueError, KeyError, TypeError) as error:
                     feedback[label] = str(error)
                     retry.append(label)
             write_json(directory / f"authors-{author_round}.json", proposals)
+            if blockers:
+                raise ValueError("Blocked assignments: " + json.dumps(blockers, ensure_ascii=False))
             pending = retry
             if pending:
                 continue

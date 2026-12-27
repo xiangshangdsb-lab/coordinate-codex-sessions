@@ -20,6 +20,10 @@ REVIEW_INSTRUCTIONS = (
 )
 
 
+class BlockedAssignment(ValueError):
+    """An author explicitly lacks a prerequisite. Repeating the prompt cannot supply it."""
+
+
 class ReviewBatch:
     """Keep full proposals for approval hashes and only shorten the prompts."""
 

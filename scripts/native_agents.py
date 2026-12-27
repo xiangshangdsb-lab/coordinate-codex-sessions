@@ -16,6 +16,7 @@ def valid(value):
 class NativeAgents:
     def __init__(self, path, roots):
         self.path, self.roots = path, roots
+        self._refresh_queue = None
         self.agents = json.loads(path.read_text(encoding="utf-8"))["agents"] if path.exists() else {}
         if not isinstance(self.agents, dict):
             raise ValueError("Invalid native agent receipt")
@@ -41,6 +42,12 @@ class NativeAgents:
             row = self.agents[child] = dict(parent=parent, root=root, seen=[], turns=[])
         elif row["parent"] != parent or self.root(child) != root:
             return
+        if self._refresh_queue is not None and source != "turn/completed" and status != "pending":
+            # A parent history can contain both start and completion. Neither
+            # proves the new child's lineage or rules out a deeper branch.
+            if "status" in row:
+                return
+            status = "pending"
         if source == "turn/completed" and (turn == row.get("previous")
                                            or row.get("active", turn) != turn):
             return
@@ -63,6 +70,8 @@ class NativeAgents:
             row["finished"] = turn
         if reopen or old == "pending" or (old == "completed" and status in ("failed", "interrupted")):
             row.update(status=status, source=source, turn=turn)
+            if status == "pending" and self._refresh_queue is not None:
+                self._refresh_queue.append(child)
         for key in ("model", "reasoningEffort", "agentPath"):
             if isinstance(item.get(key), str):
                 row.setdefault(key, item[key])
@@ -95,7 +104,8 @@ class NativeAgents:
                             reopen=follow and status == "pending")
 
     def turn(self, thread, turn):
-        if not self.root(thread) or not isinstance(turn, dict) or not isinstance(turn.get("id"), str):
+        if (not isinstance(turn, dict) or turn.get("threadId", thread) != thread
+                or not isinstance(turn.get("id"), str) or not self.root(thread)):
             return
         for item in turn.get("items") or []:
             self.item(thread, turn["id"], item)
@@ -108,7 +118,8 @@ class NativeAgents:
 
     def latest(self, child, turn):
         row = self.agents[child]
-        if not isinstance(turn, dict) or row["status"] != "pending":
+        if (not isinstance(turn, dict) or turn.get("threadId", child) != child
+                or row["status"] != "pending"):
             return
         tid = turn.get("id")
         if not isinstance(tid, str) or not tid or tid in row["turns"]:
@@ -130,25 +141,43 @@ class NativeAgents:
 
     def refresh(self, rpc, deadline):
         """Inspect pending histories without resuming a thread or taking its writer lock."""
+        pending = [key for key, row in self.agents.items() if row["status"] == "pending"]
+        self._refresh_queue = pending
+        try:
+            self._refresh_pending(rpc, deadline, pending)
+        finally:
+            self._refresh_queue = None
+
+    def _refresh_pending(self, rpc, deadline, pending):
         # Parent links are fixed for a thread. Share verified ancestors only
         # within this pass, so a later refresh still checks the host afresh.
         verified = set()
-        for child, row in list(self.agents.items()):
-            if row["status"] != "pending" or not self.root(child):
+        inspected = set()
+        # update() appends newly pending children as histories are consumed.
+        for child in pending:
+            if child in inspected or self.agents[child]["status"] != "pending" or not self.root(child):
                 continue
+            inspected.add(child)
             # Verify each edge against the host, including any intermediates.
             current = child
             while current not in self.roots and current not in verified:
-                meta = rpc._request("thread/read", {"threadId": current},
-                                    deadline - time.monotonic())["thread"]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                meta = rpc._request("thread/read", {"threadId": current}, remaining)["thread"]
                 parent = self.agents[current]["parent"]
                 if meta.get("id") != current or meta.get("parentThreadId") != parent:
                     raise ValueError("The host did not confirm native agent lineage")
                 verified.add(current)
                 current = parent
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
             page = rpc._request("thread/turns/list", {
                 "threadId": child, "limit": 1, "itemsView": "full", "sortDirection": "desc",
-            }, deadline - time.monotonic())
+            }, remaining)
+            if page.get("threadId", child) != child:
+                raise ValueError("Unexpected native agent thread in history")
             if page.get("data"):
                 self.latest(child, page["data"][0])
 
@@ -183,7 +212,7 @@ class NativeAgents:
                     }, min(remaining, 0.5))
                 except PeerRPCError:
                     continue
-                if isinstance(page, dict) and page.get("data"):
+                if isinstance(page, dict) and page.get("threadId", key) == key and page.get("data"):
                     self.latest(key, page["data"][0])
             if any(self.agents[key]["status"] == "pending" for key in pending):
                 time.sleep(min(0.15, max(0, end - time.monotonic())))

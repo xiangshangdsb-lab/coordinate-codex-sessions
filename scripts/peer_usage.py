@@ -1,6 +1,6 @@
 """Read observed raw host token counters for a run, without starting any project work.
 
-Only rawResponse/completed identifies a single upstream completion. The separate
+Use rawResponse/completed or bound token_usage_record events. The separate
 thread/tokenUsage/updated stream can cover many turns, include estimates or
 repeat its last increment. Never turn it, arbitrary metadata, or text into usage.
 """
@@ -54,6 +54,50 @@ def select_usage(params):
     if not all(map(_valid_id, ids.values())):
         return None
     return {**ids, "usage": _counts(params.get("usage"))}
+
+
+def _sample(event, thread, turn):
+    if not isinstance(event, dict) or event.get("type") != "token_usage_record":
+        return None
+    data = event.get("payload")
+    if (not isinstance(data, dict) or data.get("thread_id") != thread or data.get("turn_id") != turn
+            or data.get("session_id", thread) != thread or event.get("session_id", thread) != thread
+            or not _valid_id(data.get("response_id")) or not isinstance(data.get("usage"), dict)):
+        return None
+    usage = data["usage"]
+    counts = _counts({key: usage[name + "_tokens"] for key, name in _FIELDS.items()
+                      if name + "_tokens" in usage})
+    if counts is not None:
+        return _key(data["response_id"]), json.dumps(counts, separators=(",", ":"))
+
+
+class RolloutSamples:
+    """Bounded projection during permission verification. Retain no event data."""
+
+    def __init__(self, thread, turn):
+        self.thread, self.turn = thread, turn
+        self.samples = {}
+
+    def add(self, event):
+        sample = _sample(event, self.thread, self.turn)
+        if sample is None:
+            return
+        response, counts = sample
+        if response in self.samples or len(self.samples) < 4096:
+            snapshots = self.samples.setdefault(response, set())
+            if len(snapshots) < 2:
+                snapshots.add(counts)
+
+    def read_line(self, line):
+        if len(line) <= 65536 and '"token_usage_record"' in line:
+            try:
+                self.add(json.loads(line))
+            except (ValueError, RecursionError):
+                pass  # Missing or torn accounting records are not permission evidence.
+
+
+def _has_rollout(db):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rollout'").fetchone()
 
 
 def _key(*parts):
@@ -163,7 +207,13 @@ def usage_summary(directory):
             report["bound_turns"] = len(bound)
             owners = set()
             totals = dict.fromkeys(_FIELDS.values(), 0)
-            for owner, counts, conflict in db.execute("SELECT owner, counts, conflict FROM responses"):
+            query = "SELECT owner, counts, conflict, 0 FROM responses"
+            if _has_rollout(db):
+                query = ("SELECT owner, counts, conflict, rollout.id IS NOT NULL "
+                         "FROM responses LEFT JOIN rollout USING(id)")
+            sources = set()
+            for owner, counts, conflict, local_sample in db.execute(query):
+                sources.add("token_usage_record" if local_sample else "rawResponse/completed")
                 if owner not in bound or conflict not in (0, 1):
                     raise ValueError("Invalid response binding")
                 if conflict or counts is None:
@@ -180,6 +230,8 @@ def usage_summary(directory):
                         totals[name] = None
                     elif totals[name] is not None:
                         totals[name] += data[key]
+            if sources:
+                report["source"] = " + ".join(sorted(sources))
             if report["responses"]:
                 report.update(turns_with_usage=len(owners), coverage="partial", tokens=totals)
             return report
@@ -289,6 +341,47 @@ class UsageLedger:
                 snapshots = early.setdefault(key, set())
                 if counts is not None and len(snapshots) < 2:
                     snapshots.add(counts)
+
+    def record_rollout(self, thread, turn, records):
+        if not _valid_id(thread) or not _valid_id(turn) or self._unavailable:
+            return
+        owner = _key(thread, turn)
+        try:
+            # Never run a caller's iterator under the RPC lock or a transaction.
+            if isinstance(records, RolloutSamples):
+                if (thread, turn) != (records.thread, records.turn):
+                    return
+                batch = records
+            else:
+                batch = RolloutSamples(thread, turn)
+                for event in records:
+                    batch.add(event)
+            samples = batch.samples
+        except Exception:
+            return  # A failed provider must not interrupt host work.
+        if not samples:
+            return
+        with self._lock:
+            if self._unavailable:
+                return
+            try:
+                with self._database() as db:
+                    if db is None or not db.execute("SELECT 1 FROM turns WHERE id=?", (owner,)).fetchone():
+                        return
+                    for response, snapshots in samples.items():
+                        row = db.execute("SELECT owner, counts, conflict FROM responses WHERE id=?",
+                                         (response,)).fetchone()
+                        if row and (row[2] or (row[0] == owner and snapshots == {row[1]})):
+                            continue
+                        if not db.in_transaction:
+                            _writer(db)
+                            db.execute("CREATE TABLE IF NOT EXISTS rollout(id BLOB PRIMARY KEY) WITHOUT ROWID")
+                        for counts in snapshots:
+                            _record(db, owner, response, counts)
+                        db.execute("INSERT OR IGNORE INTO rollout SELECT ? FROM turns WHERE id=?",
+                                   (response, owner))
+            except _ERRORS:
+                self._unavailable = True
 
     def summary(self):
         with self._lock:
