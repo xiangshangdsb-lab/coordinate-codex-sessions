@@ -33,10 +33,12 @@ public class FakePattern {
     public Node Owner, ListNode, Replacement;
     public bool KeepMounted;
     public int Collapses, Expands, Scrolls;
+    public int MissedLayoutUpdates;
     public bool DeferCollapse, DeferExpand;
     private Action publish;
     public void ScrollIntoView() {
         Scrolls++;
+        if (MissedLayoutUpdates > 0) { MissedLayoutUpdates--; return; }
         var next = publish;
         publish = null;
         if (next != null) next();

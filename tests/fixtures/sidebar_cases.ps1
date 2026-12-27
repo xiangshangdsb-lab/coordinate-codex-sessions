@@ -630,7 +630,8 @@ $results = @(foreach ($caseName in $expectations.Keys) {
 $results += @(foreach ($scenario in 'late-target','still-mounted','closed','empty','absent',
         'other-folded','other-loading','other-folded-with-list','other-folded-disabled',
         'other-folded-no-refresh','seen-before','other-folded-target','issued','protected',
-        'delayed-collapse','delayed-expand','other-delayed-both','no-scroll-provider') {
+        'delayed-collapse','delayed-expand','other-delayed-both','no-scroll-provider',
+        'occluded-collapse','occluded-expand','stalled-provider') {
     $RefreshOnly = $true
     $RecentsScope = $scenario -like 'other-*'
     $recentsOnly = $false
@@ -674,6 +675,9 @@ $results += @(foreach ($scenario in 'late-target','still-mounted','closed','empt
     $toggle.KeepMounted = $scenario -eq 'still-mounted'
     $toggle.DeferCollapse = $scenario -in 'delayed-collapse','other-delayed-both'
     $toggle.DeferExpand = $scenario -in 'delayed-expand','other-delayed-both','no-scroll-provider'
+    if ($scenario -eq 'occluded-collapse') { $toggle.DeferCollapse = $true; $toggle.MissedLayoutUpdates = 1 }
+    if ($scenario -eq 'occluded-expand') { $toggle.DeferExpand = $true; $toggle.MissedLayoutUpdates = 2 }
+    if ($scenario -eq 'stalled-provider') { $toggle.DeferExpand = $true; $toggle.MissedLayoutUpdates = 50 }
     if ($scenario -ne 'no-scroll-provider') { $section.header.Patterns['scroll'] = $toggle }
     if ($scenario -eq 'closed') {
         $toggle.ExpandCollapseState = 'Collapsed'
@@ -713,6 +717,9 @@ $results += @(foreach ($scenario in 'late-target','still-mounted','closed','empt
     } elseif (!$RefreshOnly) {
         $pass = $pass -and !$toggle.Collapses -and !$toggle.Expands -and
             $status -eq 'returned' -and !$remaining.Count -and $recentsOnly
+    } elseif ($scenario -eq 'stalled-provider') {
+        $pass = $pass -and $status -eq 'blocked' -and $toggle.Scrolls -eq 3 -and
+            $toggle.Collapses -eq 1 -and $toggle.Expands -eq 1
     } elseif ($scenario -eq 'no-scroll-provider') {
         $pass = $pass -and $status -eq 'blocked' -and !$toggle.Scrolls -and
             $toggle.Collapses -eq 1 -and $toggle.Expands -eq 1
@@ -724,8 +731,9 @@ $results += @(foreach ($scenario in 'late-target','still-mounted','closed','empt
             $toggle.ExpandCollapseState -eq 'Expanded' -and $toggle.ListNode.Parent -eq $section.owner -and
             $section.owner.Children.Contains($toggle.ListNode)
     }
-    if ($scenario -like '*delayed-*') {
-        $expectedScrolls = if ($scenario -eq 'other-delayed-both') { 2 } else { 1 }
+    if ($scenario -like '*delayed-*' -or $scenario -like 'occluded-*') {
+        $expectedScrolls = if ($scenario -eq 'occluded-expand') { 3 }
+            elseif ($scenario -in 'other-delayed-both','occluded-collapse') { 2 } else { 1 }
         $pass = $pass -and $toggle.Scrolls -eq $expectedScrolls -and $status -eq 'returned' -and
             $refreshed -is [bool] -and $refreshed -and !$remaining.Count
     } elseif ($scenario -in 'late-target','absent','other-folded','seen-before','other-folded-target') {
