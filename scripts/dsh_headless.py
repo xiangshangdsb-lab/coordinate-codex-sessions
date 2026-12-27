@@ -116,17 +116,19 @@ def collect(stream, observation, *, verifier=None, project=None):
                     attempted = tool != "codex_delegate" and any(tag in command_text for tag in
                                                                 ("dsh_check.py", "DSH_CHECK_EXIT="))
                     pending[event.get("callId")] = (tool, arguments, str(details.get("description", ""))[:160],
-                                                    sorted(applied), attempted, revision)
+                                                    sorted(applied), attempted, revision,
+                                                    event.get("truncated", False) is not False)
             elif kind == "tool_result":
                 call_id = event.get("callId")
                 if call_id in writes:
                     writes.remove(call_id)
                     invalidate_checks()
                     continue
-                tool, arguments, summary, coverage, attempted, started = pending.pop(
-                    call_id, (None, None, "", [], False, None))
+                tool, arguments, summary, coverage, attempted, started, partial = pending.pop(
+                    call_id, (None, None, "", [], False, None, False))
+                partial = partial or event.get("truncated", False) is not False
                 output = event.get("result")
-                if tool == "codex_delegate" and isinstance(output, str):
+                if tool == "codex_delegate" and not partial and isinstance(output, str):
                     try:
                         receipt = json.loads(output)
                     except ValueError:
@@ -139,7 +141,7 @@ def collect(stream, observation, *, verifier=None, project=None):
                 if started != revision or writes:
                     continue
                 receipt = None
-                if coverage and arguments and isinstance(output, str) and project is not None:
+                if not partial and coverage and arguments and isinstance(output, str) and project is not None:
                     receipt = check_receipt(output, arguments, project)
                 if receipt and receipt.get("verification") == "process_exit" and type(receipt.get("exit")) is int:
                     observation.setdefault("project_checks", []).append(
@@ -147,7 +149,9 @@ def collect(stream, observation, *, verifier=None, project=None):
                          "tool_status": event.get("status")})
                 elif coverage and attempted:
                     record = {"description": summary, "after_runs": coverage}
-                    if receipt and receipt.get("verification") == "unverified":
+                    if partial:
+                        record["reason"] = "DSH truncated the check command or its result"
+                    elif receipt and receipt.get("verification") == "unverified":
                         record["reason"] = receipt.get("reason")
                         record["wrapper_exit"] = receipt.get("wrapper_exit")
                     observation.setdefault("unverified_checks", []).append(record)
@@ -158,7 +162,7 @@ def collect(stream, observation, *, verifier=None, project=None):
             elif kind == "final":
                 observation["answer"] = event.get("text")
     finally:
-        for _tool, _arguments, summary, coverage, attempted, started in pending.values():
+        for _tool, _arguments, summary, coverage, attempted, started, _partial in pending.values():
             if coverage and attempted and started == revision:
                 observation.setdefault("unverified_checks", []).append({"description": summary, "after_runs": coverage})
 

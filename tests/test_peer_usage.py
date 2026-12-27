@@ -406,5 +406,112 @@ with ledger.session():
                 self.assertIsNone(ledger.summary()["tokens"]["total"])
 
 
+    @staticmethod
+    def rollout(response="r1", thread="thread", turn="turn", **changes):
+        usage = dict(input_tokens=10, cached_input_tokens=4, cache_write_input_tokens=2,
+                     output_tokens=5, reasoning_output_tokens=3, total_tokens=15)
+        return dict(type="token_usage_record", payload=dict(
+            thread_id=thread, turn_id=turn, response_id=response, usage={**usage, **changes}))
+
+    def test_rollout_and_raw_share_response_identity_across_restarts(self):
+        self.ledger.bind("thread", "turn")
+        self.ledger.observe(raw())
+        events = [self.rollout(), self.rollout("r2"), self.rollout("r2")]
+        self.ledger.record_rollout("thread", "turn", iter(events))
+        report = usage_summary(self.directory)
+        self.assertEqual(report["coverage"], "partial")
+        self.assertEqual((report["bound_turns"], report["turns_with_usage"],
+                          report["responses"], report["conflicts"]), (1, 1, 2, 0))
+        self.assertEqual(report["tokens"], dict(input=20, cached_input=8, cache_write_input=4,
+                                                output=10, reasoning_output=6, total=30))
+        restarted = UsageLedger(self.directory)
+        restarted.observe(raw("r2"))
+        restarted.record_rollout("thread", "turn", events)
+        self.assertEqual(usage_summary(self.directory), report)
+
+    def test_rollout_conflicts_stay_quarantined_without_losing_other_responses(self):
+        self.ledger.bind("thread", "turn")
+        self.ledger.observe(raw())
+        self.ledger.record_rollout("thread", "turn", [
+            self.rollout(cached_input_tokens=1), self.rollout("r2"), self.rollout("good")])
+        self.ledger.observe(raw("r2", reasoningOutputTokens=1))
+        restarted = UsageLedger(self.directory)
+        restarted.record_rollout("thread", "turn", [self.rollout(), self.rollout("r2")])
+        restarted.observe(raw())
+        report = usage_summary(self.directory)
+        self.assertEqual((report["conflicts"], report["responses"]), (2, 1))
+        self.assertEqual(report["tokens"]["total"], 15)
+
+    def test_rollout_requires_existing_binding_and_exact_event_owner(self):
+        self.ledger.record_rollout("thread", "turn", [self.rollout("early")])
+        self.assertEqual(usage_summary(self.directory)["bound_turns"], 0)
+        for pair in (("thread", "turn"), ("other", "turn"), ("thread", "other")):
+            self.ledger.bind(*pair)
+        message = self.rollout("message")
+        message["type"] = "response_item"
+        message["payload"]["text"] = json.dumps(self.rollout("quoted"))
+        aggregate = self.rollout("aggregate")
+        payload = aggregate["payload"]
+        payload["total_token_usage"] = payload.pop("usage")
+        events = [self.rollout("foreign", thread="other"), self.rollout("stale", turn="other"),
+                  message, aggregate, dict(type="event_msg", payload=dict(
+                      type="token_count", info=dict(last_token_usage=self.rollout()["payload"]["usage"])))]
+        events.extend(self.rollout(value) for value in (None, False, 1, [], "", " ", "id\n", "x" * 513))
+        self.ledger.record_rollout("thread", "turn", events)
+        report = usage_summary(self.directory)
+        self.assertEqual((report["coverage"], report["responses"], report["conflicts"]), ("unknown", 0, 0))
+        self.assertTrue(all(value is None for value in report["tokens"].values()))
+
+    def test_rollout_does_not_mislabel_sources_or_depend_on_arrival_order(self):
+        self.ledger.bind("thread", "turn")
+        self.ledger.record_rollout("thread", "turn", [self.rollout()])
+        self.assertEqual(self.ledger.summary()["source"], "token_usage_record")
+        self.ledger.observe(raw())
+        self.ledger.observe(raw("r2"))
+        report = self.ledger.summary()
+        self.assertEqual(set(report["source"].split(" + ")), {"token_usage_record", "rawResponse/completed"})
+        self.assertEqual(report["tokens"]["total"], 30)
+        with closing(sqlite3.connect(self.directory / "usage.sqlite3")) as db:
+            db.execute("BEGIN IMMEDIATE")
+            self.ledger.record_rollout("thread", "turn", [self.rollout("r2"), self.rollout()])
+            self.assertEqual(self.ledger.summary(), report)
+
+    def test_rollout_validates_counters_and_preserves_missing_cache_write(self):
+        self.ledger.bind("thread", "turn")
+        events = []
+        for field in self.rollout()["payload"]["usage"]:
+            for value in (None, False, -1, 1.5, "1", 2**63):
+                events.append(self.rollout(str(len(events)), **{field: value}))
+            if field != "cache_write_input_tokens":
+                event = self.rollout(str(len(events)))
+                del event["payload"]["usage"][field]
+                events.append(event)
+        events.extend([self.rollout("sum", total_tokens=14), self.rollout("cache", cached_input_tokens=9),
+                       self.rollout("reason", reasoning_output_tokens=6)])
+        self.ledger.record_rollout("thread", "turn", events)
+        self.assertEqual(usage_summary(self.directory)["coverage"], "unknown")
+        valid = self.rollout("valid")
+        del valid["payload"]["usage"]["cache_write_input_tokens"]
+        self.ledger.record_rollout("thread", "turn", [valid])
+        report = usage_summary(self.directory)
+        self.assertEqual(report["responses"], 1)
+        self.assertEqual(report["tokens"], dict(input=10, cached_input=4, cache_write_input=None,
+                                                output=5, reasoning_output=3, total=15))
+
+    def test_rollout_private_identifiers_and_metadata_are_not_persisted(self):
+        thread, turn = "private-thread", "private-turn"
+        self.ledger.bind(thread, turn)
+        event = self.rollout("private-response", thread, turn, prompt="private-prompt")
+        event["payload"]["metadata"] = {"key": "private-key"}
+        event["content"] = "private-content"
+        self.ledger.record_rollout(thread, turn, [event])
+        report = usage_summary(self.directory)
+        self.assertEqual(report["tokens"]["total"], 15)
+        self.assertNotIn("private-", json.dumps(report))
+        for file in self.directory.rglob("*"):
+            if file.is_file():
+                self.assertNotIn(b"private-", file.read_bytes())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -18,7 +18,7 @@ from file_transaction import settle_reviewed
 from peer_files import bind_workspace
 from peer_interaction import pending_requests
 from peer_rpc import MissingPeerAnswers, PeerRPC, PeerRPCError
-from review_context import REVIEW_INSTRUCTIONS, ReviewBatch
+from review_context import BlockedAssignment, REVIEW_INSTRUCTIONS, ReviewBatch
 from worker_models import V1_PRESETS, options, reject_misplaced_profile
 
 
@@ -129,7 +129,9 @@ def draft(task, proposal, before):
     if outcome not in {"edit", "satisfied", "blocked"} or not isinstance(edits, list):
         raise ValueError("Invalid author outcome")
     if outcome == "blocked":
-        raise ValueError(proposal["summary"])
+        if edits:
+            raise ValueError("Blocked work must return an empty edit list")
+        raise BlockedAssignment(proposal["summary"])
     if len(edits) > 256 or (outcome == "satisfied" and edits):
         raise ValueError("Invalid number of edits")
     grouped = {}
@@ -488,6 +490,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
         except PeerRPCError as exc:
             save_peer_evidence(directory, "authors", round_number, exc)
             raise
+        blockers = {}
         for label in pending:
             try:
                 if roots[label] not in replies:
@@ -495,9 +498,14 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                 answer = peer_reply(replies[roots[label]], "Worker")
                 changes[label] = draft(by_id[label], answer, before)
                 proposals[label] = answer
+            except BlockedAssignment as exc:
+                feedback[label] = blockers[label] = str(exc)
             except (ValueError, KeyError, TypeError, RecursionError) as exc:
                 feedback[label] = str(exc)
         write_json(directory / f"proposals-{round_number}.json", proposals)
+        # Legacy dispatches may already contain an independently signed correction.
+        if blockers and (cp is None or not cp.has_recorded_batch):
+            raise ValueError("Blocked assignments: " + json.dumps(blockers, ensure_ascii=False))
         if len(proposals) != len(tasks):
             continue
         # A revision can invalidate an earlier approval across a module boundary.

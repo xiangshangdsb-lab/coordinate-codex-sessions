@@ -33,14 +33,20 @@ class MemberReceipts(unittest.TestCase):
             "threadId": root, "readState": {"revision": revision, "firstUnread": {"type": "turn", "turnId": turn}}}}
 
     def run_batch(self, notifications, *, result="answer", terminal="completed", verified=True,
-                  conflict=False, sibling=False, host_mode=None, root=None, team=True, ack=True, starts_first=False):
+                  conflict=False, sibling=False, host_mode=None, root=None, team=True, ack=True, starts_first=False,
+                  after_completion=(), streamed=False, delayed_check=False):
         root = root or self.worker
         rpc = PeerRPC(self.home, codex=sys.executable, team_members=team, inherit_permissions=team,
                       register_v1_roots=host_mode is None, host_mode=host_mode)
         self.addCleanup(rpc.close)
         grant = Mock()
         grant.parameters.return_value = {}
-        grant.verify_turn.side_effect = lambda *args: True if verified else self.deny()
+        def check(*args):
+            if delayed_check and grant.verify_turn.call_count == 1:
+                return False
+            return True if verified else self.deny()
+
+        grant.verify_turn.side_effect = check
         rpc.host_permissions = grant if team else None
         self.sent = []
         self.updates = []
@@ -78,9 +84,16 @@ class MemberReceipts(unittest.TestCase):
             if index == 1:
                 for event in notifications:
                     rpc.messages.put(event)
+            answer = {"type": "agentMessage", "phase": "final_answer", "text": result}
+            if streamed:
+                rpc.messages.put({"method": "item/completed", "params": {
+                    "threadId": member, "turnId": turn_id, "item": answer}})
             rpc.messages.put({"method": "turn/completed", "params": {"threadId": member, "turn": {
-                "id": turn_id, "status": terminal if index == 1 else "completed", "items": [
-                    {"type": "agentMessage", "phase": "final_answer", "text": result}]}}})
+                "id": turn_id, "status": terminal if index == 1 else "completed",
+                "items": [] if streamed else [answer]}}})
+            if index == 1:
+                for event in after_completion:
+                    rpc.messages.put(event)
         return rpc.run_turns(dict.fromkeys(targets, "Inspect"), timeout=2)
 
     @staticmethod
@@ -132,6 +145,91 @@ class MemberReceipts(unittest.TestCase):
         self.assertEqual(answers, {self.worker: "answer", self.other: "answer"})
         self.assertEqual(self.finished_at_update, [{(self.worker, self.turn)}])
         self.assertEqual(self.rpc.notices.status, {(self.worker, self.turn): "read"})
+
+    def test_queued_receipt_after_completion_uses_first_revision_once(self):
+        events = [self.event(self.worker, self.turn, rev) for rev in ("first", "first", "later")]
+        for sibling in (False, True):
+            for conflict in (False, True):
+                with self.subTest(sibling=sibling, conflict=conflict):
+                    expected = {self.worker: "answer"}
+                    if sibling:
+                        expected[self.other] = "answer"
+                    self.assertEqual(self.run_batch([], after_completion=events, starts_first=True,
+                                                    sibling=sibling, conflict=conflict), expected)
+                    self.assertEqual(self.sent, ["turn/start"] * len(expected) + ["thread/readState/update"])
+                    self.assertEqual(self.updates, [{"threadId": self.worker, "expectedRevision": "first",
+                                                     "operation": {"type": "read"}}])
+                    self.assertEqual(self.finished_at_update, [{(self.worker, self.turn)}])
+                    self.assertEqual(self.rpc.notices.status, {
+                        (self.worker, self.turn): "unconfirmed" if conflict else "read"})
+
+    def test_queued_receipt_requires_matching_turn_and_valid_answer(self):
+        manual = self.event(self.worker, self.turn)
+        manual["params"]["readState"]["firstUnread"] = {"type": "threadStart"}
+        for event in (manual, self.event(self.worker, "another-turn")):
+            with self.subTest(event=event):
+                self.assertEqual(self.run_batch([], after_completion=[event], sibling=True, starts_first=True),
+                                 {self.worker: "answer", self.other: "answer"})
+                self.assertEqual(self.sent, ["turn/start"] * 2)
+        for options in (dict(verified=False), dict(result="  "), dict(terminal="failed"),
+                        dict(terminal="interrupted")):
+            with self.subTest(options=options):
+                with self.assertRaises(PeerRPCError):
+                    self.run_batch([], after_completion=[self.event(self.worker, self.turn)],
+                                   sibling=True, starts_first=True, **options)
+                self.assertEqual(self.sent, ["turn/start"] * 2)
+
+    def test_late_notice_cannot_skip_conflicting_terminal_information(self):
+        for status, text in (("failed", "answer"), ("completed", "different")):
+            with self.subTest(status=status):
+                dispute = {"method": "turn/completed", "params": {"threadId": self.worker, "turn": {
+                    "id": self.turn, "status": status, "items": [
+                        {"type": "agentMessage", "phase": "final_answer", "text": text}]}}}
+                self.run_batch([], after_completion=[dispute, self.event(self.worker, self.turn)])
+                self.assertFalse(self.updates)
+
+    def test_late_notice_cannot_confirm_a_replaced_or_blank_streamed_answer(self):
+        for sibling in (False, True):
+            for text in ("  ", "replacement"):
+                with self.subTest(sibling=sibling, text=text):
+                    update = {"method": "item/completed", "params": {
+                        "threadId": self.worker, "turnId": self.turn,
+                        "item": {"type": "agentMessage", "phase": "final_answer", "text": text}}}
+                    try:
+                        self.run_batch([], streamed=True, sibling=sibling, starts_first=True,
+                                       after_completion=[update, self.event(self.worker, self.turn)])
+                    except PeerRPCError:
+                        self.assertTrue(sibling and not text.strip())
+                    self.assertFalse(self.updates)
+
+    def test_late_conflicting_final_cannot_hide_behind_completed_snapshot(self):
+        for text in (" ", "changed"):
+            with self.subTest(text=text):
+                incoming = {"method": "item/completed", "params": {
+                    "threadId": self.worker, "turnId": self.turn,
+                    "item": {"type": "agentMessage", "phase": "final_answer", "text": text}}}
+                self.run_batch([], sibling=True, starts_first=True,
+                               after_completion=[incoming, self.event(self.worker, self.turn)])
+                self.assertFalse(self.updates)
+
+    def test_disputed_finals_cannot_be_rearmed_by_a_later_permission_check(self):
+        for text in (" ", "different", "answer"):
+            for before_terminal in (True, False):
+                with self.subTest(text=text, before_terminal=before_terminal):
+                    final = {"method": "item/completed", "params": {
+                        "threadId": self.worker, "turnId": self.turn,
+                        "item": {"type": "agentMessage", "phase": "final_answer", "text": text}}}
+                    notice = self.event(self.worker, self.turn)
+                    self.run_batch([final] if before_terminal else [], sibling=True, starts_first=True,
+                                   delayed_check=True, after_completion=[notice] if before_terminal else [final, notice])
+                    self.assertEqual(len(self.updates), int(text == "answer"))
+
+    def test_optional_receipt_does_not_execute_or_lose_queued_tools(self):
+        tool = {"id": 83, "method": "item/tool/call", "params": {"threadId": self.worker}}
+        reply = {"id": 51, "result": {}}
+        self.assertEqual(self.run_batch([], after_completion=[tool, reply]), {self.worker: "answer"})
+        self.assertEqual(self.sent, ["turn/start"])
+        self.assertEqual([self.rpc.messages.get_nowait() for _ in range(2)], [tool, reply])
 
     def test_new_revision_cannot_replace_original_even_on_conflict(self):
         events = [self.event(self.worker, self.turn, rev) for rev in ("first", "second")]

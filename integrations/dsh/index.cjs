@@ -52,6 +52,39 @@ const parameters = {
   }
 };
 
+// Reject overlapping inputs before allocating a run ID. The Python bridge
+// remains authoritative for path validation, Unicode case folding and binding.
+function checkEditScope(tasks) {
+  if (!Array.isArray(tasks) || tasks.length < 2 || tasks.length > 8)
+    throw new Error("Assign 2–8 independent tasks.");
+  const writes = [];
+  const reads = [];
+  const overlaps = input => writes.some(file =>
+    input === file || input.startsWith(file + "/") || file.startsWith(input + "/"));
+  const paths = list => {
+    if (!Array.isArray(list) || list.length > 32 ||
+        list.some(x => typeof x !== "string" || !x || x.length > 2048))
+      throw new Error("Use up to 32 relative paths per files or read_files list.");
+    return list.map(file => file.toLowerCase());
+  };
+  for (const task of tasks) {
+    const owned = paths(task?.files);
+    if (task.role === "check" ? owned.length : !owned.length)
+      throw new Error("An author needs writable files. A check role must have files=[].");
+    for (const file of owned) {
+      if (overlaps(file)) throw new Error("Overlapping write assignment. Give each file one owner.");
+      writes.push(file);
+    }
+    reads.push(...paths(task.read_files === undefined ? [] : task.read_files));
+  }
+  if (!writes.length) throw new Error("An edit requires an author. Use research for read-only work.");
+  for (const input of reads) {
+    if (overlaps(input))
+      throw new Error("read_files overlaps a write assignment. Keep only unchanged inputs there. " +
+        "Review the other proposals in this wave or schedule dependent changes in a later wave.");
+  }
+}
+
 function launch(python, codex, workspace, directory, request, requestId) {
   const args = ["-X", "utf8", bridge, "--workspace", workspace, "--run-dir", directory];
   if (requestId) args.push("--respond", requestId);
@@ -91,6 +124,33 @@ async function waitBriefly(job, signal) {
   }
 }
 
+function renderReceipt(_args, result) {
+  // DSH headless bounds each event string to 8 KiB, not 8,192 characters.
+  // Keep the applied run identifiable without parsing broken JSON. The actual
+  // work receipt, its approvals and any pending interactions stay untouched.
+  const text = value => [{ type: "text", text: value }];
+  const full = JSON.stringify(result);
+  if (result?.status !== "applied" || result.mode !== "edit" || result.requests?.length ||
+      Buffer.byteLength(full) <= 8192) return text(full);
+
+  const clipped = new Set(result.truncated_fields || []);
+  const view = { ...result, changed_file_count: result.changed_file_count ?? result.changed_files?.length };
+  const preview = () => JSON.stringify({ ...view, truncated_fields: [...clipped] });
+  view.evidence = Object.fromEntries(Object.entries(result.evidence || {}).map(([task, row]) =>
+    [task, { approved: row.approved, round: row.round, author_thread_id: row.author_thread_id,
+      reviewer_thread_id: row.reviewer_thread_id }]));
+  clipped.add("evidence");
+  let output = preview();
+  for (const field of ["changed_files", "workers", "workspace", "evidence", "result_file"]) {
+    if (Buffer.byteLength(output) <= 8192) break;
+    if (!(field in view)) continue;
+    delete view[field];
+    clipped.add(field);
+    output = preview();
+  }
+  return text(output);
+}
+
 function apply(ctx, config) {
   const jobs = new Map();
   const runRoot = process.env.COORDINATE_RUNS_ROOT || path.join(
@@ -101,8 +161,7 @@ function apply(ctx, config) {
     name: "codex_delegate",
     description: "Delegate to independent Codex sessions. Use edit with 2–8 disjoint file assignments or research with a goal. Poll status with run_id and relay pending requests in the main chat. Use respond with the same run_id, request_id and the user's answer or approval. Then verify the deliverable with project tests.",
     parameters,
-    output: { schema: { type: "object", additionalProperties: true },
-      render: (_args, result) => [{ type: "text", text: JSON.stringify(result) }] },
+    output: { schema: { type: "object", additionalProperties: true }, render: renderReceipt },
     async execute(args, exec) {
       exec.signal?.throwIfAborted();
       const session = exec.agent?.session;
@@ -157,6 +216,7 @@ function apply(ctx, config) {
         if (args.profile !== undefined) request.profile = args.profile;
         request.host_mode = policy.mode;
         if (Buffer.byteLength(JSON.stringify(request)) > 256 * 1024) throw new Error("Request exceeds 256 KiB.");
+        if (request.mode === "edit") checkEditScope(request.tasks);
         await fs.mkdir(parent, { recursive: true, mode: 0o700 });
         exec.signal?.throwIfAborted();
         runId = randomUUID();

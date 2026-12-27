@@ -558,6 +558,29 @@ function Assert-OpenList($list, $absence = $false) {
     } else { throw 'unverified list owner' }
 }
 
+function Sync-RecentsHeader($original) {
+    # An occluded Desktop window can stop publishing UIA layout changes.
+    # Ask only the same authenticated Recents header to bring itself into view.
+    $window = Get-Window
+    $heads = @(Get-Cached $window $headingCondition | Where-Object { $_.Cached.ClassName -cmatch $toggleClass })
+    if ($heads.Count -ne 1 -or ![Automation]::Compare($window, $original[0]) -or
+        ![Automation]::Compare($heads[0], $original[3]) -or !$heads[0].Current.IsEnabled -or
+        ![Automation]::Compare((Get-HeadingRoot $heads[0]), $original[4]) -or
+        ![Automation]::Compare($walker.GetParent($original[4]), $original[2])) { throw 'view changed' }
+    $ancestor = $walker.GetParent($original[2])
+    while ($ancestor -and ![Automation]::Compare($ancestor, $window) -and
+           ![Automation]::Compare($ancestor, $original[1])) {
+        $ancestor = $walker.GetParent($ancestor)
+    }
+    if (!$ancestor -or ![Automation]::Compare($ancestor, $original[1]) -or
+        !$original[1].Current.IsEnabled -or $original[1].Current.IsOffscreen -or
+        !$original[2].Current.IsEnabled) { throw 'sidebar changed' }
+    $scroll = $null
+    if ($heads[0].TryGetCurrentPattern([ScrollItemPattern]::Pattern, [ref]$scroll)) {
+        $scroll.ScrollIntoView()
+    }
+}
+
 function Update-Recents {
     $original = $view.anchors
     $section = $original[2]
@@ -569,6 +592,7 @@ function Update-Recents {
         for ($attempt = 0; $attempt -lt 40; $attempt++) {
             if ($pattern.Current.ExpandCollapseState -eq [ExpandCollapseState]::Collapsed -and
                 !$section.FindAll([TreeScope]::Descendants, $listCondition).Count) { break }
+            if ($attempt -in 4,12,24) { Sync-RecentsHeader $original }
             Start-Sleep -Milliseconds 50
         }
         if ($attempt -eq 40) { throw 'Recents still mounted' }
@@ -588,6 +612,7 @@ function Update-Recents {
             }
             if ($ready) { break }
         }
+        if ($attempt -in 4,12,24) { Sync-RecentsHeader $original }
         Start-Sleep -Milliseconds 50
     }
     if ($attempt -eq 40) { throw 'Recents not loaded' }

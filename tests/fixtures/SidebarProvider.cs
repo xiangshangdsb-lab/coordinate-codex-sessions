@@ -5,6 +5,7 @@ public enum ControlType { Window, Button, List, ListItem, Hyperlink, Group, Text
 public enum TreeScope { Children, Descendants }
 public enum ExpandCollapseState { Collapsed, Expanded, PartiallyExpanded, LeafNode }
 public class ExpandCollapsePattern { public const string Pattern = "expand"; }
+public class ScrollItemPattern { public const string Pattern = "scroll"; }
 public class InvokePattern { public const string Pattern = "invoke"; }
 public class ValuePattern { public const string Pattern = "value", ValueProperty = "value"; }
 public class SelectionItemPattern { public const string Pattern = "selection"; }
@@ -31,9 +32,23 @@ public class FakePattern {
     public Node DetachOnInvoke;
     public Node Owner, ListNode, Replacement;
     public bool KeepMounted;
-    public int Collapses, Expands;
+    public int Collapses, Expands, Scrolls;
+    public int MissedLayoutUpdates;
+    public bool DeferCollapse, DeferExpand;
+    private Action publish;
+    public void ScrollIntoView() {
+        Scrolls++;
+        if (MissedLayoutUpdates > 0) { MissedLayoutUpdates--; return; }
+        var next = publish;
+        publish = null;
+        if (next != null) next();
+    }
     public void Collapse() {
         Collapses++;
+        if (DeferCollapse) { publish = ApplyCollapse; return; }
+        ApplyCollapse();
+    }
+    private void ApplyCollapse() {
         ExpandCollapseState = ExpandCollapseState.Collapsed;
         if (!KeepMounted) {
             Owner.Children.Remove(ListNode);
@@ -42,6 +57,10 @@ public class FakePattern {
     }
     public void Expand() {
         Expands++;
+        if (DeferExpand) { publish = ApplyExpand; return; }
+        ApplyExpand();
+    }
+    private void ApplyExpand() {
         ExpandCollapseState = ExpandCollapseState.Expanded;
         if (ListNode.Parent == null) {
             ListNode = Replacement ?? ListNode;

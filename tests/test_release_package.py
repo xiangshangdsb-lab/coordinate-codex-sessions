@@ -16,6 +16,37 @@ import publish_releases
 
 
 class ReleasePackageTests(unittest.TestCase):
+    def test_previous_dsh_rollback_checks_the_exact_preserved_helper(self):
+        # v2.2.32 never owned this file. Its installer leaves a newer copy
+        # alone on rollback. Verify that one file in addition to the old tree.
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            profile = home / "profiles/desktop/cordis.patch.yml"
+            profile.parent.mkdir(parents=True)
+            profile.write_bytes(check_upgrade.NOTES + b"---\r\n- id: existing\r\n...\r\n")
+            source, payload = check_upgrade.release(
+                ROOT / "dist/v2.2.32/dsh-codex-task.zip", home / "old", False)
+            check_upgrade.install(home, source, True)
+            count = check_upgrade.verify(home, payload, True)
+            skill = home / check_upgrade.SKILL
+            helper = skill / "scripts/desktop_recents.ps1"
+            frozen = (ROOT / "scripts/desktop_recents.ps1").read_bytes()
+            helper.write_bytes(frozen)
+            with self.assertRaisesRegex(AssertionError, "extra / missing"):
+                check_upgrade.verify(home, payload, True)
+            self.assertEqual(check_upgrade.verify(home, payload, True, retained_sidebar=frozen), count)
+            extra = skill / "scripts/unexpected.ps1"
+            extra.write_bytes(frozen)
+            with self.assertRaisesRegex(AssertionError, "extra / missing"):
+                check_upgrade.verify(home, payload, True, retained_sidebar=frozen)
+            extra.unlink()
+            helper.write_bytes(frozen + b"changed")
+            with self.assertRaisesRegex(AssertionError, "sidebar"):
+                check_upgrade.verify(home, payload, True, retained_sidebar=frozen)
+            helper.unlink()
+            with self.assertRaisesRegex(AssertionError, "sidebar"):
+                check_upgrade.verify(home, payload, True, retained_sidebar=frozen)
+
     def test_routing_hash_strips_only_one_trailing_crlf(self):
         import json
 

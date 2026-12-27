@@ -34,8 +34,9 @@ class PermissionFixture(unittest.TestCase):
         }
 
     def run_report(self, reported, *, reviewer="user", profile=":workspace", mode="workspace-write",
-                   disabled_plugins=None):
-        self.rpc = PeerRPC(self.home, codex=sys.executable, team_members=True, register_v1_roots=False)
+                   disabled_plugins=None, ledger=None):
+        self.rpc = PeerRPC(self.home, codex=sys.executable, team_members=True, register_v1_roots=False,
+                           run_directory=ledger)
         self.addCleanup(self.rpc.close)
         self.rpc.host_permissions = PermissionGrant(profile, mode, deepcopy(self.sandbox),
                                                    deepcopy(self.approval), reviewer, "test", disabled_plugins)
@@ -55,6 +56,24 @@ class PermissionFixture(unittest.TestCase):
             path.parent.mkdir(exist_ok=True)
             rows = [{"type": "session_meta", "payload": {"id": root}},
                     {"type": "turn_context", "payload": {**context, "turn_id": turn_id}}]
+            if ledger:
+                payload = {"thread_id": root, "turn_id": turn_id, "response_id": "private-" + name,
+                           "session_id": root, "usage": {"input_tokens": 10, "cached_input_tokens": 4,
+                           "output_tokens": 2, "reasoning_output_tokens": 1, "total_tokens": 12}}
+                rows.extend([{"type": "token_usage_record", "payload": payload},
+                             {"type": "token_usage_record", "payload": dict(
+                                 payload, response_id="disputed")},
+                             {"type": "token_usage_record", "payload": dict(
+                                 payload, response_id="disputed", metadata="turn_context",
+                                 usage=dict(payload["usage"], cached_input_tokens=3))},
+                             {"type": "token_usage_record", "payload": dict(payload, turn_id="old",
+                                                                            response_id="wrong-turn")},
+                             {"type": "token_usage_record", "payload": dict(payload, session_id="other",
+                                                                            response_id="wrong-session")},
+                             {"type": "token_usage_record", "payload": dict(
+                                 payload, response_id="bad-cache-write",
+                                 usage=dict(payload["usage"], cache_write_input_tokens=False))},
+                             {"type": "response_item", "payload": dict(payload, response_id="quoted")}])
             path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
             self.rpc.rollout_paths[root] = str(path)
             self.rpc.messages.put({"id": number, "result": {"turn": {"id": turn_id}}})
@@ -79,6 +98,29 @@ class PermissionFixture(unittest.TestCase):
 
 
 class PermissionEvidence(PermissionFixture):
+    def test_only_explicitly_enabled_verified_local_records_are_counted(self):
+        from peer_usage import usage_summary
+        for raw, local in (("0", "0"), ("1", "0"), ("0", "1"), ("1", "true"), ("1", "1")):
+            with self.subTest(raw=raw, local=local), patch.dict(
+                    os.environ, COORDINATE_HOST_USAGE=raw, COORDINATE_ROLLOUT_USAGE=local):
+                directory = self.home / (raw + "-" + local)
+                directory.mkdir()
+                with self.assertRaises(PeerRPCError) as rejected:
+                    self.run_report(dict(self.context, approval_policy="never"), ledger=directory)
+                self.assertEqual(rejected.exception.completed_replies, {self.ids["valid"]: "valid answer"})
+                self.assertIn(self.ids["reported"], rejected.exception.failed_turns)
+                summary = usage_summary(directory)
+                self.assertEqual(summary["bound_turns"], 2 if raw == "1" else 0)
+                if raw == local == "1":
+                    self.assertEqual((summary["source"], summary["coverage"]), ("token_usage_record", "partial"))
+                    self.assertEqual((summary["responses"], summary["tokens"]["total"]), (1, 12))
+                    self.assertEqual(summary["conflicts"], 1)
+                    self.assertNotIn(b"private-", (directory / "usage.sqlite3").read_bytes())
+                else:
+                    self.assertEqual(summary["coverage"], "unknown")
+                    self.assertIsNone(summary["tokens"]["total"])
+                self.assertIsNone(self.rpc._child_environment().get("COORDINATE_ROLLOUT_USAGE"))
+
     def test_numeric_sandbox_flags_cannot_verify_as_booleans(self):
         for field, reason in (("network_access", "networkAccess"),
                               ("exclude_tmpdir_env_var", "excludeTmpdirEnvVar"),

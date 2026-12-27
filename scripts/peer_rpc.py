@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -102,8 +103,9 @@ _ISOLATED_PEER_INSTRUCTIONS = (
 _TEAM_PEER_INSTRUCTIONS = (
     "Deliver your assignment against its goal, constraints and acceptance criteria. Judge evidence "
     "independently, correct mistakes within scope and verify again. Respect user stops, solo requests, "
-    "approval requirements, read-only roles and assigned project and scratch paths. Use available "
-    "Codex host tools and permissions. Report only actual reads and checks, distinguishing static "
+    "approval requirements, read-only roles and assigned project and scratch paths. You and your native assistants can use "
+    "the host's enabled web search, browsing, MCP, Skills, Apps, plugins, hooks, terminal, code and "
+    "file tools within your grants. Report actual reads and checks, distinguishing static "
     "review from execution. Ask your immediate parent for missing material. Do not run develop.py "
     "or auto.py, start another App Server or contact other roots. "
     "Work directly on simple or host-limited tasks. When parallel work or independent validation "
@@ -193,6 +195,23 @@ def _error_summary(error):
     return "Codex reported a failure"
 
 
+class _Inbox(Queue):
+    """Only the RPC consumer touches replay. The reader keeps appending normally."""
+
+    def __init__(self):
+        super().__init__()
+        self.replay = deque()
+
+    def get(self, block=True, timeout=None):
+        return self.replay.popleft() if self.replay else super().get(block, timeout)
+
+    def qsize(self):
+        return len(self.replay) + super().qsize()
+
+    def empty(self):
+        return not self.replay and super().empty()
+
+
 class PeerRPC:
     # The text transport accepts self-contained research evidence. No external
     # reference resolution, host cache or shared conversation is required.
@@ -220,6 +239,7 @@ class PeerRPC:
         if run_directory is not None and os.environ.get("COORDINATE_HOST_USAGE") == "1":
             from peer_usage import UsageLedger
             self.usage = UsageLedger(run_directory)
+        self.local_usage = self.usage is not None and os.environ.get("COORDINATE_ROLLOUT_USAGE") == "1"
         if not self.codex:
             raise PeerRPCError("Codex executable was not found" +
                                (f" at {executable}; re-run the DSH installer" if executable else ""))
@@ -255,7 +275,7 @@ class PeerRPC:
         self.deadline = deadline
         self.process = None
         self.reader = None
-        self.messages = Queue()
+        self.messages = _Inbox()
         self.stream_closed = False
         self.request_id = 0
         self.responses = {}
@@ -277,11 +297,11 @@ class PeerRPC:
     def __enter__(self):
         if self.process is not None:
             raise PeerRPCError("The Codex app-server is already open")
-        self.messages = Queue()
+        self.messages = _Inbox()
         self.stream_closed = False
         self.reader = None
         self.notices.pending.clear()
-        self.notices.revisions.clear()
+        self.notices.clear_batch()
         self.responses.clear()
         self.agent_outputs.clear()
         self.finished_turns.clear()
@@ -337,6 +357,7 @@ class PeerRPC:
     def _child_environment(self):
         env = os.environ.copy()
         env.pop("COORDINATE_HOST_USAGE", None)
+        env.pop("COORDINATE_ROLLOUT_USAGE", None)
         if self.proxy:
             env["HTTP_PROXY"] = env["HTTPS_PROXY"] = self.proxy
             if os.name != "nt":
@@ -455,7 +476,7 @@ class PeerRPC:
         self._late_usage()
         self.working_roots.clear()
         self.notices.pending.clear()
-        self.notices.revisions.clear()
+        self.notices.clear_batch()
         self._pending_titles.clear()
 
     def _late_usage(self):
@@ -628,8 +649,7 @@ class PeerRPC:
             return
         params = message.get("params")
         if method == "thread/readState/changed":
-            if isinstance(params, dict):
-                self.notices.observe(params, self.working_roots)
+            self._observe_member(params, deadline)
             return
         if not isinstance(params, dict):
             raise PeerRPCError(f"{method}: missing event parameters")
@@ -661,20 +681,28 @@ class PeerRPC:
             if not isinstance(item, dict) or not isinstance(turn_id, str):
                 raise PeerRPCError(f"{method}: invalid item for {thread_id}")
             if item.get("type") == "agentMessage":
-                self.agent_outputs.setdefault((thread_id, turn_id), []).append(item)
+                key = thread_id, turn_id
+                self.agent_outputs.setdefault(key, []).append(item)
+                self.notices.note_final(key, item)
         elif method == "turn/completed":
             turn = params.get("turn")
             if not isinstance(turn, dict) or not isinstance(turn.get("id"), str):
                 raise PeerRPCError(f"{method}: invalid turn for {thread_id}")
             key = thread_id, turn["id"]
             previous = self.finished_turns.get(key)
-            if (turn.get("threadId", thread_id) != thread_id or params.get("turnId", key[1]) != key[1]
-                    or (previous is not None and (previous.get("status") != turn.get("status")
-                        or self._turn_text(key, previous) != self._turn_text(key, turn)))):
+            if self.notices.enabled and isinstance(turn.get("items"), list):
+                for item in turn["items"]:
+                    self.notices.note_final(key, item)
+            if self._conflicting_turn(key, params, turn, previous):
                 # Quarantine only this turn. A later duplicate must not restore it.
                 self.finished_turns[key] = {"id": key[1], "status": "conflict"}
             elif previous is None:
                 self.finished_turns[key] = turn
+
+    def _conflicting_turn(self, key, params, turn, previous):
+        return (turn.get("threadId", key[0]) != key[0] or params.get("turnId", key[1]) != key[1]
+                or (previous is not None and (previous.get("status") != turn.get("status")
+                    or self._turn_text(key, previous) != self._turn_text(key, turn))))
 
     def _forward_interaction(self, message, deadline):
         method, request_id = message["method"], message["id"]
@@ -877,6 +905,10 @@ class PeerRPC:
             self._test_roots.add(thread_id)
         grant = getattr(self, "host_permissions", None)
         if grant is not None:
+            # A filesystem grant alone cannot certify the normal native tool set.
+            # Older hosts omit this field. Never treat a reported isolation as success.
+            if self.team_members and result.get("isolatedDynamicTools", False) is not False:
+                raise PeerRPCError("Codex reported isolatedDynamicTools for a managed team member")
             try:
                 sandbox = grant.verify(result)
             except ValueError as exc:
@@ -1046,12 +1078,23 @@ class PeerRPC:
                 pending.remove(key)
         return not pending and not self.stream_closed
 
+    def _observe_member(self, params, deadline):
+        if isinstance(params, dict):
+            key = self.notices.observe(params, self.working_roots)
+            if key in self.notices.verified:
+                turn = self.finished_turns.get(key, {})
+                if turn.get("status") == "completed" and self._turn_text(key, turn) == self.notices.verified[key]:
+                    self._acknowledge_member(key, deadline)
+                else:
+                    self.notices.verified.pop(key, None)
+
     def _acknowledge_member(self, key, deadline):
         # The receipt was delivered on this stream, for this exact verified turn.
         # Do not read an arbitrary current revision or wait on a busy sibling.
         params = self.notices.take(key)
         if params is None or self.stream_closed or deadline <= time.monotonic():
             return
+        self.notices.verified.pop(key, None)
         self.notices.status[key] = "unconfirmed"
         try:
             request = self._submit("thread/readState/update", params, deadline=deadline)
@@ -1060,14 +1103,47 @@ class PeerRPC:
         self.notices.pending[request] = key
 
     def _finish_member_receipts(self, deadline):
-        if not self.notices.pending:
+        if not (self.notices.verified or self.notices.pending):
             return
         cutoff = min(deadline, time.monotonic() + 0.25)
-        while self.notices.pending and not self.pending_interactions and time.monotonic() < cutoff:
-            try:
-                self._receive(cutoff, "Member read receipt", poll=True)
-            except PeerRPCError:
-                break
+        deferred = []
+        try:
+            while time.monotonic() < cutoff and (self.notices.verified or self.notices.pending):
+                # Only an outstanding update warrants waiting. Never dispatch
+                # tools here or delay regular traffic for an optional receipt.
+                wait = self.notices.pending and not self.pending_interactions and not deferred
+                try:
+                    message = self.messages.get(timeout=max(0, cutoff - time.monotonic()) if wait else 0)
+                except Empty:
+                    break
+                if message is _END_OF_STREAM:
+                    deferred.append(message)
+                    break
+                if self.notices.accept(message):
+                    continue
+                if "id" not in message and message.get("method") == "thread/readState/changed":
+                    self._observe_member(message.get("params"), cutoff)
+                else:
+                    deferred.append(message)
+                    # Preserve normal event delivery but never acknowledge past
+                    # contradictory evidence for this same verified turn.
+                    params = message.get("params")
+                    if "id" in message or not isinstance(params, dict):
+                        continue
+                    method = message.get("method")
+                    if method == "turn/completed" and isinstance(params.get("turn"), dict):
+                        turn = params["turn"]
+                        key = params.get("threadId"), turn.get("id")
+                        if (all(isinstance(part, str) for part in key) and key in self.notices.verified
+                                and self._conflicting_turn(key, params, turn, self.finished_turns[key])):
+                            self.notices.verified.pop(key)
+                    elif method == "item/completed" and isinstance(params.get("item"), dict):
+                        key = params.get("threadId"), params.get("turnId")
+                        if all(isinstance(part, str) for part in key) and key in self.notices.verified:
+                            self.notices.note_final(key, params["item"])
+        finally:
+            if deferred:
+                self.messages.replay.extendleft(reversed(deferred))
 
     def _run_turns(self, prompts, deadline, output_schema):
         hard_deadline = deadline
@@ -1155,7 +1231,10 @@ class PeerRPC:
                             if text.strip():
                                 if self.dispatch_event:
                                     self.dispatch_event(root, "verified", text)
-                                self._acknowledge_member(key, deadline)
+                                if (self.notices.enabled and key not in unbound
+                                        and self.notices.finals.get(key, text) == text):
+                                    self.notices.verified[key] = text
+                                    self._acknowledge_member(key, deadline)
                     elif time.monotonic() >= check.cutoff or recovering:
                         permission_checks[key] = f"Peer {root} turn {turn_id}: effective permissions could not be verified"
                     elif path:
@@ -1297,7 +1376,7 @@ class PeerRPC:
                 for root in prompts:
                     self.usage.cancel(root)
             self.working_roots.clear()
-            self.notices.revisions.clear()
+            self.notices.clear_batch()
             # A completion can precede its ACK, but an unrelated turn must
             # never be reused as evidence for the next batch on this thread.
             for cache in (self.finished_turns, self.agent_outputs):
@@ -1366,9 +1445,17 @@ class PeerRPC:
     def _check_rollout_permissions(self, key, path, deadline):
         root, turn_id = key
         try:
-            if self._bounded_io(lambda: self.host_permissions.verify_turn(path, root, turn_id), deadline,
+            # Reuse the permission read of this exact rollout. An expired or
+            # rejected check cannot commit counters from its background reader.
+            options = {}
+            if self.local_usage:
+                from peer_usage import RolloutSamples
+                options["usage_records"] = RolloutSamples(root, turn_id)
+            if self._bounded_io(lambda: self.host_permissions.verify_turn(path, root, turn_id, **options), deadline,
                                 "Verifying effective peer permissions", abort_on_timeout=False):
                 self.permissions[root]["last_verified_turn_id"] = turn_id
+                if self.local_usage:
+                    self.usage.record_rollout(root, turn_id, options["usage_records"])
                 return True
             return False
         except (OSError, ValueError) as exc:

@@ -34,7 +34,8 @@ RUNTIME_FILES = (
     "scripts/dsh_work_files.py", "scripts/file_transaction.py", "scripts/install_dsh.py", "scripts/install_files.py",
     "scripts/native_agents.py", "scripts/notify.py", "scripts/peer_files.py", "scripts/peer_interaction.py",
     "scripts/peer_permissions.py", "scripts/peer_rpc.py", "scripts/peer_usage.py", "scripts/review_context.py", "scripts/test_cleanup.py",
-    "scripts/desktop_metadata.py", "scripts/desktop_replay.py", "scripts/test_session_store.py", "scripts/worker_models.py",
+    "scripts/desktop_metadata.py", "scripts/desktop_recents.ps1", "scripts/desktop_replay.py",
+    "scripts/test_session_store.py", "scripts/worker_models.py",
 )
 
 

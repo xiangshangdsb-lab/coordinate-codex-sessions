@@ -108,6 +108,8 @@ BUNDLE_GROUPS = ("main", "research", "receipts", "schedule")
 
 
 def group_for(name):
+    if name.startswith("test_dsh_install."):
+        return "shell"
     # Split the synchronous board tests by whole module, keeping the long
     # source, rejection and dispatch cases on different workers.
     if name.startswith(("test_schedule_", "test_research_rejected_evidence.",
@@ -133,8 +135,11 @@ REPO_GROUPS = ("shell", "board", "integration")
 def belongs(name, group):
     if group not in REPO_GROUPS:
         return group_for(name) == group
-    if group == "shell" or name.startswith("test_desktop_protocol."):
-        return group == "shell" and name.startswith("test_desktop_protocol.")
+    # Both modules invoke the real offline PowerShell helper, including
+    # the copy under a separately installed DSH home. Keep modules intact.
+    shell = name.startswith(("test_desktop_protocol.", "test_dsh_install."))
+    if group == "shell" or shell:
+        return group == "shell" and shell
     board = name.startswith(("test_research_", "test_board_", "test_dispatch_", "test_delivery_",
                              "test_applied_receipts.", "test_schedule_", "test_downgrade_guards.",
                              "test_fanin_cost.", "test_rollback_archives.", "test_begin_contention."))

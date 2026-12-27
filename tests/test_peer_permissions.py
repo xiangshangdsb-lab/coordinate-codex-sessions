@@ -180,6 +180,25 @@ class HostPermissionTests(unittest.TestCase):
                 rpc.start_root()
         self.assertFalse(any(method == "thread/start" for method, _ in rpc.calls))
 
+    def test_dynamic_only_worker_cannot_satisfy_a_full_tool_grant(self):
+        for host in (None, "danger-full-access"):
+            for action in ("thread/start", "thread/resume"):
+                for isolated in (True, 1, "false"):
+                    with self.subTest(host=host, action=action, isolated=isolated):
+                        rpc = PermissionHost(self.home, host_mode=host)
+                        request = rpc._request
+
+                        def limited(method, params, **options):
+                            reply = request(method, params, **options)
+                            if method == action:
+                                reply["isolatedDynamicTools"] = isolated
+                            return reply
+
+                        rpc._request = limited
+                        with self.assertRaisesRegex(PeerRPCError, "isolatedDynamicTools"):
+                            rpc.start_root() if action == "thread/start" else rpc.resume_root(PEER)
+                        self.assertFalse(rpc.roots)
+
     def test_configured_native_features_are_not_overridden(self):
         rpc = PermissionHost(self.home)
         self.assertNotIn("--enable", rpc._cli_options)
