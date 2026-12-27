@@ -81,6 +81,7 @@ class BundleTiming(unittest.TestCase):
         log = self.log.getvalue() + str(failure.exception)
         self.assertFalse(self.report.exists())
         self.assertIn("failed=test_peer_answers.Case.test_b", log)
+        self.assertIn("site=test_peer_answers.py:7", log)
         self.assertNotIn("synthetic-private-output", log)
         self.assertNotIn(str(self.home), log)
 
@@ -252,3 +253,55 @@ class BundleTiming(unittest.TestCase):
         first.tell()
         self.assertEqual(other.db.read_bytes(), before)
         self.assertEqual(pages.board.get_inbox(other.db, "b")["messages"], [])
+
+    def test_temp_probe_uses_real_closed_full_delete_commits(self):
+        import sqlite3
+        traced = []
+        connect = sqlite3.connect
+
+        def observe(name, *args, **kwargs):
+            self.assertTrue(Path(name).is_relative_to(self.home))
+            db = connect(name, *args, **kwargs)
+            db.set_trace_callback(traced.append)
+            return db
+
+        before = set(self.home.iterdir())
+        with patch.object(sqlite3, "connect", side_effect=observe):
+            times = check_upgrade.commit_sample(self.home)
+        self.assertEqual(before, set(self.home.iterdir()))
+        self.assertGreaterEqual(len(times), 8)
+        self.assertTrue(all(value > 0 for value in times))
+        sql = [x.lower().strip() for x in traced]
+        self.assertIn("pragma synchronous", sql)
+        self.assertIn("pragma journal_mode", sql)
+        self.assertGreaterEqual(sql.count("commit"), len(times))
+        self.assertNotIn("pragma synchronous=off", sql)
+
+    def test_only_hosted_windows_compares_temporary_disk_roots_in_both_orders(self):
+        root = self.home / "runner"
+        root.mkdir()
+        ordinary = Path(tempfile.gettempdir()).resolve()
+        seen = []
+
+        def simulate(folder):
+            seen.append(folder)
+            return [20 if folder == ordinary else 5] * 8
+
+        runner = dict(RUNNER_TEMP=str(root), RUNNER_OS="Windows", GITHUB_ACTIONS="true",
+                      RUNNER_ENVIRONMENT="github-hosted")
+        with patch.dict(os.environ, runner), patch.object(check_upgrade, "commit_sample", side_effect=simulate), \
+                redirect_stdout(self.log):
+            for field, value in (("RUNNER_ENVIRONMENT", "self-hosted"), ("RUNNER_OS", "Linux"),
+                                 ("GITHUB_ACTIONS", "false"), ("RUNNER_TEMP", ""), ("RUNNER_TEMP", "relative")):
+                with patch.dict(os.environ, {field: value}):
+                    self.assertIsNone(check_upgrade.ci_scratch())
+            self.assertFalse(seen)
+            self.assertEqual(check_upgrade.ci_scratch(), root.resolve())
+            self.assertEqual(seen, [ordinary, root.resolve(), root.resolve(), ordinary])
+            with patch.object(check_upgrade, "commit_sample", return_value=[10] * 8):
+                self.assertIsNone(check_upgrade.ci_scratch())
+            with patch.object(check_upgrade, "commit_sample", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    check_upgrade.ci_scratch()
+        self.assertNotIn(str(self.home), self.log.getvalue())
+        self.assertIn("FULL/DELETE", self.log.getvalue())

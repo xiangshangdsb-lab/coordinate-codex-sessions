@@ -1,16 +1,19 @@
 """Offline smoke test of release ZIPs. Does not start Codex, DSH or cleanup."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from hashlib import sha256
 import json
 import os
 import re
 from pathlib import Path, PurePosixPath
+import sqlite3
+import statistics
 import subprocess
 import sys
 import threading
 import time
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 from zipfile import ZipFile
 
 from build_release import DSH_TESTS, V1, V2, package_files
@@ -92,6 +95,47 @@ def isolated_environment(home):
     return environment
 
 
+def commit_sample(root):
+    """Probe the same private on-disk workload. Never tune SQLite's safety settings."""
+    samples = []
+    with TemporaryDirectory(dir=root) as directory:
+        with closing(sqlite3.connect(Path(directory) / "probe.sqlite3")) as db:
+            check(db.execute("PRAGMA synchronous").fetchone()[0] == 2, "Expected SQLite FULL")
+            check(db.execute("PRAGMA journal_mode").fetchone()[0] == "delete", "Expected SQLite DELETE")
+            db.execute("CREATE TABLE samples(n INTEGER PRIMARY KEY, body TEXT)")
+            for index in range(8):
+                start = time.perf_counter_ns()
+                with db:
+                    db.execute("INSERT INTO samples VALUES (?,?)", (index, "fixture"))
+                samples.append((time.perf_counter_ns() - start) / 1e6)
+            check(db.execute("SELECT count(*) FROM samples").fetchone()[0] == 8, "Missing probe write")
+    return samples
+
+
+def ci_scratch():
+    """One choice per job, before discovery. Keep the original suite deadlines."""
+    env = os.environ
+    if (env.get("GITHUB_ACTIONS") != "true" or env.get("RUNNER_OS") != "Windows"
+            or env.get("RUNNER_ENVIRONMENT") != "github-hosted"):
+        return None
+    runner = Path(env.get("RUNNER_TEMP", ""))
+    if not runner.is_absolute() or runner.drive.startswith("\\"):
+        return None
+    default = Path(gettempdir()).resolve()
+    runner = runner.resolve(strict=True)
+    if runner == default or runner.drive.startswith("\\"):
+        return None
+    times = {default: [], runner: []}
+    for root in (default, runner, runner, default):
+        times[root].extend(commit_sample(root))
+    use_runner = statistics.median(times[runner]) < statistics.median(times[default])
+    for name, root in (("default", default), ("runner", runner)):
+        print(f"Scratch FULL/DELETE {name} n={len(times[root])} "
+              f"median_ms={statistics.median(times[root]):.3f} max_ms={max(times[root]):.3f}", flush=True)
+    print("Scratch selected", "runner" if use_runner else "default", flush=True)
+    return runner if use_runner else None
+
+
 def timing_summary(path):
     # This file is independent of test stdout/stderr and is never coverage evidence.
     expected, active = "?", "discovery"
@@ -108,6 +152,9 @@ def timing_summary(path):
                     expected, active = fields[1], "fixtures"
                     if expected == "0":
                         issues.append("Ran 0 tests")
+                elif (len(fields) == 2 and fields[0] == "site"
+                      and re.fullmatch(r"test_[a-zA-Z0-9_]{1,150}\.py:[0-9]{1,8}", fields[1])):
+                    issues.append(f"site={fields[1]}")
                 elif fields == ["empty"]:
                     issues.append("no passing Python tests")
                 elif len(fields) >= 2 and re.fullmatch(r"[a-zA-Z0-9_.]{1,240}", fields[1]):
@@ -388,7 +435,7 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
 
 
 def run(dist, *, bundled=False):
-    with TemporaryDirectory(prefix="升级 验证 ") as temp:
+    with TemporaryDirectory(prefix="升级 验证 ", dir=ci_scratch()) as temp:
         for info in EDITIONS:
             test_edition(Path(temp).resolve(strict=True), *info, dist, bundled=bundled)
 

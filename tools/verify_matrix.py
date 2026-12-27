@@ -47,6 +47,8 @@ class Results(unittest.TextTestResult):
                 sites.append(f"{name}:{frame.tb_lineno}")
             frame = frame.tb_next
         if sites:
+            if self.progress:
+                print("site", sites[-1], file=self.progress, flush=True)
             print(kind.__name__, "at", " -> ".join(sites[-4:]), file=self.stream, flush=True)
 
     def addError(self, test, err):
@@ -125,12 +127,14 @@ def bundle_order(case):
     return not case.id().startswith(("test_dsh_", "test_research_reliability."))
 
 
-REPO_GROUPS = ("board", "integration")
+REPO_GROUPS = ("shell", "board", "integration")
 
 
 def belongs(name, group):
     if group not in REPO_GROUPS:
         return group_for(name) == group
+    if group == "shell" or name.startswith("test_desktop_protocol."):
+        return group == "shell" and name.startswith("test_desktop_protocol.")
     board = name.startswith(("test_research_", "test_board_", "test_dispatch_", "test_delivery_",
                              "test_applied_receipts.", "test_schedule_", "test_downgrade_guards.",
                              "test_fanin_cost.", "test_rollback_archives.", "test_begin_contention."))
@@ -173,27 +177,43 @@ def parallel_repository():
     from concurrent.futures import ThreadPoolExecutor
     import subprocess
     from tempfile import TemporaryDirectory
-    from check_upgrade import isolated_environment
+    from check_upgrade import ci_scratch, isolated_environment
 
     platform = "windows" if sys.platform == "win32" else sys.platform
     started = time.monotonic()
 
+    scratch = ci_scratch()
+
     def worker(group):
         # Use short, independent temp roots to preserve Windows path headroom.
-        with TemporaryDirectory(prefix="ct-") as folder:
+        with TemporaryDirectory(prefix="ct-", dir=scratch) as folder:
             root = Path(folder).resolve()
             report = root / "report"
             command = [sys.executable, "-B", str(Path(__file__).resolve()), "run", "--group", group]
-            proc = subprocess.run(command, stdin=subprocess.DEVNULL,
-                                  env={**isolated_environment(root), "GITHUB_OUTPUT": str(report)})
+            if group == "shell":
+                # Run the offline PowerShell protocol in the original job environment,
+                # before the disk-heavy workers. Keep its output private until merged.
+                output = os.environ.get("GITHUB_OUTPUT")
+                try:
+                    os.environ["GITHUB_OUTPUT"] = str(report)
+                    proc = subprocess.run(command, stdin=subprocess.DEVNULL)
+                finally:
+                    if output is None:
+                        os.environ.pop("GITHUB_OUTPUT", None)
+                    else:
+                        os.environ["GITHUB_OUTPUT"] = output
+            else:
+                proc = subprocess.run(command, stdin=subprocess.DEVNULL,
+                                      env={**isolated_environment(root), "GITHUB_OUTPUT": str(report)})
             if proc.returncode:
                 raise ValueError(f"Repository group {group} failed")
             result = read_worker(report, platform, group)
             print(f"Repository {group} elapsed={time.monotonic()-started:.3f}s", flush=True)
             return result
 
+    shell = worker("shell")
     with ThreadPoolExecutor(max_workers=2) as pool:
-        report = merge_workers(platform, pool.map(worker, REPO_GROUPS))
+        report = merge_workers(platform, [shell, *pool.map(worker, ("board", "integration"))])
     print(f"Repository total elapsed={time.monotonic()-started:.3f}s", flush=True)
     raw = json.dumps(report, separators=(",", ":"))
     if "GITHUB_OUTPUT" in os.environ:
@@ -299,7 +319,7 @@ if __name__ == "__main__":
     runner = actions.add_parser("run", help="run the tests in the current working directory")
     runner.add_argument("--progress", type=Path, help="exclusive, temporary timing file for the bundle verifier")
     runner.add_argument("--group", choices=(*BUNDLE_GROUPS, *REPO_GROUPS), help="isolated test worker")
-    runner.add_argument("--parallel", action="store_true", help="run the two repository groups")
+    runner.add_argument("--parallel", action="store_true", help="run the offline shell cases before the parallel repository groups")
     actions.add_parser("check", help="compare Windows and Linux reports").add_argument(
         "--bundled", action="store_true", help="label the summary for the DSH ZIP")
     args = parser.parse_args()
