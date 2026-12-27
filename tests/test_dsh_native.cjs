@@ -199,10 +199,30 @@ test("a conflicting read scope can be corrected without leaving a failed worker 
       await assert.rejects(call(request(path)), /read_files.*writ/i);
       assert.deepEqual(await fs.readdir(runs), []);
     }
+    // A read-only investigation must not create a failed edit directory
+    // that could poison the subsequent research receipt in this session.
+    const check = id => ({ id, goal: "Verify", role: "check", files: [] });
+    await assert.rejects(call({ mode: "edit", goal: "Verify", tasks: [check("a"), check("b")] }), /research/);
+    for (const invalid of [
+      {id: "labels", goal: "Edit", files: []},
+      {id: "labels", goal: "Edit", files: ["BANDS.PY"]},
+      {id: "labels", goal: "Edit", files: ["bands.py/x"]},
+      {id: "labels", goal: "Edit", role: "check", files: ["src/labels.py"]},
+    ]) {
+      const plan = request("rules.md");
+      plan.tasks[1] = invalid;
+      await assert.rejects(call(plan), /files|write assignment/);
+    }
+    assert.deepEqual(await fs.readdir(runs), []);
     // Similar names are distinct. The real failure after admission must stay visible.
     const result = await call(request("src/labels.py.txt"));
     assert.equal(result.status, "failed");
     assert.ok(result.run_id);
+    const pair = request("rules.md");
+    pair.tasks[1] = check("audit");
+    const withCheck = await call(pair);
+    assert.equal(withCheck.status, "failed");
+    assert.ok(withCheck.run_id);
     assert.equal((await fs.readdir(runs)).length, 1);
   } finally {
     if (prior === undefined) delete process.env.COORDINATE_RUNS_ROOT;
