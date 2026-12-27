@@ -61,9 +61,9 @@ with patch.object(dsh_work, "load", return_value={}), patch.object(
     def test_desktop_teardown_resolves_its_own_managed_helper(self):
         # Exercise the isolated installed entry. The empty batch never opens a window.
         probe = """
-import json, os, sys
+import os, sys
 from pathlib import Path
-root = Path.cwd()
+root = Path(sys.argv[1])
 sys.path.insert(0, str(root / 'scripts'))
 import test_cleanup
 helper = test_cleanup.SIDEBAR_SCRIPT
@@ -80,8 +80,11 @@ if os.name == 'nt':
             self.assertEqual(helper.read_bytes(), (install_dsh.ROOT / rel).read_bytes())
             manifest = json.loads((root / install_dsh.MANIFEST).read_bytes())
             self.assertEqual(manifest[rel], hashlib.sha256(helper.read_bytes()).hexdigest())
-            subprocess.run([sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", probe],
-                           cwd=root, check=True, timeout=30)
+            # The helper has its own 30 s limit. Let it reap PowerShell
+            # before ending the probe, and never let a child hold the temporary
+            # installation as its working directory during cleanup.
+            subprocess.run([sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", probe, str(root)],
+                           stdin=subprocess.DEVNULL, check=True, timeout=45)
             helper.write_bytes(b"local edit")
             with self.assertRaisesRegex(ValueError, "Locally edited"):
                 install(directory)
