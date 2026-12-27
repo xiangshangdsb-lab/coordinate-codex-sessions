@@ -19,7 +19,7 @@ description: Codex Team 在 Codex 中用中文关键词「子主会话」调用�
 
 ## 开发与修复
 
-可分别验收多项实现时，自行拆分 2–8 项，首次改源码前运行 `python -X utf8 <技能目录>/scripts/develop.py --workspace . --plan -`。从标准输入传 UTF-8 JSON，含 `goal` 和 `tasks`。每项用 `title` 命名职责，`goal` 说明目标和接口，`files` 独占写入路径，`read_files` 登记关键只读依赖。可按[开发分工说明](references/development.md)补充团队或单项的交付物与验收条件。
+可分别验收多项实现时，自行拆分 2–8 项，首次改源码前运行 `python -X utf8 <技能目录>/scripts/develop.py --workspace . --plan -`。从标准输入传 UTF-8 JSON，含 `goal` 和 `tasks`。每项必填 `id`、`goal` 和 `files`。用唯一的短 ASCII 标识作为 `id`，用 `title` 命名职责，`read_files` 登记关键依赖。每个写入目标只分给一人。可按[开发分工说明](references/development.md)补充团队或单项的交付物与验收条件。
 
 作者和复核者仅在自己草稿中改动和试验。每份候选由另一独立根会话按验收条件复核，静态批准须注明未实测项。组长协调共享写入，写回前核对候选和关键依赖，变化后重新验收。
 
