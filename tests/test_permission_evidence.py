@@ -61,10 +61,18 @@ class PermissionFixture(unittest.TestCase):
                            "session_id": root, "usage": {"input_tokens": 10, "cached_input_tokens": 4,
                            "output_tokens": 2, "reasoning_output_tokens": 1, "total_tokens": 12}}
                 rows.extend([{"type": "token_usage_record", "payload": payload},
+                             {"type": "token_usage_record", "payload": dict(
+                                 payload, response_id="disputed")},
+                             {"type": "token_usage_record", "payload": dict(
+                                 payload, response_id="disputed", metadata="turn_context",
+                                 usage=dict(payload["usage"], cached_input_tokens=3))},
                              {"type": "token_usage_record", "payload": dict(payload, turn_id="old",
                                                                             response_id="wrong-turn")},
                              {"type": "token_usage_record", "payload": dict(payload, session_id="other",
                                                                             response_id="wrong-session")},
+                             {"type": "token_usage_record", "payload": dict(
+                                 payload, response_id="bad-cache-write",
+                                 usage=dict(payload["usage"], cache_write_input_tokens=False))},
                              {"type": "response_item", "payload": dict(payload, response_id="quoted")}])
             path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
             self.rpc.rollout_paths[root] = str(path)
@@ -106,6 +114,7 @@ class PermissionEvidence(PermissionFixture):
                 if raw == local == "1":
                     self.assertEqual((summary["source"], summary["coverage"]), ("token_usage_record", "partial"))
                     self.assertEqual((summary["responses"], summary["tokens"]["total"]), (1, 12))
+                    self.assertEqual(summary["conflicts"], 1)
                     self.assertNotIn(b"private-", (directory / "usage.sqlite3").read_bytes())
                 else:
                     self.assertEqual(summary["coverage"], "unknown")

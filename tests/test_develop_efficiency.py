@@ -223,6 +223,34 @@ class DevelopmentEfficiency(unittest.TestCase):
         self.assertNotIn("dispatch_error", legacy)
         self.assertEqual(status["requests"], legacy["requests"])
 
+    def test_explicit_blocker_preserves_siblings_and_does_not_redispatch(self):
+        answer = json.dumps({"outcome": "blocked", "summary": "Need a signed rule", "edits": []})
+        first = dict(self.proposals, a=answer)
+        self.rpc.run_turns.side_effect = [first, {"a": answer}]
+        for action in (("--plan", "-"), ("--resume",)):
+            result = self.invoke(*action, expected=1)
+            self.assertIn("Need a signed rule", result["error"])
+            self.assertEqual(self.rpc.run_turns.call_count, 1)
+            self.assertEqual(set(develop.load(self.run / "proposals-1.json")), {"b", "c"})
+            self.assertFalse((self.run / "transaction.json").exists())
+            self.assertEqual((self.root / "b.txt").read_bytes(), b"old-b")
+
+    def test_preexisting_correction_after_blocked_answer_still_replays(self):
+        answer = json.dumps({"outcome": "blocked", "summary": "Missing test case", "edits": []})
+        first = dict(self.proposals, a=answer)
+        self.rpc.run_turns.side_effect = [first, {"a": self.proposals["a"]}, KeyboardInterrupt()]
+        # Generate the old, already signed correction, then run genuine resume.
+        with patch.object(develop.Checkpoint, "has_recorded_batch", property(lambda _: True)):
+            with self.assertRaises(KeyboardInterrupt):
+                self.invoke("--plan", "-")
+        self.rpc.run_turns.side_effect = AssertionError("Already sent")
+        self.rpc.find_turn.side_effect = lambda root, *a, **kw: {
+            "turn_id": "review-" + root, "status": "completed", "output": self.verdicts[root]}
+        self.assertEqual(self.invoke("--resume")["status"], "applied")
+        self.assertEqual(self.rpc.run_turns.call_count, 3)
+        self.assertEqual(self.rpc.find_turn.call_count, 3)
+        self.assertEqual((self.root / "a.txt").read_bytes(), b"new-a")
+
     def test_first_turn_skips_empty_feedback_and_revisions_preserve_it(self):
         rejected = dict(self.verdicts, b=json.dumps({"approved": False, "reason": "Cover empty input"}))
         revision = json.loads(self.proposals["a"])

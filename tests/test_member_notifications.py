@@ -197,6 +197,16 @@ class MemberReceipts(unittest.TestCase):
                         self.assertTrue(sibling and not text.strip())
                     self.assertFalse(self.updates)
 
+    def test_late_conflicting_final_cannot_hide_behind_completed_snapshot(self):
+        for text in (" ", "changed"):
+            with self.subTest(text=text):
+                incoming = {"method": "item/completed", "params": {
+                    "threadId": self.worker, "turnId": self.turn,
+                    "item": {"type": "agentMessage", "phase": "final_answer", "text": text}}}
+                self.run_batch([], sibling=True, starts_first=True,
+                               after_completion=[incoming, self.event(self.worker, self.turn)])
+                self.assertFalse(self.updates)
+
     def test_optional_receipt_does_not_execute_or_lose_queued_tools(self):
         tool = {"id": 83, "method": "item/tool/call", "params": {"threadId": self.worker}}
         reply = {"id": 51, "result": {}}

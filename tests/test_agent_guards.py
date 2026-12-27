@@ -70,6 +70,33 @@ class AgentGuards(unittest.TestCase):
             self.assertEqual(rows[leaf]["status"], "pending")
             self.assertNotIn("finished", rows[leaf])
 
+    def test_terminal_activity_in_discovered_history_cannot_bypass_lineage(self):
+        root, child, leaf = self.cold_history()
+        self.parents[leaf] = root
+        self.history[child]["items"].append({"type": "subAgentActivity", "kind": "completed",
+                                              "agentThreadId": leaf, "id": "same-page"})
+        with self.assertRaisesRegex(ValueError, "lineage"):
+            self.ledger.refresh(self.rpc, time.monotonic() + 5)
+        self.assertIn(("thread/read", leaf), self.calls)
+        self.assertNotIn(("thread/turns/list", leaf), self.calls)
+        saved = NativeAgents(self.ledger.path, {root}).agents
+        self.assertEqual(saved[leaf]["status"], "pending")
+
+    def test_completed_activity_does_not_hide_a_deeper_descendant(self):
+        root, child, leaf = self.cold_history()
+        last = str(uuid4())
+        self.history[child]["items"].append({"type": "subAgentActivity", "kind": "completed",
+                                              "agentThreadId": leaf, "id": "terminal"})
+        self.history[leaf] = {"id": "branch", "status": "completed", "items": [
+            {"type": "subAgentActivity", "kind": "started", "agentThreadId": last, "id": "start-last"}]}
+        self.parents[last] = leaf
+        self.history[last] = {"id": "final", "status": "failed", "items": []}
+        self.ledger.refresh(self.rpc, time.monotonic() + 5)
+        rows = NativeAgents(self.ledger.path, {root}).agents
+        self.assertIn(last, rows)
+        self.assertEqual((rows[last]["parent"], rows[last]["root"], rows[last]["status"]),
+                         (leaf, root, "failed"))
+
     def test_refresh_rejects_a_foreign_page_even_if_turn_omits_thread_id(self):
         root, child, leaf = self.cold_history()
         original = self.rpc._request.side_effect

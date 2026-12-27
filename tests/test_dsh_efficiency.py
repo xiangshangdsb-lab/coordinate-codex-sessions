@@ -32,6 +32,17 @@ class DispatchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             return work.collaborate(rpc, self.plan, self.before, Path(tmp), time.monotonic() + 10, {})
 
+    def test_explicit_blocker_is_not_asked_again_without_new_information(self):
+        calls = []
+        def turns(prompts, timeout, schema):
+            self.assertEqual(schema, work.PROPOSAL)
+            calls.append(set(prompts))
+            return {name: json.dumps({"outcome": "blocked" if name == "cart" else "satisfied",
+                                      "summary": "Missing order contract", "edits": []}) for name in prompts}
+        with self.assertRaisesRegex(ValueError, "Missing order contract"):
+            self.dispatch(turns)
+        self.assertEqual(calls, [set(self.tasks)])
+
     def test_each_assignment_appears_once_without_losing_other_goals_or_evidence(self):
         seen = []
         expected = json.loads(json.dumps(self.plan))
