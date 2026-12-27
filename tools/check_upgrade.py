@@ -24,8 +24,8 @@ PROGRESS_INTERVAL = 30
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.21", V1),
-    ("dsh-codex-task", "v2.2.31", V2),
+    ("codex-team", "v1.6.22", V1),
+    ("dsh-codex-task", "v2.2.32", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
 NOTES = "\ufeff# 自定义说明  \r\n".encode()
@@ -288,7 +288,7 @@ def install(home, source, dsh, *args, error=None):
         check(response["routing"] == ("removed" if "--remove-routing" in args else "installed"), response)
 
 
-def verify(home, payload, dsh):
+def verify(home, payload, dsh, *, retained_sidebar=None):
     skill = home / SKILL
     installed = files(skill)
     expected = payload.copy()
@@ -317,6 +317,14 @@ def verify(home, payload, dsh):
         block = block.replace(b"\r\n", b"\n")
         check(block.count(b"<!-- BEGIN") == block.count(b"<!-- END") == 1, "duplicate routing")
         check(digest(block) == manifest["routing"], "wrong routing hash")
+    if retained_sidebar is not None:
+        helper = "scripts/desktop_recents.ps1"
+        check(dsh and helper not in expected and helper not in record
+              and installed.get(helper) == retained_sidebar and bool(retained_sidebar),
+              "Missing, edited or unexpectedly managed rollback sidebar helper")
+        # The original installer neither owned nor removed this independently
+        # checked file. All other files and the entire manifest must match exactly.
+        installed.pop(helper)
     check(installed.keys() == expected.keys(), f"extra / missing files {installed.keys() ^ expected.keys()}")
     check(record.keys() == expected.keys(), f"manifest entries {record.keys() ^ expected.keys()}")
     for rel, data in expected.items():
@@ -425,7 +433,10 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
             # Preserve user modifications in either direction before changing it.
             preserve_edit(home, old, dsh, "scripts/board.py", upgrading=True)
             install(home, old, dsh)
-            verify(home, old_payload, dsh)
+            retained = payload["scripts/desktop_recents.ps1"] if dsh and previous == "v2.2.32" else None
+            verify(home, old_payload, dsh, retained_sidebar=retained)
+            if retained:
+                print("  v2.2.32 retained one byte-identical untracked Windows sidebar helper")
             install(home, new, dsh)
             verify(home, payload, dsh)
             check(files(home / SKILL) == {k[len(SKILL) + 1:]: v for k, v in before.items()
