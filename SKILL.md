@@ -15,6 +15,8 @@ description: Codex Team 在 Codex 中用中文关键词「子主会话」调用�
 
 所有作者、复核者、调研成员和各级原生助手的模型、思考强度逐字段优先取个人指定，再取适用的组设置，其余默认 `gpt-6.3-astra / ultra`，各难度一致。个人指定仅经用户明确要求才延伸至后代。续跑保留原配置。只用宿主支持的参数，不可见标未知，不可用时报告，未经授权不替换。
 
+组员交付后由组长集中汇报。宿主支持时，运行程序只确认[本轮已核验的组员回执](references/development.md#组员完成提醒)。保留主聊天提醒、审批、异常和用户手动未读。
+
 ## 开发与修复
 
 可分别验收多项实现时，自行拆分 2–8 项，首次改源码前运行 `python -X utf8 <技能目录>/scripts/develop.py --workspace . --plan -`。从标准输入传 UTF-8 JSON，含 `goal` 和 `tasks`。每项用 `title` 命名职责，`goal` 说明目标和接口，`files` 独占写入路径，`read_files` 登记关键只读依赖。可按[开发分工说明](references/development.md)补充团队或单项的交付物与验收条件。
