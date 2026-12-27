@@ -59,16 +59,27 @@ function checkEditScope(tasks) {
     throw new Error("Assign 2–8 independent tasks.");
   const writes = [];
   const reads = [];
+  const overlaps = input => writes.some(file =>
+    input === file || input.startsWith(file + "/") || file.startsWith(input + "/"));
+  const paths = list => {
+    if (!Array.isArray(list) || list.length > 32 ||
+        list.some(x => typeof x !== "string" || !x || x.length > 2048))
+      throw new Error("Use up to 32 relative paths per files or read_files list.");
+    return list.map(file => file.toLowerCase());
+  };
   for (const task of tasks) {
-    for (const [paths, target] of [[task?.files, writes], [task?.read_files ?? [], reads]]) {
-      if (!Array.isArray(paths) || paths.length > 32 ||
-          paths.some(x => typeof x !== "string" || !x || x.length > 2048))
-        throw new Error("Use up to 32 relative paths per files or read_files list.");
-      for (const file of paths) target.push(file.toLowerCase());
+    const owned = paths(task?.files);
+    if (task.role === "check" ? owned.length : !owned.length)
+      throw new Error("An author needs writable files. A check role must have files=[].");
+    for (const file of owned) {
+      if (overlaps(file)) throw new Error("Overlapping write assignment. Give each file one owner.");
+      writes.push(file);
     }
+    reads.push(...paths(task.read_files === undefined ? [] : task.read_files));
   }
+  if (!writes.length) throw new Error("An edit requires an author. Use research for read-only work.");
   for (const input of reads) {
-    if (writes.some(file => input === file || input.startsWith(file + "/") || file.startsWith(input + "/")))
+    if (overlaps(input))
       throw new Error("read_files overlaps a write assignment. Keep only unchanged inputs there. " +
         "Review the other proposals in this wave or schedule dependent changes in a later wave.");
   }
