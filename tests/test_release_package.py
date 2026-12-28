@@ -16,6 +16,68 @@ import publish_releases
 
 
 class ReleasePackageTests(unittest.TestCase):
+    DESKTOP = ("scripts/desktop_member.py", "references/desktop-tools.md")
+
+    def test_desktop_files_ship_only_with_v1(self):
+        v1 = build_release.package_files("codex-team")
+        dsh = build_release.package_files("dsh-codex-task")
+        for rel in self.DESKTOP:
+            with self.subTest(rel=rel):
+                self.assertIn(rel, v1.keys())
+                self.assertEqual(v1[rel], (ROOT / rel).read_bytes())
+                self.assertNotIn(rel, dsh.keys())
+
+    def test_v1_rollback_checks_exact_unmanaged_desktop_files(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            (home / "AGENTS.md").write_bytes(check_upgrade.NOTES)
+            source, payload = check_upgrade.release(
+                ROOT / "dist/v1.6.24/codex-team.zip", home / "old", False)
+            check_upgrade.install(home, source, False)
+            count = check_upgrade.verify(home, payload, False)
+            skill = home / check_upgrade.SKILL
+            manifest = skill / ".codex-v1-install.json"
+            original = manifest.read_bytes()
+            frozen = {rel: (rel + "\r\n").encode() for rel in self.DESKTOP}
+            for rel, data in frozen.items():
+                self.assertNotIn(rel, json.loads(original)["files"])
+                (skill / rel).write_bytes(data)
+
+            def verify(retained=frozen):
+                return check_upgrade.verify(home, payload, False, retained_desktop=retained)
+
+            with self.assertRaises(AssertionError):
+                check_upgrade.verify(home, payload, False)
+            self.assertEqual(verify(), count)
+            extra = skill / "scripts/unexpected.py"
+            extra.write_bytes(b"extra")
+            with self.assertRaises(AssertionError):
+                verify()
+            with self.assertRaises(AssertionError):
+                verify({**frozen, "scripts/unexpected.py": b"extra"})
+            extra.unlink()
+            for rel, data in frozen.items():
+                with self.subTest(rel=rel):
+                    path = skill / rel
+                    path.write_bytes(data.replace(b"\r\n", b"\n"))
+                    with self.assertRaises(AssertionError):
+                        verify()
+                    path.unlink()
+                    with self.assertRaises(AssertionError):
+                        verify()
+                    with self.assertRaises(AssertionError):
+                        verify({key: value for key, value in frozen.items() if key != rel})
+                    path.write_bytes(data)
+                    record = json.loads(original)
+                    record["files"][rel] = check_upgrade.digest(data)
+                    manifest.write_text(json.dumps(record), encoding="utf-8")
+                    with self.assertRaises(AssertionError):
+                        verify()
+                    manifest.write_bytes(original)
+            self.assertEqual(verify(), count)
+
     def test_previous_dsh_rollback_checks_the_exact_preserved_helper(self):
         # v2.2.32 never owned this file. Its installer leaves a newer copy
         # alone on rollback. Verify that one file in addition to the old tree.
