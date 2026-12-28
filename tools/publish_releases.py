@@ -11,13 +11,15 @@ from build_release import V1, V2
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
-# Only the current pair may be created. Historical releases stay untouched.
+# Validate both archives, but publish only the selected tags. The last is latest.
+PUBLISH_TAGS = (V1,)
 RELEASES = [
-    (V1, "桌面工具继承、分层 Hooks 与 Windows 收尾",
-     "受管组员在首轮统一等待正在启动的 MCP。Codex Desktop 主聊天按实际工具名传递可用桌面操作，保留禁用项与审批策略。"
-     "两层原生助手在新建和冷恢复中实测了联网搜索、页面读取、文件读写和多个 MCP。"
-     "交互式内置浏览器在独立宿主返回不可用，绑定画布工具未列出。"
-     "Windows 侧栏程序按系统路径加载模块，保持 30 秒上限。"),
+    (V1, "独立组员的桌面浏览器和工具回执",
+     "桌面任务先完成权限核验，再由主聊天交付给同一位独立组员。"
+     "Windows 实测子主会话和两级原生助手都能在自己的内置浏览器中点击、核对服务端随机值并关闭临时标签。"
+     "三层均直接调用 Artifact Session 的三个 JS 工具。"
+     "在线文档连接成功后，实际读取仍在 configure_outputs 阶段失败，未验证白板读写。"
+     "本次只发布 Codex Team，DSH 保持原版。"),
     (V2, "DSH 桌面单目标派工与首轮工具就绪",
      "首轮等待宿主明确报告正在启动的 MCP，保留现有模型、审批和独立复核。"
      "派工前检查项目指令文件，避免把 AGENTS.md 或 CLAUDE.md 当作变更或复核输入。"
@@ -48,6 +50,7 @@ def packages():
         base = f"https://github.com/{REPO}"
         other = ("DSH-Codex Task", V2) if v1 else ("Codex Team", V1)
         restart = "新开 Codex 聊天" if v1 else "空闲时重新打开 DSH，进入新的项目聊天"
+        section = "桌面会话交接" if v1 else "多层工具与桌面验收"
         notes = (f"[下载 {path.name}]({base}/releases/download/{tag}/{path.name}) · "
                  f"[另一版 {other[0]} {other[1]}]({base}/releases/tag/{other[1]})\n\n"
                  f"{summary}\n\n"
@@ -59,7 +62,7 @@ def packages():
                  f"在解压出的 `{name}` 目录中运行以下命令，完成后{restart}。\n\n"
                  f"```sh\npython -X utf8 scripts/{installer}\n```\n\n"
                  f"SHA-256 `{digest}`\n\n[使用说明]({base}/blob/{tag}/README.md) · "
-                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#多层工具与桌面验收)\n")
+                 f"[更新记录与验收范围]({base}/blob/{tag}/CHANGELOG.md#{section})\n")
         yield tag, path, title, notes, digest
 
 
@@ -75,7 +78,7 @@ def publish(package, target, releases):
             notes_file.write_text(notes, encoding="utf-8")
             cli("gh", "release", "create", tag, str(path), "--repo", REPO, "--target", target,
                 "--title", title, "--notes-file", str(notes_file),
-                "--latest" if tag == RELEASES[-1][0] else "--latest=false")
+                "--latest" if tag == PUBLISH_TAGS[-1] else "--latest=false")
         details = json.loads(cli("gh", "release", "view", tag, "--repo", REPO,
                                  "--json", "isDraft,isPrerelease,assets,url"))
         check(not details["isDraft"] and not details["isPrerelease"], f"{tag} is not a public final release")
@@ -113,7 +116,7 @@ def main():
     for tag, path, _, _, digest in items:
         print(tag, path.name, digest, flush=True)
     if args.publish:
-        publish_all(items)
+        publish_all([item for item in items if item[0] in PUBLISH_TAGS])
 
 
 if __name__ == "__main__":

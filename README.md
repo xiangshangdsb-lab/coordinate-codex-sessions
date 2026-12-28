@@ -10,7 +10,7 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.24](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.24/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| Codex | [Codex Team v1.6.25](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.25/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
 | DeepSeek Harness | [DSH-Codex Task v2.2.34](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.34/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
@@ -29,13 +29,19 @@
 
 ## 本次更新
 
-- **首轮工具更齐全。** 宿主报告 MCP 正在启动时，组员先等一小段时间，同一批共享等待上限。离线服务不会无限拖住整队。
-- **桌面工具随授权传递。** Codex Desktop 主聊天自动筛选当前可见的工具名，组员在新建和恢复时依照允许名单与禁用项使用。保留正常审批。内置浏览器、绑定画布和需要登录的服务仍受宿主限制。[工具范围](references/development.md#桌面工具传递)
-- **实测多层 Hooks。** 通过独立组员、助手和下一级助手的真实回调核验启动、工具执行和结束等行为。技能不会替你信任新的 Hook。
-- **DSH 减少无效派工。** 可分别验收的实现优先分给不同作者。把项目指令误填进任务文件时，在创建运行目录前指出问题。[DSH 说明](references/dsh.md#派工文件与工具权限)
-- **Windows 收尾。** 按系统路径加载需要的 PowerShell 模块，保留 30 秒上限及原有侧栏身份检查。[一次性测试](references/test-cleanup.md)
+**Codex Team v1.6.25 支持把指定的桌面任务交给独立组员。** 例如，先运行本地网站，再向主聊天提出这样的要求。
 
-[本版验收记录](references/verification.md#本版验收) · [更新范围与校验值](CHANGELOG.md#多层工具与桌面验收) · [上一版的提醒设置](references/development.md#组员完成提醒) · [按需查用量](references/development.md#可选用量统计)
+> 打开一个子主会话，用内置浏览器检查本地订单页。让它的原生助手独立复查筛选结果。只操作测试数据，交付时告诉我实际看到的结果。
+
+主聊天先核验新组员的模型、思考强度和权限，释放启动进程后由桌面接手。需要内置浏览器时，每个实际操作的会话依次打开自己的聊天。页面验证结束后交还窗口。代码开发继续使用独立互审和集成测试。
+
+- **浏览器** 在 Windows 上实测独立组员和两层原生助手分别点击测试页，读回三个与服务端一致的随机值，并核实标签已关闭。
+- **画布工具** 三层都能调用 Artifact Session 的脚本、模块目录和内核重置工具。此次在线样本连接返回 `connected` 后，文档回调仍在 `configure_outputs` 阶段失败。尚未验证在线白板读写。
+- **中断恢复** 当前回合没有结束证据时继续等待。发送回执丢失时只查原记录。额外输入、权限变化或工具失败会阻止通过核验。
+
+这次只发布 Codex Team。DSH-Codex Task 仍是 v2.2.34。两版均保留现有模型策略。
+
+[桌面专员用法](references/desktop-tools.md) · [本版验收](references/verification.md#本版验收) · [版本与校验值](CHANGELOG.md#桌面会话交接) · [组员提醒](references/development.md#组员完成提醒) · [用量记录](references/development.md#可选用量统计)
 
 ### 大任务板和旧版回退
 
@@ -45,10 +51,10 @@
 
 受保护的调研任务板经本版成功初始化后，旧程序写入发送意图时也会核对任务权限。若有未核清的启动回执，请用本版恢复并核实原回合，处理完再回退。单独安装新版不会扫描或改动旧任务板。
 
-[分页命令与错误处理](references/workflow.md#大任务板的分页读取) · [分页实测与限制](references/stream-cost.md) · [用量开关与恢复](references/delivery-usage.md) · [上一版更新](CHANGELOG.md#组员提醒与回合核验)
+[分页命令与错误处理](references/workflow.md#大任务板的分页读取) · [分页实测与限制](references/stream-cost.md) · [用量开关与恢复](references/delivery-usage.md) · [上一版更新](CHANGELOG.md#多层工具与桌面验收)
 
 [更新细节与校验值](CHANGELOG.md) · [安装、升级与恢复](references/guide.md) · [开发分工](references/development.md) · [调研](references/automatic.md) · [DSH 使用说明](references/dsh.md)
 
 ## 版本验证
 
-[十项验收与实测范围](references/verification.md#本版验收) · [查看自动测试](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/actions/workflows/verify.yml) · [本地复验与历史桌面实测](references/verification.md) · [测试会话清理](references/test-cleanup.md)
+[验收与实测范围](references/verification.md#本版验收) · [查看自动测试](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/actions/workflows/verify.yml) · [本地复验与历史桌面实测](references/verification.md) · [测试会话清理](references/test-cleanup.md)

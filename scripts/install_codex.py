@@ -17,6 +17,7 @@ SOURCE = Path(__file__).resolve().parents[1]
 FILES = (
     "SKILL.md", "agents/openai.yaml", "references/automatic.md",
     "references/development.md", "references/test-cleanup.md", "references/workflow.md",
+    "scripts/desktop_member.py", "references/desktop-tools.md",
     "scripts/auto.py", "scripts/auto_run.py", "scripts/board.py", "scripts/develop.py",
     "scripts/develop_checkpoint.py", "scripts/native_agents.py",
     "scripts/desktop_recents.ps1", "scripts/develop_files.py", "scripts/file_transaction.py", "scripts/install_codex.py",

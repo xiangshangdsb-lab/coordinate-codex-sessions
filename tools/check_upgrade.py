@@ -24,10 +24,11 @@ PROGRESS_INTERVAL = 30
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.23", V1),
+    ("codex-team", "v1.6.24", V1),
     ("dsh-codex-task", "v2.2.33", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
+DESKTOP_FILES = {"scripts/desktop_member.py", "references/desktop-tools.md"}
 NOTES = "\ufeff# 自定义说明  \r\n".encode()
 COMMON = {"auto", "board", "notify", "peer_interaction", "test_cleanup"}
 
@@ -292,7 +293,7 @@ def install(home, source, dsh, *args, error=None):
         check(response["routing"] == ("removed" if "--remove-routing" in args else "installed"), response)
 
 
-def verify(home, payload, dsh, *, retained_sidebar=None):
+def verify(home, payload, dsh, *, retained_sidebar=None, retained_desktop=None):
     skill = home / SKILL
     installed = files(skill)
     expected = payload.copy()
@@ -321,6 +322,12 @@ def verify(home, payload, dsh, *, retained_sidebar=None):
         block = block.replace(b"\r\n", b"\n")
         check(block.count(b"<!-- BEGIN") == block.count(b"<!-- END") == 1, "duplicate routing")
         check(digest(block) == manifest["routing"], "wrong routing hash")
+    if retained_desktop is not None:
+        check(not dsh and retained_desktop.keys() == DESKTOP_FILES, "unexpected rollback desktop files")
+        for rel, data in retained_desktop.items():
+            check(rel not in expected and rel not in record and data and installed.get(rel) == data,
+                  f"missing, edited or managed rollback file: {rel}")
+            installed.pop(rel)
     if retained_sidebar is not None:
         helper = "scripts/desktop_recents.ps1"
         check(dsh and helper not in expected and helper not in record
@@ -339,7 +346,7 @@ def verify(home, payload, dsh, *, retained_sidebar=None):
 def help_checks(home, dsh):
     scripts = home / SKILL / "scripts"
     commands = COMMON | ({"install_dsh", "dsh_work", "dsh_headless", "dsh_bridge", "dsh_check"}
-                         if dsh else {"install_codex", "develop"})
+                         if dsh else {"install_codex", "develop", "desktop_member"})
     for cmd in sorted(commands):
         script = scripts / f"{cmd}.py"
         if cmd == "dsh_check":
@@ -438,7 +445,10 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
             preserve_edit(home, old, dsh, "scripts/board.py", upgrading=True)
             install(home, old, dsh)
             retained = payload["scripts/desktop_recents.ps1"] if dsh and previous == "v2.2.32" else None
-            verify(home, old_payload, dsh, retained_sidebar=retained)
+            desktop = None
+            if not dsh and previous == "v1.6.24":
+                desktop = {rel: payload[rel] for rel in DESKTOP_FILES}
+            verify(home, old_payload, dsh, retained_sidebar=retained, retained_desktop=desktop)
             if retained:
                 print("  v2.2.32 retained one byte-identical untracked Windows sidebar helper")
             install(home, new, dsh)

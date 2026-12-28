@@ -1,0 +1,499 @@
+"""Exercise Desktop handoff with protocol-shaped history and real permission records."""
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from peer_files import bind_workspace
+from peer_permissions import PermissionGrant
+from peer_rpc import PeerRPCError
+from worker_models import V1_PRESETS, resolve
+
+PROFILE = {"model": "gpt-6.3-astra", "effort": "low"}
+JOB = {"goal": "Read <one> & verify A+B", "title": "Inspection",
+       "tools": ["iab", "artifact_session"], "profile": PROFILE}
+OWNER, ROOT_ID, WARM, TURN, MIDDLE, LEAF = (str(uuid4()) for _ in range(6))
+APP = "codex-app-tools@openai-bundled"
+NAMES = ["send_message_to_thread", "read_thread", "wait_threads", "navigate_to_codex_page"]
+
+
+def agent(text):
+    return {"type": "agentMessage", "phase": "final_answer", "text": text}
+
+
+def call(server, name="js", status="completed"):
+    return {"type": "mcpToolCall", "server": server, "tool": name, "status": status,
+            "arguments": {"secret": "do-not-copy"}, "result": {"content": [{"type": "text", "text": ("# Selected Browser\n- Type: iab\nBrowser tab: 1, Title: test" if server == "cua_repl" else "private")}]}}
+
+
+class Driver:
+    def __init__(self, home):
+        self.cwd = home / "work"
+        self.cwd.mkdir()
+        self.workspace = bind_workspace(self.cwd)
+        self.home = home
+        self.host_permissions = PermissionGrant(":danger-full-access", "danger-full-access",
+                                               {"type": "dangerFullAccess"}, "never", "user",
+                                               "coordinator_turn", [])
+        self.calls, self.profiles, self.permissions, self.rollout_paths = [], {}, {}, {}
+        self.threads, self.pages = {}, {}
+        self.config = {"plugins": {APP: {"enabled": True}}}
+        self.prime = True
+        self.team_members = self.inherit_permissions = True
+        self.host_mode = None
+        self.deadline = 1e20
+
+    def _bounded_io(self, fn, *_args, **_kwargs):
+        return fn()
+
+    def _permissions(self, *_args, **_kwargs):
+        from peer_permissions import desktop_tool_config
+        return {"config": desktop_tool_config(self.host_permissions, self._request, self.cwd)}
+
+    def _request(self, method, params, *args, **kwargs):
+        self.calls.append(method)
+        if method == "config/read":
+            return {"config": self.config}
+        if method == "thread/read":
+            return {"thread": deepcopy(self.threads[params["threadId"]])}
+        if method == "thread/turns/list":
+            return deepcopy(self.pages[params["threadId"]])
+        raise AssertionError(method)
+
+    def node(self, uid, parent, turn_id, items):
+        p = self.home / "sessions" / (uid + ".jsonl")
+        self.threads[uid] = {"id": uid, "sessionId": uid, "parentThreadId": parent, "cwd": str(self.cwd),
+                             "path": str(p), "ephemeral": False, "originator": "Codex Desktop"}
+        page = self.pages.setdefault(uid, {"data": [], "nextCursor": None})
+        page["data"].insert(0, {"id": turn_id, "status": "completed", "completedAt": 41, "items": items})
+        self.rollout_paths[uid] = str(p)
+        self.context(uid)
+
+    def context(self, uid, **delta):
+        path = Path(self.rollout_paths[uid])
+        path.parent.mkdir(exist_ok=True)
+        with path.open("w", encoding="utf-8") as f:
+            print(json.dumps({"type": "session_meta", "payload": {"id": uid}}), file=f)
+            for i, turn in enumerate(self.pages[uid]["data"]):
+                payload = dict(PROFILE, sandbox_policy={"type": "danger-full-access"},
+                               active_permission_profile={"id": ":danger-full-access"}, approval_policy="never",
+                               approvals_reviewer="user", disabled_plugin_ids=[], turn_id=turn["id"])
+                if not i:
+                    payload.update(delta)
+                print(json.dumps({"type": "turn_context", "payload": payload}), file=f)
+
+    def start_root(self, profile=None, title=None):
+        self.calls.append("start")
+        self.profiles[ROOT_ID] = resolve(profile, presets=V1_PRESETS)
+        self.permissions[ROOT_ID] = {}
+        return ROOT_ID
+
+    def run_turns(self, prompts, timeout, *args, **kwargs):
+        self.calls.append("prime")
+        if set(prompts) != {ROOT_ID} or JOB["goal"] in prompts[ROOT_ID] or timeout <= 0:
+            raise AssertionError("business prompt in setup or invalid timeout")
+        if self.prime:
+            self.permissions[ROOT_ID]["last_verified_turn_id"] = WARM
+        self.node(ROOT_ID, None, WARM, [agent("READY")])
+        return {ROOT_ID: "READY"}
+
+
+class DesktopTests(unittest.TestCase):
+    def setUp(self):
+        import desktop_member as desktop
+        self.desktop = desktop
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        home = Path(temp.name).resolve()
+        self.rpc = Driver(home)
+        env = patch.dict(os.environ, CODEX_HOME=str(home), CODEX_THREAD_ID=OWNER,
+                         CODEX_INTERNAL_ORIGINATOR_OVERRIDE="Codex Desktop", CODEX_APP_TOOLS_PIPE_PATH="test",
+                         CODEX_TEAM_PARENT_TOOLS=json.dumps(["mcp__codex_app__" + name for name in NAMES]))
+        env.start()
+        self.addCleanup(env.stop)
+
+    def start(self):
+        self.request, self.record = self.desktop.prepare(self.rpc, deepcopy(JOB), 30)
+        return self.request
+
+    def delivery(self):
+        req = self.start()
+        output = ("<codex_delegation>\n  <source_thread_id>" + OWNER + "</source_thread_id>\n  <input>"
+                  + req["prompt"] + "</input>\n</codex_delegation>")
+        delegated = dict(type="functionCallOutput", namespace="codex_app", kind="delegation",
+                         name="send_message_to_thread", output=output)
+        self.rpc.node(ROOT_ID, None, TURN, [delegated, call("artifact_session"), call("cua_repl"), agent("done")])
+        return self.rpc.pages[ROOT_ID]["data"][0]
+
+    def check(self, expected=TURN):
+        return self.desktop.observe(self.rpc, self.record, expected)
+
+    def test_ready_after_verified_warmup_and_profile_preserved(self):
+        req = self.start()
+        self.assertEqual(req["threadId"], ROOT_ID)
+        self.assertEqual((req["hostId"], req["model"], req["thinking"]), ("local", PROFILE["model"], "low"))
+        self.assertEqual([c for c in self.rpc.calls if c in ("prime", "start")], ["start", "prime"])
+        self.assertNotIn(JOB["goal"], json.dumps(self.record))
+        self.assertEqual(self.check(None)["status"], "pending")
+        self.assertEqual(self.rpc.calls.count("start"), 1)
+
+    def test_no_verified_warmup_no_request(self):
+        self.rpc.prime = False
+        with self.assertRaises((ValueError, PeerRPCError)):
+            self.start()
+
+    def test_no_desktop_or_disallowed_tools_no_worker(self):
+        for name in ("CODEX_TEAM_PARENT_TOOLS", "CODEX_APP_TOOLS_PIPE_PATH", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE"):
+            with self.subTest(name=name), patch.dict(os.environ, {name: ""}):
+                with self.assertRaises(ValueError):
+                    self.start()
+        self.rpc.config["plugins"][APP]["mcp_servers"] = {"codex_app": {"disabled_tools": ["navigate_to_codex_page"]}}
+        with self.assertRaises(ValueError):
+            self.start()
+        self.assertNotIn("start", self.rpc.calls)
+
+    def test_foreign_targets_and_tools_invalid_before_start(self):
+        for key, value in [("thread_id", LEAF), ("tools", []), ("tools", ["chrome"]), ("tools", ["iab", "iab"]),
+                           ("model", "gpt-6.3-astra"), ("profile", {"effort": ""}), ("goal", " ")]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.desktop.prepare(self.rpc, {**JOB, key: value}, 30)
+        self.assertNotIn("start", self.rpc.calls)
+
+    def test_lost_ack_recovered_without_dispatch_or_arg_copy(self):
+        self.delivery()
+        result = self.check(None)
+        self.assertEqual(result["status"], "received")
+        self.assertEqual(result["turn_id"], TURN)
+        self.assertEqual(result["answer"], "done")
+        self.assertNotIn("do-not-copy", json.dumps(result))
+        self.assertNotIn("private", json.dumps(result))
+        self.assertEqual(result, self.check())
+        self.assertEqual(self.rpc.calls.count("prime"), 1)
+
+    def test_refuse_mismatched_identity_or_sender_and_ambiguous_history(self):
+        t = self.delivery()
+        with self.assertRaises(ValueError):
+            self.check(WARM)
+        for k, v in [("id", LEAF), ("cwd", str(self.rpc.home)), ("ephemeral", True), ("parentThreadId", OWNER)]:
+            with patch.dict(self.rpc.threads[ROOT_ID], {k: v}), self.assertRaises(ValueError):
+                self.check()
+        source = t["items"][0]
+        for k, v in [("namespace", "other"), ("name", "other"), ("kind", "other"),
+                     ("output", source["output"].replace(OWNER, LEAF)), ("output", source["output"] + "more")]:
+            with patch.dict(source, {k: v}), self.assertRaises(ValueError):
+                self.check()
+        for bad in ({"nextCursor": "more"}, {"data": [t, t]}, {"data": [t]}):
+            with patch.dict(self.rpc.pages[ROOT_ID], bad), self.assertRaises(ValueError):
+                self.check()
+
+    def test_not_loaded_while_desktop_active_does_not_mean_failure(self):
+        t = self.delivery()
+        t.update(status="interrupted", completedAt=None)
+        self.assertEqual(self.check()["status"], "pending")
+        t.update(status="failed", completedAt=123)
+        self.assertEqual(self.check()["status"], "failed")
+        self.assertEqual(self.rpc.calls.count("start"), 1)
+
+    def test_model_permissions_and_plugins_must_match(self):
+        self.delivery()
+        for change in [dict(effort="high"), dict(model="other"), dict(sandbox_policy={"type": "read-only"}),
+                       dict(disabled_plugin_ids=["browser"]), dict(approval_policy="on-request"),
+                       dict(active_permission_profile=None), dict(approvals_reviewer="auto_review")]:
+            with self.subTest(change=change), self.assertRaises((ValueError, PeerRPCError)):
+                self.rpc.context(ROOT_ID, **change)
+                self.check()
+
+    def test_no_tool_credit_from_failures_mentions_or_helpers(self):
+        t = self.delivery()
+        t["items"][1]["status"] = "failed"
+        t["items"].insert(1, call("artifact_session", "js_reset"))
+        t["items"].insert(1, dict(agent("artifact_session.js passed"), phase="commentary"))
+        self.add_child(t, MIDDLE, ROOT_ID)
+        self.assertEqual(self.check()["status"], "unverified")
+
+    def add_child(self, t, child, parent):
+        t["items"].insert(1, dict(type="subAgentActivity", kind="started", agentThreadId=child))
+        self.rpc.node(child, parent, str(uuid4()), [call("artifact_session"), agent("child")])
+        return self.rpc.pages[child]["data"][0]
+
+    def test_verify_descendants_and_never_accept_wrong_parent(self):
+        t = self.delivery()
+        middle = self.add_child(t, MIDDLE, ROOT_ID)
+        leaf = self.add_child(middle, LEAF, MIDDLE)
+        result = self.check()
+        self.assertEqual(result["status"], "received")
+        self.assertEqual(set(result["agents"]), {MIDDLE, LEAF})
+        self.assertEqual(result["agents"][LEAF]["parent"], MIDDLE)
+        leaf.update(status="inProgress", completedAt=None)
+        self.assertEqual(self.check()["status"], "pending")
+        leaf.update(status="completed", completedAt=44)
+        self.rpc.context(LEAF, effort="high")
+        with self.assertRaises((ValueError, PeerRPCError)):
+            self.check()
+        self.rpc.context(LEAF)
+        self.rpc.threads[LEAF]["parentThreadId"] = ROOT_ID
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_no_iab_credit_from_plain_js_or_extension(self):
+        t = self.delivery()
+        index = next(i for i, x in enumerate(t["items"]) if x.get("server") == "cua_repl")
+        evidence = t["items"][index]["result"]
+        for text in ("", "Browser tab: 2, Title: Extension",
+                     "# Selected Browser\n- Type: extension\nBrowser tab: 2, Title: Extension",
+                     "# Selected Browser\n- Type: iab\n", "js kernel reset"):
+            with self.subTest(text=text), patch.dict(evidence, {"content": [{"type": "text", "text": text}]}):
+                self.assertEqual(self.check()["status"], "unverified")
+        with patch.dict(evidence, {"isError": True}):
+            self.assertEqual(self.check()["status"], "unverified")
+
+    def test_preflight_must_verify_the_actual_model(self):
+        original = self.rpc.run_turns
+
+        def changed(*args, **kwargs):
+            response = original(*args, **kwargs)
+            self.rpc.context(ROOT_ID, effort="medium")
+            return response
+
+        self.rpc.run_turns = changed
+        with self.assertRaisesRegex(ValueError, "model|effort"):
+            self.start()
+
+    def test_omitted_caller_or_receipt_changes_do_not_inherit_a_delivery(self):
+        self.delivery()
+        with patch.dict(os.environ, CODEX_THREAD_ID=LEAF), self.assertRaises(ValueError):
+            self.check()
+        with patch.dict(self.record, {"identity": [33, 88]}), self.assertRaises(ValueError):
+            self.check()
+
+    def test_no_approval_on_missing_or_conflicting_final(self):
+        t = self.delivery()
+        t["items"].append(agent("other"))
+        with self.assertRaises(ValueError):
+            self.check()
+        t["items"] = t["items"][:-2]
+        self.assertEqual(self.check()["status"], "unverified")
+
+    def test_child_followup_is_observed_and_early_failure_preserved(self):
+        t = self.delivery()
+        prev = self.add_child(t, MIDDLE, ROOT_ID)
+        self.rpc.node(MIDDLE, ROOT_ID, str(uuid4()), [call("artifact_session"), agent("second")])
+        t["items"].insert(2, dict(type="subAgentActivity", kind="interacted", agentThreadId=MIDDLE))
+        self.assertEqual(self.check()["agents"][MIDDLE]["calls"]["artifact_session.js"], 2)
+        prev["status"] = "failed"
+        self.assertEqual(self.check()["status"], "failed")
+
+    def test_unowned_followup_or_reused_native_actor_rejected(self):
+        t = self.delivery()
+        other = dict(type="subAgentActivity", kind="interacted", agentThreadId=MIDDLE)
+        t["items"].append(other)
+        with self.assertRaises(ValueError):
+            self.check()
+        t["items"].pop()
+        self.add_child(t, MIDDLE, ROOT_ID)
+        self.rpc.node(MIDDLE, ROOT_ID, str(uuid4()), [agent("unattributed")])
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def assert_untrusted_delivery(self):
+        try:
+            result = self.check()
+        except ValueError:
+            return
+        self.assertEqual(result["status"], "unverified")
+
+    def test_reject_user_input_during_delivery(self):
+        t = self.delivery()
+        t["items"].insert(2, dict(type="userMessage", content=[dict(type="text", text="Another task")]))
+        self.assert_untrusted_delivery()
+
+    def test_reject_second_desktop_delegation(self):
+        t = self.delivery()
+        extra = deepcopy(t["items"][0])
+        extra["output"] = extra["output"].replace(OWNER, LEAF)
+        t["items"].insert(2, extra)
+        self.assert_untrusted_delivery()
+
+    def paged_child(self, revision):
+        t = self.delivery()
+        self.add_child(t, MIDDLE, ROOT_ID)
+        for i in range(3):
+            t["items"].insert(2 + i, dict(type="subAgentActivity", kind="interacted", agentThreadId=MIDDLE))
+            self.rpc.node(MIDDLE, ROOT_ID, str(uuid4()), [call("artifact_session"), agent("followup")])
+        turns = self.rpc.pages[MIDDLE]["data"]
+        original = self.rpc._request
+        cursors = []
+
+        def request(method, params, *args, **kwargs):
+            if method != "thread/turns/list" or params["threadId"] != MIDDLE:
+                return original(method, params, *args, **kwargs)
+            cursor = params.get("cursor")
+            cursors.append(cursor)
+            self.assertEqual(cursors, [None, "older"][:len(cursors)])
+            return dict(threadId=MIDDLE, data=deepcopy(turns[:3] if cursor is None else turns[3:]),
+                        nextCursor="older" if cursor is None else None,
+                        itemsRevision=7 if cursor is None else revision)
+
+        self.rpc._request = request
+        return cursors
+
+    def test_complete_paged_child_followups(self):
+        cursors = self.paged_child(7)
+        result = self.check()
+        self.assertEqual(cursors, [None, "older"])
+        self.assertEqual(result["status"], "received")
+        child = result["agents"][MIDDLE]
+        self.assertEqual(child["parent"], ROOT_ID)
+        self.assertEqual(child["calls"]["artifact_session.js"], 4)
+        self.assertEqual(child["turn_id"], self.rpc.pages[MIDDLE]["data"][0]["id"])
+
+    def test_reject_child_revision_change_between_pages(self):
+        cursors = self.paged_child(8)
+        self.assert_untrusted_delivery()
+        self.assertEqual(cursors, [None, "older"])
+
+    def test_bad_mcp_result_or_reset_browser_is_not_a_page(self):
+        t = self.delivery()
+        artifact = t["items"][1]
+        with patch.dict(artifact, result={}):
+            self.assertEqual(self.check()["status"], "unverified")
+        selected = call("cua_repl")
+        selected["result"]["content"][0]["text"] = "# Selected Browser\n- Type: iab"
+        tab = call("cua_repl")
+        tab["result"]["content"][0]["text"] = "Browser tab: 8, Title: other"
+        t["items"][2:3] = [selected, call("cua_repl", "js_reset"), tab]
+        self.assertEqual(self.check()["status"], "unverified")
+
+    def test_mcp_failure_stays_visible_alongside_an_independent_js_success(self):
+        t = self.delivery()
+        t["items"].insert(1, call("artifact_session", status="failed"))
+        result = self.check()
+        self.assertEqual(result["failures"], {"artifact_session.js": 1})
+        self.assertNotIn("private", json.dumps(result))
+
+    def test_grant_and_profile_are_checked_on_one_snapshot_per_turn(self):
+        self.delivery()
+        import peer_permissions
+        original = peer_permissions.read_turn_context
+        counts = {}
+
+        def seen(path, uid, turn_id, **kwargs):
+            key = (uid, turn_id)
+            counts[key] = counts.get(key, 0) + 1
+            return original(path, uid, turn_id, **kwargs)
+
+        with patch.object(self.desktop, "read_turn_context", seen), \
+                patch.object(peer_permissions, "read_turn_context", seen):
+            self.assertEqual(self.check()["status"], "received")
+        self.assertEqual(counts, {(ROOT_ID, WARM): 1, (ROOT_ID, TURN): 1})
+
+    def test_ambiguous_status_flags_are_rejected_before_io(self):
+        import contextlib
+        import io
+
+        args = ["--workspace", str(self.rpc.cwd), "--run-dir", str(self.rpc.home / "run")]
+        for extra in (["--stat"], ["--status", "--turn-id", TURN, "--turn-id", WARM],
+                      ["--status", "--workspace", "."], ["--status", "--turn-id", "not-a-uuid"]):
+            with self.subTest(extra=extra), patch.object(self.desktop, "PeerRPC") as peer, \
+                    contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as err:
+                    self.desktop.main(args + extra)
+                self.assertEqual(err.exception.code, 2)
+                peer.assert_not_called()
+
+    def test_permitted_artifact_only_without_ui_navigation(self):
+        allowed = ["mcp__codex_app__" + n for n in NAMES if n != "navigate_to_codex_page"]
+        with patch.dict(os.environ, CODEX_TEAM_PARENT_TOOLS=json.dumps(allowed)):
+            req, record = self.desktop.prepare(self.rpc, {**JOB, "tools": ["artifact_session"]}, 30)
+            self.assertEqual(record["tools"], ["artifact_session"])
+            self.assertNotIn("navigate_to_codex_page", req["prompt"])
+
+    def test_string_history_revisions_are_opaque_and_must_be_stable(self):
+        cursors = self.paged_child(7)
+        original = self.rpc._request
+
+        def request(method, params, *args, **kwargs):
+            page = original(method, params, *args, **kwargs)
+            if "itemsRevision" in page:
+                page["itemsRevision"] = "rev:abc/3="
+            return page
+
+        self.rpc._request = request
+        self.assertEqual(self.check()["status"], "received")
+        self.assertEqual(cursors, [None, "older"])
+
+    def test_failed_mcp_in_child_is_visible_and_prevents_clean_receipt(self):
+        t = self.delivery()
+        child = self.add_child(t, MIDDLE, ROOT_ID)
+        child["items"].insert(0, call("artifact_session", status="failed"))
+        result = self.check()
+        self.assertEqual(result["agents"][MIDDLE]["failures"]["artifact_session.js"], 1)
+        self.assertEqual(result["answer"], "done")
+        self.assertEqual(result["status"], "unverified")
+
+    def test_iab_page_must_follow_the_active_selection_in_one_block(self):
+        t = self.delivery()
+        block = t["items"][2]["result"]["content"][0]
+        iab = "# Selected Browser\n- Type: iab\n"
+        extension = "# Selected Browser\n- Type: extension\n"
+        tab = "Browser tab: 1\n"
+        for text in (iab + extension + tab, tab + iab):
+            with self.subTest(text=text), patch.dict(block, text=text):
+                self.assertEqual(self.check()["status"], "unverified")
+        with patch.dict(block, text=extension + iab + tab):
+            self.assertEqual(self.check()["status"], "received")
+
+    def test_repeat_selection_cannot_use_extension_as_iab(self):
+        t = self.delivery()
+        selected = call("cua_repl")
+        selected["result"]["content"][0]["text"] = "# Selected Browser\n- Type: iab"
+        tab = call("cua_repl")
+        tab["result"]["content"][0]["text"] = "# Selected Browser\n- Type: extension\nBrowser tab: 1"
+        t["items"][2:3] = [selected, tab]
+        self.assertEqual(self.check()["status"], "unverified")
+
+    def test_explicitly_disabled_browser_stays_disabled_even_when_app_can_navigate(self):
+        app = self.rpc.config["plugins"]
+        for config in ({"features": {"browser_use": False}},
+                       {"features": {"in_app_browser": False}},
+                       {"plugins": {**app, "unified-computer-use@openai-bundled": {"enabled": False}}},
+                       {"plugins": {**app, "browser@openai-bundled": {"enabled": False}}},
+                       {"mcp_servers": {"cua_repl": {"enabled": False}}}):
+            with self.subTest(config=config), patch.dict(self.rpc.config, config), self.assertRaises(ValueError):
+                self.start()
+        self.assertNotIn("start", self.rpc.calls)
+
+    def test_browser_disabled_on_current_turn(self):
+        self.rpc.host_permissions.disabled_plugins.append("browser@openai-bundled")
+        with self.assertRaises(ValueError):
+            self.start()
+        self.assertNotIn("start", self.rpc.calls)
+
+    def test_preflight_requires_an_unambiguous_desktop_request(self):
+        for field in ("tools", "title", "goal", "profile"):
+            job = {**JOB, field: None}
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.desktop.prepare(self.rpc, job, 30)
+        self.assertNotIn("start", self.rpc.calls)
+
+    def test_browser_request_does_not_grant_an_unspecified_artifact_operation(self):
+        req, record = self.desktop.prepare(self.rpc, {**JOB, "tools": ["iab"]}, 30)
+        self.assertNotIn("artifact_session", req["prompt"])
+        self.assertEqual(record["tools"], ["iab"])
+
+    def test_deny_lists_win_for_artifact_and_browser_tools(self):
+        app = self.rpc.config["plugins"]
+        browser = {"enabled": True, "mcp_servers": {"cua_repl": {"disabled_tools": ["js"]}}}
+        for blocked in ({"mcp_servers": {"artifact_session": {"disabled_tools": ["js"]}}},
+                        {"mcp_servers": {"cua_repl": {"enabled_tools": ["js_reset"]}}},
+                        {"plugins": {**app, "unified-computer-use@openai-bundled": browser}}):
+            with self.subTest(config=blocked), patch.dict(self.rpc.config, blocked), self.assertRaises(ValueError):
+                self.start()
+        self.assertNotIn("start", self.rpc.calls)
