@@ -281,6 +281,76 @@ class DesktopTests(unittest.TestCase):
         t["items"] = t["items"][:-2]
         self.assertEqual(self.check()["status"], "unverified")
 
+    def interaction(self, owner, turn, target, *, name="send_message", namespace="collaboration",
+                    recorded_turn=None, repeat=False, insert=True):
+        call_id = "call_" + uuid4().hex
+        if insert:
+            turn["items"].insert(-1, dict(type="subAgentActivity", id=call_id, kind="interacted",
+                                            agentThreadId=target))
+        tid = recorded_turn or turn["id"]
+        path = Path(self.rpc.rollout_paths[owner])
+        rows = [
+            ("event_msg", dict(type="task_started", turn_id=tid)),
+            ("response_item", dict(type="function_call", namespace=namespace, name=name,
+                                   call_id=call_id, arguments='{"message":"private payload"}')),
+        ]
+        if repeat:
+            rows.append(rows[-1])
+        rows.append(("event_msg", dict(type="task_complete", turn_id=tid)))
+        with path.open("a", encoding="utf8") as stream:
+            for kind, payload in rows:
+                print(json.dumps({"type": kind, "payload": payload}), file=stream)
+        return call_id
+
+    def test_three_levels_report_during_existing_turns_without_phantom_followups(self):
+        t = self.delivery()
+        middle = self.add_child(t, MIDDLE, ROOT_ID)
+        leaf = self.add_child(middle, LEAF, MIDDLE)
+        self.interaction(MIDDLE, middle, ROOT_ID)
+        self.interaction(MIDDLE, middle, LEAF)
+        self.interaction(LEAF, leaf, MIDDLE)
+        reply = self.check()
+        self.assertEqual(reply["status"], "received")
+        self.assertEqual(self.check(None), reply)
+        self.assertEqual(set(reply["agents"]), {MIDDLE, LEAF})
+        self.assertNotIn("private payload", json.dumps(reply))
+        leaf["items"].insert(0, call("cua_repl", status="failed"))
+        self.assertEqual(self.check()["status"], "unverified")
+
+    def test_child_message_does_not_authorize_an_extra_turn(self):
+        t = self.delivery()
+        self.add_child(t, MIDDLE, ROOT_ID)
+        self.interaction(ROOT_ID, t, MIDDLE)
+        self.assertEqual(self.check()["status"], "received")
+        self.rpc.node(MIDDLE, ROOT_ID, str(uuid4()), [agent("extra")])
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_message_must_match_exact_actor_turn_tool_and_direct_edge(self):
+        t = self.delivery()
+        child = self.add_child(t, MIDDLE, ROOT_ID)
+        for changes in ({"recorded_turn": str(uuid4())}, {"name": "followup_task"},
+                        {"namespace": "unrelated"}, {"repeat": True}):
+            with self.subTest(changes=changes):
+                self.interaction(MIDDLE, child, ROOT_ID, **changes)
+                with self.assertRaises(ValueError):
+                    self.check()
+                child["items"].pop(-2)
+        other = str(uuid4())
+        self.interaction(MIDDLE, child, other)
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_only_message_events_skip_followup_and_preserve_pending(self):
+        t = self.delivery()
+        prev = self.add_child(t, MIDDLE, ROOT_ID)
+        self.interaction(ROOT_ID, t, MIDDLE, name="followup_task")
+        self.assertEqual(self.check()["status"], "pending")
+        self.rpc.node(MIDDLE, ROOT_ID, str(uuid4()), [call("artifact_session"), agent("second")])
+        self.assertEqual(self.check()["agents"][MIDDLE]["calls"]["artifact_session.js"], 2)
+        prev["status"] = "failed"
+        self.assertEqual(self.check()["status"], "failed")
+
     def test_child_followup_is_observed_and_early_failure_preserved(self):
         t = self.delivery()
         prev = self.add_child(t, MIDDLE, ROOT_ID)

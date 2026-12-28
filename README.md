@@ -10,7 +10,7 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.25](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.25/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| Codex | [Codex Team v1.6.26](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.26/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
 | DeepSeek Harness | [DSH-Codex Task v2.2.34](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.34/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
@@ -29,19 +29,17 @@
 
 ## 本次更新
 
-**Codex Team v1.6.25 支持把指定的桌面任务交给独立组员。** 例如，先运行本地网站，再向主聊天提出这样的要求。
+**Codex Team v1.6.26 支持从 Space 官网独立复核已保存的文档。** 把文档链接发给主聊天，再说明要核对什么。
 
-> 打开一个子主会话，用内置浏览器检查本地订单页。让它的原生助手独立复查筛选结果。只操作测试数据，交付时告诉我实际看到的结果。
+> 请让独立组员和两层原生助手依次打开这份幻灯片，各自读出第一页的条目和顺序，再比较结果。只读，不要修改。
 
-主聊天先核验新组员的模型、思考强度和权限，释放启动进程后由桌面接手。需要内置浏览器时，每个实际操作的会话依次打开自己的聊天。页面验证结束后交还窗口。代码开发继续使用独立互审和集成测试。
-
-- **浏览器** 在 Windows 上实测独立组员和两层原生助手分别点击测试页，读回三个与服务端一致的随机值，并核实标签已关闭。
-- **画布工具** 三层都能调用 Artifact Session 的脚本、模块目录和内核重置工具。此次在线样本连接返回 `connected` 后，文档回调仍在 `configure_outputs` 阶段失败。尚未验证在线白板读写。
-- **中断恢复** 当前回合没有结束证据时继续等待。发送回执丢失时只查原记录。额外输入、权限变化或工具失败会阻止通过核验。
+- **官网核验** `space_web` 使用已登录的浏览器扩展。最终安装包冷启动复验时，三层读到相同的七项和顺序，24 次浏览器调用全部成功。此前部分修改轮出现超时，仍记为未验证。写入需要另行授权。
+- **桌面原生工具** 指定原生工具时不会自动改走官网。Windows 遇到 `OPEN_FAILED` 或 `configure_outputs` 可先用 `scripts/artifact_paths.py` 只读检查目录冲突。完整重启后的在线回调和原生白板编辑尚未验证。
+- **可选 Google Stitch** 本机配置密钥后，三层均通过只读检查。安装器不要求 Stitch 账号，也不创建或分发密钥。
 
 这次只发布 Codex Team。DSH-Codex Task 仍是 v2.2.34。两版均保留现有模型策略。
 
-[桌面专员用法](references/desktop-tools.md) · [本版验收](references/verification.md#本版验收) · [版本与校验值](CHANGELOG.md#桌面会话交接) · [组员提醒](references/development.md#组员完成提醒) · [用量记录](references/development.md#可选用量统计)
+[桌面专员用法](references/desktop-tools.md) · [本版验收](references/verification.md#本版验收) · [版本与校验值](CHANGELOG.md#在线文档核验) · [组员提醒](references/development.md#组员完成提醒) · [用量记录](references/development.md#可选用量统计)
 
 ### 大任务板和旧版回退
 

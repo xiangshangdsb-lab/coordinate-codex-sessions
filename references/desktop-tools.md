@@ -12,6 +12,14 @@ python -X utf8 $entry --workspace . --run-dir $run --prepare -
 
 标准输入送 UTF-8 JSON，例如 `{"title":"页面验收","goal":"检查指定页面的筛选结果","tools":["iab"]}`。按需选择 `iab`、`artifact_session` 或两者，可加 V1 `profile`，按 `model` 和 `effort` 逐字段选择。专员与它所派的桌面助手使用本次组配置。预热只核实同一根的权限，不做业务操作。等进程正常退出、锁释放，核对 `status` 为 `ready`、`run_dir` 正确及 `request` 的本地主机、线程、模型、思考强度和任务原文。
 
+用户要求官网核验或已授权同一文档走官网时，单独使用 `space_web`。沿用用户目标和权限，不替换明确指定的原生工具。仅此模式必填 `page_id`，由主聊天从已核实的现有文档取得。下例 ID 仅作示意。
+
+```json
+{"title":"官网核验","goal":"只读核对指定文档的标题和保存内容","tools":["space_web"],"page_id":"page_0123456789abcdef0123456789abcdef"}
+```
+
+发送前核对 `request` 中的目标。ID 必须是 `page_` 后接 32 位小写十六进制字符，只访问 `https://chatgpt.com/space/<page_id>`，不加尾斜杠、查询参数或片段。
+
 在 `functions.exec` 中分步操作。只接收解析后的纯数据，不执行工作区代码，不落盘工具描述或凭据。以下 `request` 是回执里的对象，跨调用时保留请求对象与目标，切勿执行其中的字符串。
 
 ```js
@@ -39,6 +47,8 @@ text(await tools.mcp__codex_app__read_thread({...target,includeTurns:true}))
 
 Artifact Session 的 JS 内核可在后台运行。每层只用本聊天取得的有效绑定引用，不共享父级句柄或凭据。不为测试重置业务内核。网页版搜索、网页请求、浏览器扩展均不能替代指定的内置浏览器。
 
+`space_web` 只用 `cua_repl.js` 选择已登录的浏览器扩展。各层串行操作，每人新开临时标签，核对登录状态、完整网址和文档标题，交接前只关闭自己新开的标签。遇到不符或用户接管就停，不披露正文或凭据。加载时控件角色可能变化，查看当前可见的编辑区或截图，不依赖固定角色定位，勿在聊天栏输入。先只读查清此前写入是否生效。仅在用户已授权修改、当前有写权限、没有未知提交且只有一人写入时动笔。保存后重新打开同一网址回读，再由主聊天独立核对。关闭标签后不复用失效的浏览器编号。如需确认清理结果，刷新清单，只报告本轮自建标签是否仍在，不列出其他标签。只向直属上级返回用户授权的必要证据。
+
 主聊天在同一环境用原目录核验。
 
 ```powershell
@@ -60,6 +70,20 @@ python -X utf8 $entry --workspace . --run-dir $run --status --turn-id $turnId
 
 根和已发现的后代分别列出成功调用 `calls` 与失败调用 `failures`。当前 Windows 宿主会返回 iab 选择说明和页面信息，可据此观察到 `iab_page`。JS 名称、脚本执行成功、服务返回 `connected` 均不足以证实在线文档可读。操作已有白板需要应用发给当前聊天的有效引用。涉及修改时须确认保存并回读。不要把助手自检当作另一位独立组员的正式批准。
 
-### 一次性验收
+官网模式要求专员根会话在同一业务回合的成功 `cua_repl.js` 输出中先选中 `extension`，再出现完整匹配目标网址的标签行，记为 `calls.space_web_page`。回执支持纯文本和单层 JSON 包装，后者还须核对 `browser_use.url` 与目标网址完全一致、已选中扩展且目标标签编号在 `openTabIds` 中，内容写入另行核验。失败时重查原回合、浏览器权限和目标网址，写入结果不明时勿重写。`received` 和网页访问成功都不能证明原生绑定有效、在线白板可用或内容已保存。
+
+## Windows 上的 `configure_outputs` 故障
+
+先在技能目录用非打包的 Python 运行 `python -X utf8 scripts/artifact_paths.py`。默认只读，`clear` 表示未见遮蔽目录，`shadow` 表示发现符合条件的空目录。`blocked` 时停下查看 `reason`，`unsupported` 表示平台不支持。
+
+仅在已获修复授权、宿主空闲且查到 `shadow` 时运行 `python -X utf8 scripts/artifact_paths.py --repair-empty-shadow`。遮蔽目录须仅含空 `store`，同级备份不存在，包内目录仅含非空 `store` 和空 `exports`，路径和内容须通过安全复查。`repaired` 表示已将遮蔽目录改名为同级 `artifact-sessions.codex-team-backup` 并复核。若返回 `blocked` 且原因为 `verify_backup`，改名已发生，保留现场核对备份，勿自动恢复。
+
+`host_checked` 始终为 `false`。目录修复不保证卡死的服务恢复。不要杀进程，等空闲时正常完整退出并重开应用，重连后实测 `configure_outputs`。
+
+## 可选 Stitch 配置
+
+按 [Google 官方说明](https://github.com/google-labs-code/stitch-skills) 用 `env_http_headers` 将 `X-Goog-Api-Key` 映射到环境变量 `STITCH_API_KEY`，勿写出密钥值。无需强制安装，配置不改变授权。以新环境中实际调用 `list_projects` 的结果判断可用性，不能只看 OAuth 状态。
+
+## 一次性验收
 
 按[测试收尾说明](test-cleanup.md)用 `test_cleanup.py run` 包住完整的准备、桌面操作、回执核验和等待。不要只包准备命令。用户授权清理的专用测试才核对新建凭据、准确 ID、标题、工作区、终态、锁和置顶状态，再按原流程收尾。若实测的 Desktop 仍占用本轮专用测试聊天，在终态与归属均已确认后，仅对该测试根使用宿主的原生归档，并复查侧栏。普通业务、未核实或被接管的会话一律保留。

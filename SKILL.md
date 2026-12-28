@@ -19,7 +19,7 @@ description: Codex Team 在 Codex 中用中文关键词「子主会话」调用�
 
 从 Codex Desktop 每次启动 `develop.py`、`auto.py` 或恢复运行前，主聊天用函数式代码从当前 `ALL_TOOLS` 自动筛选[实际工具名](references/development.md#桌面工具传递)，仅通过本次启动进程的临时环境 `CODEX_TEAM_PARENT_TOOLS` 传入 JSON 数组。无法观测时沿用原流程并报告，不猜测、不让用户填名单。
 
-仅当用户已授权打开独立子主会话并指派内置浏览器（iab）或 Artifact Session 任务时，主聊天才按[桌面专员说明](references/desktop-tools.md)运行 `scripts/desktop_member.py`。用户要求的各层原生助手也适用。仅在获准使用内置浏览器且需打开自己的聊天时，执行者核实自身线程和工作目录后按层串行切换。Artifact Session 可后台使用。开发分工、独立互审和组长验收照常进行。
+仅当用户已授权打开独立子主会话并指派内置浏览器（`iab`）、Artifact Session（`artifact_session`）或 Space 官网（`space_web`）任务时，主聊天才按[桌面专员说明](references/desktop-tools.md)运行 `scripts/desktop_member.py`。用户要求的各层原生助手也适用。仅在获准使用内置浏览器且需打开自己的聊天时，执行者核实自身线程和工作目录后按层串行切换。Artifact Session 可后台使用。Space 官网模式单独使用，仅通过已登录的浏览器扩展访问主聊天已核实的同一文档，写入须另有授权，不得自行替代用户指定的原生工具。Windows 上遇到 `configure_outputs` 故障时，先按上述说明做只读诊断。开发分工、独立互审和组长验收照常进行。
 
 ## 开发与修复
 
