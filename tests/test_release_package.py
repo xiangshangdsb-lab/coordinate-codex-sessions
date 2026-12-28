@@ -78,6 +78,122 @@ class ReleasePackageTests(unittest.TestCase):
                     manifest.write_bytes(original)
             self.assertEqual(verify(), count)
 
+    def test_artifact_paths_ships_only_with_v1(self):
+        import install_codex
+
+        rel = "scripts/artifact_paths.py"
+        self.assertEqual(install_codex.FILES.count(rel), 1)
+        v1 = build_release.package_files("codex-team")
+        self.assertEqual(v1[rel], (ROOT / rel).read_bytes())
+        self.assertTrue(v1[rel])
+        self.assertNotIn(rel, build_release.package_files("dsh-codex-task"))
+
+    def test_artifact_paths_release_and_upgrade_versions(self):
+        self.assertEqual((build_release.V1, build_release.V2), ("v1.6.26", "v2.2.34"))
+        self.assertEqual(tuple(check_upgrade.EDITIONS), (
+            ("codex-team", "v1.6.25", "v1.6.26"),
+            ("dsh-codex-task", "v2.2.33", "v2.2.34"),
+        ))
+        self.assertEqual(check_upgrade.DESKTOP_FILES, set(self.DESKTOP))
+
+    def test_v1_625_rollback_retains_only_unmanaged_artifact_paths(self):
+        import json
+
+        rel = "scripts/artifact_paths.py"
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            (home / "AGENTS.md").write_bytes(check_upgrade.NOTES)
+            source, payload = check_upgrade.release(
+                ROOT / "dist/v1.6.25/codex-team.zip", home / "old", False)
+            self.assertTrue(set(self.DESKTOP).issubset(payload))
+            self.assertNotIn(rel, payload)
+            check_upgrade.install(home, source, False)
+            count = check_upgrade.verify(home, payload, False)
+            skill = home / check_upgrade.SKILL
+            manifest = skill / ".codex-v1-install.json"
+            original = manifest.read_bytes()
+            self.assertNotIn(rel, json.loads(original)["files"])
+            path = skill / rel
+            data = b"# preserved helper\r\n"
+            frozen = {rel: data}
+
+            def verify(retained=frozen, expected=payload):
+                return check_upgrade.verify(home, expected, False, retained_desktop=retained)
+
+            with self.assertRaises(AssertionError):
+                verify()
+            with self.assertRaises(AssertionError):
+                verify({})
+            path.write_bytes(data)
+            with self.assertRaises(AssertionError):
+                check_upgrade.verify(home, payload, False)
+            self.assertEqual(verify(), count)
+            path.write_bytes(data.replace(b"\r\n", b"\n"))
+            with self.assertRaises(AssertionError):
+                verify()
+            path.write_bytes(b"")
+            with self.assertRaises(AssertionError):
+                verify({rel: b""})
+            path.write_bytes(data)
+            extra = "scripts/unexpected.py"
+            (skill / extra).write_bytes(data)
+            with self.assertRaises(AssertionError):
+                verify()
+            with self.assertRaises(AssertionError):
+                verify({**frozen, extra: data})
+            path.unlink()
+            with self.assertRaises(AssertionError):
+                verify({extra: data})
+            (skill / extra).unlink()
+            path.write_bytes(data)
+            record = json.loads(original)
+            record["files"][rel] = check_upgrade.digest(data)
+            manifest.write_text(json.dumps(record), encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                verify()
+            with self.assertRaises(AssertionError):
+                verify(expected={**payload, rel: data})
+            manifest.write_bytes(original)
+
+            # Keep the reduced payload, manifest and installed tree consistent.
+            # An unrelated mismatch must not mask an over-broad whitelist.
+            for omitted in ((self.DESKTOP[0],), (self.DESKTOP[1],), self.DESKTOP):
+                with self.subTest(omitted=omitted):
+                    reduced = payload.copy()
+                    record = json.loads(original)
+                    for key in omitted:
+                        reduced.pop(key)
+                        record["files"].pop(key)
+                        (skill / key).unlink()
+                    manifest.write_text(json.dumps(record), encoding="utf-8")
+                    path.unlink()
+                    self.assertEqual(check_upgrade.verify(home, reduced, False), count - len(omitted))
+                    path.write_bytes(data)
+                    with self.assertRaises(AssertionError):
+                        verify(expected=reduced)
+                    for key in omitted:
+                        (skill / key).write_bytes(payload[key])
+                    manifest.write_bytes(original)
+            self.assertEqual(verify(), count)
+
+    def test_dsh_rejects_retained_artifact_paths(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            profile = home / "profiles/desktop/cordis.patch.yml"
+            profile.parent.mkdir(parents=True)
+            profile.write_bytes(check_upgrade.NOTES + b"---\r\n- id: existing\r\n...\r\n")
+            name = "dsh-codex-task"
+            archive = home / (name + ".zip")
+            archive.write_bytes(build_release.archive(name, build_release.package_files(name)))
+            source, payload = check_upgrade.release(archive, home / "unpacked", True)
+            check_upgrade.install(home, source, True)
+            check_upgrade.verify(home, payload, True)
+            rel = "scripts/artifact_paths.py"
+            data = b"# unmanaged\r\n"
+            (home / check_upgrade.SKILL / rel).write_bytes(data)
+            with self.assertRaises(AssertionError):
+                check_upgrade.verify(home, payload, True, retained_desktop={rel: data})
+
     def test_previous_dsh_rollback_checks_the_exact_preserved_helper(self):
         # v2.2.32 never owned this file. Its installer leaves a newer copy
         # alone on rollback. Verify that one file in addition to the old tree.

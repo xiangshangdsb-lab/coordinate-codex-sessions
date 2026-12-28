@@ -14,12 +14,10 @@ REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Validate both archives, but publish only the selected tags. The last is latest.
 PUBLISH_TAGS = (V1,)
 RELEASES = [
-    (V1, "独立组员的桌面浏览器和工具回执",
-     "桌面任务先完成权限核验，再由主聊天交付给同一位独立组员。"
-     "Windows 实测子主会话和两级原生助手都能在自己的内置浏览器中点击、核对服务端随机值并关闭临时标签。"
-     "三层均直接调用 Artifact Session 的三个 JS 工具。"
-     "在线文档连接成功后，实际读取仍在 configure_outputs 阶段失败，未验证白板读写。"
-     "本次只发布 Codex Team，DSH 保持原版。"),
+    (V1, "在线文档核验与 Windows 画布路径检查",
+     "独立组员和两级原生助手通过 space_web 核对同一官网文档。首次写入轮因定位超时未通过核验，最终包冷启动只读复验时三层读值和顺序一致，24 次浏览器调用全部成功。"
+     "原生连接曾成功，在线回调在 configure_outputs 阶段失败，隔离环境修复后配置成功，完整重启后的在线回调和原生白板编辑仍未验证。"
+     "Google Stitch 可在本机按需核验。DSH-Codex Task v2.2.34 保持不变。"),
     (V2, "DSH 桌面单目标派工与首轮工具就绪",
      "首轮等待宿主明确报告正在启动的 MCP，保留现有模型、审批和独立复核。"
      "派工前检查项目指令文件，避免把 AGENTS.md 或 CLAUDE.md 当作变更或复核输入。"
@@ -50,7 +48,7 @@ def packages():
         base = f"https://github.com/{REPO}"
         other = ("DSH-Codex Task", V2) if v1 else ("Codex Team", V1)
         restart = "新开 Codex 聊天" if v1 else "空闲时重新打开 DSH，进入新的项目聊天"
-        section = "桌面会话交接" if v1 else "多层工具与桌面验收"
+        section = "在线文档核验" if v1 else "多层工具与桌面验收"
         notes = (f"[下载 {path.name}]({base}/releases/download/{tag}/{path.name}) · "
                  f"[另一版 {other[0]} {other[1]}]({base}/releases/tag/{other[1]})\n\n"
                  f"{summary}\n\n"
