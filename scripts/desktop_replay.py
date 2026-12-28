@@ -236,6 +236,31 @@ def _check_log_names(home, wanted):
                     pending.append(Path(item.path))
 
 
+def _known_queue_schema(db):
+    # Match complete declarations so comments, partial indexes and extra
+    # columns cannot impersonate the consumed-queue bookkeeping schema.
+    expected = {
+        'queued_items': (
+            'CREATE TABLE queued_items (id TEXT PRIMARY KEY NOT NULL, thread_id TEXT NOT NULL, '
+            'payload_json TEXT NOT NULL, queue_order INTEGER NOT NULL, '
+            'created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)'
+        ),
+        'queued_thread_revisions': (
+            'CREATE TABLE queued_thread_revisions (revision INTEGER PRIMARY KEY AUTOINCREMENT, '
+            'thread_id TEXT NOT NULL UNIQUE)'
+        ),
+    }
+    rows = db.execute("SELECT name, sql FROM sqlite_master WHERE type='table' "
+                      "AND name IN ('queued_items', 'queued_thread_revisions')")
+    actual = dict(rows)
+
+    def tokens(sql):
+        return re.findall(r'\w+|\S', sql.lower(), re.ASCII)
+
+    return all(isinstance(actual.get(name), str) and actual[name].isascii()
+               and tokens(actual[name]) == tokens(ddl) for name, ddl in expected.items())
+
+
 def verify_replay_sources(home, ids):
     wanted = set(ids)
     if not wanted:
@@ -265,6 +290,9 @@ def verify_replay_sources(home, ids):
                                     'assigned_thread_id'}
                 if name == 'thread_spawn_edges':
                     _check({'parent_thread_id', 'child_thread_id'} <= fields)
+                if (name == 'queued_thread_revisions' and path.name == 'queue_1.sqlite'
+                        and _known_queue_schema(db)):
+                    continue
                 if fields:
                     _check_columns(db, table, fields, sorted(wanted))
 

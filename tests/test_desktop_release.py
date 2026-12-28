@@ -31,6 +31,19 @@ class DesktopReleaseTests(unittest.TestCase):
         self.assertEqual([item[0] for item in checked], [build_release.V1, build_release.V2])
         publish.assert_not_called()
 
+    def test_v1_queue_fix_does_not_change_the_existing_dsh_release(self):
+        from hashlib import sha256
+
+        release = ROOT / "dist/v2.2.34/dsh-codex-task.zip"
+        expected = "59ec079a7c432b32a66a2e94dd731eddd9572d1f778dbca01fba6954388e4e08"
+        self.assertEqual(sha256(release.read_bytes()).hexdigest(), expected)
+        payload = build_release.dsh_files()
+        if build_release.V2 == "v2.2.34":
+            self.assertNotEqual(payload["scripts/desktop_replay.py"],
+                                (ROOT / "scripts/desktop_replay.py").read_bytes())
+            self.assertEqual(sha256(build_release.archive("dsh-codex-task", payload)).hexdigest(),
+                             expected)
+
     def test_publish_only_current_v1(self):
         checked, publish = self.run_cli("--publish")
         publish.assert_called_once()

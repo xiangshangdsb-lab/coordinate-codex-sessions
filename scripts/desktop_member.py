@@ -33,14 +33,19 @@ def digest(text):
     return sha256(text.encode("utf-8")).hexdigest()
 
 
+SLIDES = ("space_slides", "space_slides_edit")
+
+
 def surfaces(source):
     values = source.get("tools")
-    if values == ["space_web"]:
+    if values == ["space_web"] or any(values in ([mode], [mode, "stitch"]) for mode in SLIDES):
         page = source.get("page_id")
         require(isinstance(page, str) and re.fullmatch(r"page_[0-9a-f]{32}", page),
                 "Expected a canonical Space page ID")
         return values
-    require("page_id" not in source, "Only standalone space_web accepts page_id")
+    require("page_id" not in source, "Only Space tasks accept page_id")
+    if values == ["stitch"]:
+        return values
     require(isinstance(values, list) and values and
             all(v in ("iab", "artifact_session") for v in values) and len(set(values)) == len(values),
             "Choose iab, artifact_session or both once")
@@ -51,6 +56,19 @@ def check_surfaces(config, tools):
     """Honor explicit denials. A missing deny is not evidence of live access."""
     servers = config.get("mcp_servers", {})
 
+    require(isinstance(servers, dict), "Invalid Desktop MCP configuration")
+    if "stitch" in tools:
+        server = servers.get("stitch")
+        require(isinstance(server, dict) and server.get("enabled", True) is True,
+                "Stitch server missing or disabled")
+        probes = ["list_projects", "list_design_systems"]
+        allowed = server.get("enabled_tools", probes)
+        blocked = server.get("disabled_tools", [])
+        require(isinstance(allowed, list) and isinstance(blocked, list)
+                and all(isinstance(name, str) for group in (allowed, blocked) for name in group)
+                and all(name in allowed and name not in blocked for name in probes),
+                "Stitch probes unavailable")
+
     def check_js(server):
         require(isinstance(server, dict) and server.get("enabled", True) is True, "Desktop MCP disabled")
         allowed = server.get("enabled_tools", ["js"])
@@ -58,7 +76,7 @@ def check_surfaces(config, tools):
         require(isinstance(allowed, list) and "js" in allowed and isinstance(blocked, list)
                 and "js" not in blocked, "Desktop js tool unavailable")
 
-    if "artifact_session" in tools:
+    if "artifact_session" in tools or tools[0] in SLIDES:
         check_js(servers.get("artifact_session", {}))
     if "iab" in tools or "space_web" in tools:
         features = config.get("features", {})
@@ -83,6 +101,8 @@ def binding(rpc, tools):
     app = params.get("config", {}).get("plugins", {}).get("codex-app-tools@openai-bundled", {})
     names = app.get("mcp_servers", {}).get("codex_app", {}).get("enabled_tools", [])
     needed = {"send_message_to_thread", "read_thread", "wait_threads"}
+    if tools[0] in SLIDES:
+        needed.add("connect_spaces_artifact")
     if "iab" in tools:
         needed.add("navigate_to_codex_page")
     if "iab" in tools or "space_web" in tools:
@@ -124,8 +144,38 @@ def instructions(rpc, root, profile, tools, goal, page_id=None):
         )
     task = {"root": root, "workspace": str(rpc.cwd), "model": profile["model"],
             "effort": profile["effort"], "tools": tools, "goal": goal}
+    if "stitch" in tools:
+        rules += (
+            "Use Stitch only for stitch.list_projects({pageSize:1}) and stitch.list_design_systems({}). "
+            "The root must perform both. Report only probe status, never credentials, tokens, "
+            "project data or raw responses. "
+        )
     if page_id:
         task["page_id"] = page_id
+    if tools[0] in SLIDES:
+        rules += (
+            "Use native Slides only. Each actor accessing the presentation must first call its own "
+            "mcp__codex_app__connect_spaces_artifact with the assigned page_id in this turn. "
+            "Never pass references between actors. Verify the connected presentation and inspect "
+            "its content and version in a read-only artifact_session.js call before proceeding. "
+            "Use exactly one artifactSession.run per JS call. The root must perform the required "
+            "sequence itself. Never reset the session between steps. Return compact verification evidence "
+            "without private payloads or bindings. "
+        )
+        if "space_slides_edit" in tools:
+            rules += (
+                "The root and native assistants at every level may edit directly only when assigned "
+                "and explicitly authorized. Assistants may instead perform a narrower read. "
+                "Serialize edits across the team with one writer at a time. Wait for verified handoff "
+                "before connecting for the next edit. Each writer makes exactly one commit per turn. "
+                "Compare versions only within that writer's binding. "
+                "Require a confirmed commit at a higher version, then independently read back "
+                "the same presentation at that committed version in a separate new JS call "
+                "and verify the content before handoff. Stop on uncertainty. Never replay a write. "
+            )
+        else:
+            rules += "Read only. Do not mutate or commit. "
+    if "space_web" in tools:
         rules += (
             "Proceed only for user-requested official web verification or an explicitly authorized "
             "web route for this same document. Use cua_repl.js with a browser extension only at "
@@ -166,7 +216,7 @@ def prepare(rpc, job, timeout):
     require(valid(warm) and reply.get(root, "").strip() == "READY", "Desktop preflight was not verified")
     chosen = rpc.profiles[root]
     require(chosen == resolve(profile, presets=V1_PRESETS), "Worker configuration changed")
-    if "space_web" in tools:
+    if "page_id" in job:
         record["page_id"] = job["page_id"]
     prompt = instructions(rpc, root, chosen, tools, goal, record.get("page_id"))
     request = {"threadId": root, "hostId": "local", "model": chosen["model"],
@@ -477,8 +527,14 @@ def observe(rpc, record, expected=None):
             receipts = MessageReceipts(turn_id, ids) if ids else None
             verify_grant(rpc, record, path, uid, turn_id, receipts)
             observed, failed, answer = inspect_items(
-                items, uid, turn_id, parents, queue, expected_turns, record.get("page_id"),
+                items, uid, turn_id, parents, queue, expected_turns,
+                record.get("page_id") if "space_web" in tools else None,
                 receipts.confirmed if receipts else ())
+            if tools[0] in SLIDES or "stitch" in tools:
+                from desktop_receipts import native_calls
+                native, errors = native_calls(items, tools, record.get("page_id"))
+                observed.update(native)
+                failed.update(errors)
             calls.update(observed)
             failures.update(failed)
             if uid == root:
@@ -488,8 +544,13 @@ def observe(rpc, record, expected=None):
             return result
         if uid != root:
             row["status"] = "completed"
-    required = {"iab": "iab_page", "artifact_session": "artifact_session.js", "space_web": "space_web_page"}
-    missing = [name for name in tools if not result["calls"].get(required[name])]
+    required = {
+        "iab": ("iab_page",), "artifact_session": ("artifact_session.js",),
+        "space_web": ("space_web_page",), "space_slides": ("space_slides_read",),
+        "space_slides_edit": ("space_slides_readback",),
+        "stitch": ("stitch.list_projects", "stitch.list_design_systems"),
+    }
+    missing = [name for name in tools if not all(result["calls"].get(key) for key in required[name])]
     failures = result["failures"] or any(row.get("failures") for row in result["agents"].values())
     if missing or not result["answer"] or failures:
         reason = "Desktop tool failure in this team" if failures else "Missing root answer or tool evidence"

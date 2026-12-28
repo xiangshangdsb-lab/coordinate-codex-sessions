@@ -89,12 +89,46 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertNotIn(rel, build_release.package_files("dsh-codex-task"))
 
     def test_artifact_paths_release_and_upgrade_versions(self):
-        self.assertEqual((build_release.V1, build_release.V2), ("v1.6.26", "v2.2.34"))
+        self.assertEqual((build_release.V1, build_release.V2), ("v1.6.27", "v2.2.34"))
         self.assertEqual(tuple(check_upgrade.EDITIONS), (
-            ("codex-team", "v1.6.25", "v1.6.26"),
+            ("codex-team", "v1.6.26", "v1.6.27"),
             ("dsh-codex-task", "v2.2.33", "v2.2.34"),
         ))
         self.assertEqual(check_upgrade.DESKTOP_FILES, set(self.DESKTOP))
+
+    def test_v1_native_receipts_and_626_rollback(self):
+        rel = "scripts/desktop_receipts.py"
+        payload = build_release.package_files("codex-team")
+        self.assertIn(rel, payload)
+        self.assertNotIn(rel, build_release.package_files("dsh-codex-task"))
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            (home / "AGENTS.md").write_bytes(check_upgrade.NOTES)
+            old, previous = check_upgrade.release(
+                ROOT / "dist/v1.6.26/codex-team.zip", home / "old", False)
+            self.assertNotIn(rel, previous)
+            check_upgrade.install(home, old, False)
+            count = check_upgrade.verify(home, previous, False)
+            path = home / check_upgrade.SKILL / rel
+            self.assertFalse(path.exists())
+            data = payload[rel]
+            path.write_bytes(data)
+            retained = {rel: data}
+
+            def verify(allowed):
+                return check_upgrade.verify(home, previous, False, retained_desktop=allowed)
+
+            self.assertEqual(verify(retained), count)
+            for invalid in ({}, {rel: b""}, {rel: data + b"\n"}, {"scripts/other.py": data},
+                            {**retained, "scripts/artifact_paths.py": data}):
+                with self.assertRaises(AssertionError):
+                    verify(invalid)
+            path.write_bytes(data + b"\n")
+            with self.assertRaises(AssertionError):
+                verify(retained)
+            path.unlink()
+            with self.assertRaises(AssertionError):
+                verify(retained)
 
     def test_v1_625_rollback_retains_only_unmanaged_artifact_paths(self):
         import json
@@ -310,6 +344,10 @@ class ReleasePackageTests(unittest.TestCase):
             source = Path(directory)
             for subdir in ("references", "scripts", "integrations", "tests"):
                 shutil.copytree(ROOT / subdir, source / subdir)
+            # The unchanged DSH release takes one pinned module from its previous archive.
+            archive = Path("dist/v2.2.33/dsh-codex-task.zip")
+            (source / archive).parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / archive, source / archive)
             extras = {"scripts/local_experiment.py", "references/notes.md", "references/local.yml",
                       "integrations/dsh/index.1234567890abcdef.cjs", "tests/test_dsh_local.py"}
             for name in extras:

@@ -22,6 +22,62 @@ class HistoricalRolloutTests(unittest.TestCase):
             db.execute("CREATE TABLE local_thread_catalog(thread_id TEXT)")
         self.thread_id = "019421bc-aa00-7000-8000-000000000001"
 
+    def _queue_fixture(self):
+        path = self.home / "queue_1.sqlite"
+        with database(path) as db:
+            db.executescript("""
+                CREATE TABLE queued_items (
+                    id TEXT PRIMARY KEY NOT NULL, thread_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL, queue_order INTEGER NOT NULL,
+                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE queued_thread_revisions (
+                    revision INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL UNIQUE
+                );
+                CREATE TRIGGER queued_items_revision_after_delete AFTER DELETE ON queued_items
+                BEGIN
+                    INSERT INTO queued_thread_revisions(thread_id) VALUES (OLD.thread_id);
+                END;
+            """)
+            db.execute("INSERT INTO queued_items VALUES ('gone', ?, '{}', 0, 1, 1)", (self.thread_id,))
+            db.execute("INSERT INTO queued_items VALUES ('other', ?, '{}', 0, 1, 1)", (str(uuid4()),))
+            db.execute("DELETE FROM queued_items WHERE id='gone'")
+        return path
+
+    def test_consumed_queue_revision_is_not_pending_work_or_removed(self):
+        path = self._queue_fixture()
+        original = path.read_bytes()
+        verify_replay_sources(self.home, [self.thread_id])
+        self.assertEqual(path.read_bytes(), original)
+        with database(path) as db:
+            self.assertEqual(db.execute("SELECT thread_id FROM queued_thread_revisions").fetchall(),
+                             [(self.thread_id,)])
+            self.assertEqual(db.execute("SELECT id FROM queued_items").fetchall(), [("other",)])
+            db.execute("INSERT INTO queued_items VALUES ('new', ?, '{}', 1, 2, 2)",
+                       (self.thread_id.upper(),))
+        with self.assertRaises(ValueError):
+            verify_replay_sources(self.home, [self.thread_id])
+
+    def test_revision_exception_needs_the_known_queue_and_work_table(self):
+        path = self._queue_fixture()
+        with database(path) as db:
+            db.execute("ALTER TABLE queued_items RENAME TO retired")
+        with self.assertRaises(ValueError):
+            verify_replay_sources(self.home, [self.thread_id])
+        with database(path) as db:
+            db.execute("ALTER TABLE retired RENAME TO queued_items")
+            db.execute("ALTER TABLE queued_thread_revisions ADD COLUMN payload_json TEXT")
+        with self.assertRaises(ValueError):
+            verify_replay_sources(self.home, [self.thread_id])
+
+    def test_same_named_revision_table_in_a_different_store_still_blocks(self):
+        with database(self.home / "state_5.sqlite") as db:
+            db.execute("CREATE TABLE queued_thread_revisions (revision INTEGER PRIMARY KEY AUTOINCREMENT,"
+                       " thread_id TEXT NOT NULL UNIQUE)")
+            db.execute("INSERT INTO queued_thread_revisions(thread_id) VALUES (?)", (self.thread_id,))
+        with self.assertRaises(ValueError):
+            verify_replay_sources(self.home, [self.thread_id])
+
     def restored(self, folder, uid):
         where = self.home / folder / "2025" / "01" / "03"
         where.mkdir(parents=True)
