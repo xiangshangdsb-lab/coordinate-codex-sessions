@@ -23,6 +23,9 @@ def _digest(value):
 
 
 _PACK_THRESHOLD = 64 * 1024
+# Routing keys and ACKs are small. Split only batches with a long response,
+# where re-escaping the same strings dominates the cost of encoding events.
+_LARGE_ANSWER = 8192
 
 
 class _PackedPrompts(Mapping):
@@ -218,6 +221,7 @@ class Checkpoint:
         # Cache only the exact canonical suffix of a known v1 envelope.
         self._suffix = None
         self._sealed = []
+        self._answer_parts = {}
         self._prefix_hash = hashlib.sha256(b'{"batches":')
         if set(self._data) == {'version', 'batches', 'context'} and type(self._data['version']) is int:
             self._suffix = b',"context":' + encoded + b',"version":1}'
@@ -230,11 +234,35 @@ class Checkpoint:
         # From the first exposure onward validate and encode the entire state.
         self._suffix = None
         self._sealed.clear()
+        self._answer_parts.clear()
         return self._data
 
     @property
     def has_recorded_batch(self):
         return self.index < len(self._data['batches'])
+
+    def _live_parts(self, batch):
+        """Rebuild the live batch in canonical field order, including new ACKs."""
+        answers = batch['answers']
+        if min(batch) != 'answers' or any(type(k) is not str for k in answers):
+            # A legacy extension sorts before answers, or keys need coercion.
+            yield _encode(batch)
+            return
+        yield b'{"answers":{'
+        for i, key in enumerate(sorted(answers)):
+            if i:
+                yield b','
+            value = answers[key]
+            cached = self._answer_parts.get(key)
+            if cached is not None and cached[0] is value:
+                yield cached[1]
+            else:
+                piece = _encode({key: value})[1:-1]
+                if type(value) is str or value is None:
+                    self._answer_parts[key] = (value, piece)
+                yield piece
+        rest = {k: v for k, v in batch.items() if k != 'answers'}
+        yield b'},' + _encode(rest)[1:]
 
     def _save(self):
         # Embed the exact JSON we hashed. Replay order comes from the prompts,
@@ -254,15 +282,33 @@ class Checkpoint:
                 piece = (b',' if i else b'[') + _encode(batches[i])
                 self._prefix_hash.update(piece)
                 self._sealed.append(piece.decode('ascii'))
-            live = b''.join((b',', _encode(batches[-1]), b']')) if self._sealed else _encode(batches)
             digest = self._prefix_hash.copy()
-            digest.update(live)
+            answers = batches[-1]['answers'] if batches else None
+            if self._answer_parts or (answers and any(type(v) is str and len(v) >= _LARGE_ANSWER
+                                                      for v in answers.values())):
+                parts = (b',' if self._sealed else b'[', *self._live_parts(batches[-1]), b']')
+                for piece in parts:
+                    digest.update(piece)
+                # Decode lazily so the writer doesn't retain another full copy.
+                tail = (p.decode('ascii') for p in parts)
+            else:
+                live = b''.join((b',', _encode(batches[-1]), b']')) if self._sealed else _encode(batches)
+                digest.update(live)
+                tail = (live.decode('ascii'),)
             digest.update(self._suffix)
             text = ''.join(('{"sha256":"', digest.hexdigest(), '","data":{"batches":',
-                            *self._sealed, live.decode('ascii'), self._suffix.decode('ascii'), '}\n'))
+                            *self._sealed, *tail, self._suffix.decode('ascii'), '}\n'))
+            del tail  # Drop the short-path string before UTF-8 encoding.
         auto.write_text(self.path, text)
 
     def run(self, rpc, prompts, timeout, schema, *, stage=None):
+        try:
+            return self._run(rpc, prompts, timeout, schema, stage=stage)
+        finally:
+            # A late notification or retained checkpoint must not pin these copies.
+            self._answer_parts.clear()
+
+    def _run(self, rpc, prompts, timeout, schema, *, stage):
         deadline = time.monotonic() + timeout
         batches = self._data['batches']
         number = self.index

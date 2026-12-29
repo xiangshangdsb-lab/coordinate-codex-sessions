@@ -1,4 +1,4 @@
-"""Alternating, local-only V1 comparison against the verified v1.6.36 archive."""
+"""Alternate offline V1 workloads against a verified release archive."""
 import argparse
 from collections import Counter
 from contextlib import ExitStack, nullcontext
@@ -18,6 +18,7 @@ from zipfile import ZipFile
 
 HERE = Path(__file__).resolve().parent
 OLD = "d0966494d37b2628185387cdbe8cd3e89fb29bc794362dfa6dfcd1d17b3639c6"
+BASELINES = {"v1.6.36": OLD, "v1.6.37": "b4a9383077c1b8fcb4ac84f50ba1f8f2ff9100f0168e47944385711be57701e0"}
 CASES = ("mixed", "holdout", "long", "uncertain", "low", "upgrade")
 MODES = ("full", "selective")
 CLOCK = time.perf_counter_ns
@@ -96,10 +97,37 @@ def fixture(lab, case):
     return data
 
 
+def long_reviews(lab, data):
+    """Stop midway through ten long review replies, then after the revised draft."""
+    data["protected"] = [row["id"] for row in data["plan"]["tasks"]]
+    text = "".join(f'Row {i:04d} Δ4 / 0 | 复核票据 🟢 "ok"\r\n' for i in range(150))
+
+    class InterruptedReview(lab.Transport):
+        paused = False
+
+        def respond(self, root, body, review):
+            reply, keys = super().respond(root, body, review)
+            if review:
+                for item in reply["checks"]:
+                    item["evidence"] += text
+            return reply, keys
+
+        def run_turns(self, prompts, timeout, schema):
+            if schema is lab.dev.SCOPED_REVIEW and not self.paused:
+                require(len(prompts) == 10, "expected ten independent reviewers")
+                super().run_turns(dict(list(prompts.items())[:5]), timeout, schema)
+                self.paused = True
+                self.stats["restarts"] += 1
+                raise lab.Pause
+            return super().run_turns(prompts, timeout, schema)
+
+    return InterruptedReview(data, "holdout")
+
+
 def exercise(lab, folder, case, mode, sample, seed=None):
     dev = lab.dev
     data = fixture(lab, case)
-    rpc = lab.Transport(data, case)
+    rpc = long_reviews(lab, data) if case == "answers" else lab.Transport(data, case)
     root = folder.parent / "project"
     draft = folder.parent / "draft.json"
     resume = seed is not None
@@ -131,18 +159,20 @@ def exercise(lab, folder, case, mode, sample, seed=None):
             stack.callback(tracemalloc.stop)
         start = CLOCK()
         restart = start if resume else None
-        try:
-            dev.run(args, root, folder, result)
-        except lab.Pause:
-            if sample == "seed":
-                # Only synthetic transport state travels between interpreters.
-                return {k: getattr(rpc, k) for k in ("authors", "reviews", "stats", "latest", "witnesses",
-                                                     "joint_calls", "revisited")}
-            require(not resume, "old verified answer was resent")
-            restart = CLOCK()
-            result = dict(run_dir=str(folder))
-            args.resume, args.auto_plan = True, False
-            dev.run(args, root, folder, result)
+        stops = 2 if case == "answers" else int(bool(data["reject"]))
+        for attempt in range(stops + 1):
+            try:
+                dev.run(args, root, folder, result)
+                break
+            except lab.Pause:
+                if sample == "seed":
+                    # Only synthetic transport state travels between interpreters.
+                    return {k: getattr(rpc, k) for k in ("authors", "reviews", "stats", "latest", "witnesses",
+                                                         "joint_calls", "revisited")}
+                require(not resume and attempt < stops, "old verified answer was resent")
+                restart = restart or CLOCK()
+                result = dict(run_dir=str(folder))
+                args.resume, args.auto_plan = True, False
         end = CLOCK()
         if sample == "peak":
             metrics["peak_bytes"] = tracemalloc.get_traced_memory()[1]
@@ -150,7 +180,7 @@ def exercise(lab, folder, case, mode, sample, seed=None):
             metrics["total_ms"] = (end - start) / 1e6
             if restart:
                 metrics["resume_ms"] = (end - restart) / 1e6
-    require(result["status"] == "applied" and rpc.stats["restarts"] == int(bool(data["reject"])), "bad recovery")
+    require(result["status"] == "applied" and rpc.stats["restarts"] == stops, "bad recovery")
     expected = {name: rpc.value(k).encode() for k, row in rpc.rows.items() for name in row["files"]}
     require({p.name:p.read_bytes() for p in root.iterdir()} == dict(expected, rules=lab.RULE), "file drift")
     evidence = result["evidence"]
@@ -164,6 +194,13 @@ def exercise(lab, folder, case, mode, sample, seed=None):
             proofs[check["id"]] = (row["reviewer_thread_id"], check["evidence"])
     require(len(proofs) == sum(len(t["acceptance"]) for t in rpc.rows.values()) + len(data["joints"]),
             "missing check")
+    if case == "answers":
+        expected = set(data["expected"]) if mode == "selective" else set(rpc.rows)
+        carried = {k for k, row in evidence.items() if "origin" in row}
+        require(rpc.revisited == expected and carried == set(rpc.rows) - expected and
+                all(evidence[k]["origin"]["round"] == 1 for k in carried), "review provenance drift")
+        require(sum(rpc.authors.values()) == 11 and sum(rpc.reviews.values()) == 10 + len(expected)
+                and len(proofs) == 22 and rpc.stats["turns"] == 21 + len(expected), "repeated or missing work")
     counts = dict(turns=rpc.stats["turns"], wire=rpc.stats["wire_bytes"], reviewed=sum(rpc.reviews.values()),
                   proofs=len(proofs), proof_hash=lab.digest(lab.encode(proofs)),
                   review_hash=result["review_sha256"], tokens=None)
@@ -192,7 +229,7 @@ def execute(proc, arguments):
 def run(args, old, new):
     for case in args.case or CASES:
         for mode in MODES:
-            variants = (("v1.6.36", old), ("current", new))
+            variants = ((args.baseline, old), ("current", new))
             records = {name: [] for name, _ in variants}
             counts, volumes = None, None
             sequence = ["warmup"] + ["time"] * args.repeat + ["detail"] * 3 + ["peak"]
@@ -210,6 +247,8 @@ def run(args, old, new):
                         continue
                     if sample == "detail":
                         calls = [row["metrics"][k] for k in ("reads", "writes")]
+                        if args.baseline == "v1.6.37":
+                            calls.extend(row["metrics"][k] for k in ("read_bytes", "write_bytes", "dispatch_bytes"))
                         if volumes is None:
                             volumes = calls
                         require(volumes == calls, "changed durability or read boundaries")
@@ -230,12 +269,13 @@ def run(args, old, new):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeat", type=int, default=21)
-    parser.add_argument("--case", choices=CASES, action="append")
+    parser.add_argument("--case", choices=CASES + ("answers",), action="append")
+    parser.add_argument("--baseline", choices=BASELINES, default="v1.6.36")
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("positive repeat required")
-    archive = HERE.parent / "dist/v1.6.36/codex-team.zip"
-    require(hashlib.sha256(archive.read_bytes()).hexdigest() == OLD, "baseline package changed")
+    archive = HERE.parent / "dist" / args.baseline / "codex-team.zip"
+    require(hashlib.sha256(archive.read_bytes()).hexdigest() == BASELINES[args.baseline], "baseline package changed")
     with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
         with ZipFile(archive) as source:
             source.extractall(temp)
