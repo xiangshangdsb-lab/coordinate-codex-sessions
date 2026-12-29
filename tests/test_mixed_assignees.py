@@ -68,6 +68,22 @@ class MixedAssignees(unittest.TestCase):
                                  route("two", assignee="b")])
         self.assertEqual(list(map(len, batches)), [3, 3], batches)
 
+    def test_non_v1_and_legacy_transports_keep_the_saved_allocation_policy(self):
+        for host_mode in ("dsh", None):
+            with self.subTest(host_mode=host_mode), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp).resolve()
+                plan = auto.normalize(dict(goal="Inspect", acceptance="Verify",
+                                           peers=[{"alias": a} for a in "abc"],
+                                           routes=[route("free"), route("one", assignee="a"),
+                                                   route("two", assignee="b")]), path)
+                rpc = BatchPeer(path)
+                rpc.host_mode = host_mode
+                rpc.register_v1_roots = False
+                result = auto_run.run(plan, path, rpc, poll_interval=0)
+                self.assertEqual(result["status"], "completed", result["message"])
+                self.assertEqual([row["owner"] for row in result["routes"]], ["a", "a", "b"])
+                self.assertEqual(list(map(len, rpc.batches)), [2, 2, 1, 1])
+
     def test_interleaved_free_and_named_work(self):
         batches = self.exercise([route("first"), route("one", assignee="a"),
                                  route("second"), route("two", assignee="b")], "abcd")
