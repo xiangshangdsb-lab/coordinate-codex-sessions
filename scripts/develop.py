@@ -10,7 +10,8 @@ import sys
 import time
 from uuid import uuid4
 
-from auto import decode_input_json, identifier, load, nonempty, run_lock, save_peer_evidence, write_json
+import auto
+from auto import decode_input_json, identifier, load, nonempty, run_lock, save_peer_evidence
 from auto_run import decode_peer_json, diagnostic_text
 import develop_files as files
 import develop_review as scoped
@@ -24,6 +25,14 @@ from peer_rpc import MissingPeerAnswers, PeerRPCError
 from develop_roots import DevelopmentRPC as PeerRPC, workload_size
 from review_context import BlockedAssignment, REVIEW_INSTRUCTIONS, ReviewBatch
 from worker_models import V1_PRESETS, options, reject_misplaced_profile
+
+
+def write_json(path, data, *, ensure_ascii=False):
+    # Frequent private snapshots retain the atomic writer and all durability points.
+    if path.name in ("transaction.json", "progress.json"):
+        auto.write_text(path, json.dumps(data, ensure_ascii=ensure_ascii, separators=(",", ":")) + "\n")
+    else:
+        auto.write_json(path, data, ensure_ascii=ensure_ascii)
 
 
 def obj(properties):
@@ -1229,7 +1238,7 @@ def snapshot_fingerprints(baseline, changed):
     return {**snapshot, "candidate_sha256": sha(content)}
 
 
-def check_approvals(directory, journal):
+def _checked_candidate(directory, journal):
     progress = directory / "progress.json"
     if "candidate_sha256" not in journal:
         if "review_sha256" in journal or (progress.is_file() and "review_sha256" in load(progress)):
@@ -1240,7 +1249,11 @@ def check_approvals(directory, journal):
     })["candidate_sha256"]
     if journal["candidate_sha256"] != candidate:
         raise ValueError("The journal candidate no longer matches the independently reviewed snapshot")
-    receipt = load(progress)
+    return candidate
+
+
+def _validate_receipts(directory, journal, candidate, read):
+    receipt = read(directory / "progress.json")
     approvals = receipt["evidence"]
     workers = receipt["workers"]
     roots = {worker["thread_id"] for worker in workers}
@@ -1249,18 +1262,18 @@ def check_approvals(directory, journal):
     review_round = approvals[workers[0]["task"]]["round"]
     if type(review_round) is not int or not 1 <= review_round <= len(workers) + 1:
         raise ValueError("Invalid independent review round")
-    reviews = load(directory / f"reviews-{review_round}.json")
+    reviews = read(directory / f"reviews-{review_round}.json")
     # Earlier runs recorded file hashes only. New runs also bind the exact
     # plan, proposal text and reviewer mapping to the approved round.
     if "review_sha256" in journal or "review_sha256" in receipt:
-        plan = load(directory / "plan.json")
-        proposals = load(directory / f"proposals-{review_round}.json")
+        plan = read(directory / "plan.json")
+        proposals = read(directory / f"proposals-{review_round}.json")
         digest = review_digest(plan, proposals, workers, approvals)
         if digest != journal.get("review_sha256") or digest != receipt.get("review_sha256"):
             raise ValueError("The independent review does not match the original plan, proposals or reviewers")
         if "review_scope" in plan:
             scoped.ReviewMap(plan, reviewer_tasks([t["id"] for t in plan["tasks"]])).verify(
-                directory, fixed_workers(workers), journal["baseline"], proposals, approvals)
+                directory, fixed_workers(workers), journal["baseline"], proposals, approvals, read=read)
     for worker in workers:
         reviewer = worker["reviewer_thread_id"]
         row = approvals[worker["task"]]
@@ -1270,9 +1283,42 @@ def check_approvals(directory, journal):
             raise ValueError(f"The independent approval does not match the current candidate: {worker['task']}")
 
 
+def check_approvals(directory, journal):
+    candidate = _checked_candidate(directory, journal)
+    if candidate is not None:
+        _validate_receipts(directory, journal, candidate, load)
+
+
 def settle(root, directory, journal):
+    # No approval state escapes this settlement. Recompute the candidate and
+    # reread every source at each gate. Only reuse the pure receipt validation.
+    verified = None
+
+    def verify(folder, record):
+        nonlocal verified
+        previous, verified = verified, None
+        if not isinstance(record.get("review_sha256"), str):
+            return check_approvals(folder, record)
+        candidate = _checked_candidate(folder, record)
+        key = (folder, candidate, record["review_sha256"])
+        if previous is not None and previous[0] == key:
+            if all(sha(path.read_bytes()) == expected for path, expected in previous[1].items()):
+                verified = previous
+                return
+        fingerprints = {}
+
+        def read(path):
+            # Hash exactly what we parse. A second open could see a replacement.
+            raw = path.read_bytes()
+            fingerprints[path] = sha(raw)
+            text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+            return decode_input_json(text)
+
+        _validate_receipts(folder, record, candidate, read)
+        verified = (key, fingerprints)
+
     settle_reviewed(root, directory, journal, files=files, install=install_one,
-                    check_approvals=check_approvals, write_json=write_json)
+                    check_approvals=verify, write_json=write_json)
 
 
 def read_plan(path, *, strict=False):

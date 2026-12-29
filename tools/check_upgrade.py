@@ -24,7 +24,7 @@ PROGRESS_INTERVAL = 30
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.35", V1),
+    ("codex-team", "v1.6.36", V1),
     ("dsh-codex-task", "v2.2.33", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
@@ -493,8 +493,8 @@ if calls != ([["z", "a"]] if step < 2 else []):
 """, home / SKILL / "scripts", folder, str(step))
 
 
-def check_group_replay(home, folder, *, resume):
-    """Interrupt a v8 grouped review, then finish it with the upgraded installation."""
+def check_group_replay(home, folder, *, resume, version=8):
+    """Interrupt a grouped review, then finish with another installed edition."""
     invoke(home, "-I", "-c", r"""
 import json, sys
 from pathlib import Path
@@ -502,17 +502,20 @@ from types import SimpleNamespace
 from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
 import develop as dev
-folder, resume = Path(sys.argv[2]), bool(int(sys.argv[3]))
+folder, resume, version = Path(sys.argv[2]), bool(int(sys.argv[3])), int(sys.argv[4])
 root, run, draft = folder / "project", folder / "run", folder / "draft.json"
 if not resume:
     root.mkdir(parents=True)
     run.mkdir()
     (root / "rules").write_bytes(b"shared")
-    dev.write_json(draft, dict(goal="Export", tasks=[
-        dict(id=k, goal="same", files=[k], read_files=["rules"], acceptance=[k], depends_on=[]) for k in "abcd"]))
+    plan = dict(goal="Export", tasks=[
+        dict(id=k, goal="same", files=[k], read_files=["rules"], acceptance=[k], depends_on=[]) for k in "abcd"])
+    if version == 9:
+        plan["review_scope"] = dict(complete=True, reuse=True, joints=[])
+    dev.write_json(draft, plan)
 sent = []
 def answer(prompts, timeout, schema):
-    review = schema is dev.REVIEW
+    review = schema is (dev.SCOPED_REVIEW if version == 9 else dev.REVIEW)
     replies = {}
     for key, prompt in prompts.items():
         body = json.loads(prompt.splitlines()[-1])
@@ -523,6 +526,9 @@ def answer(prompts, timeout, schema):
             note = note.replace("] checked", "] PASS checked")
         edits = [dict(path=k, before="", after="done " + k) for k in task["files"]]
         reply = dict(approved=True, reason=note) if review else dict(outcome="edit", edits=edits, summary=note)
+        if review and version == 9:
+            reply.update(bounded=True, checks=[
+                dict(id=name, status="PASS", evidence="checked " + name) for name in body["review_contract"]["checks"]])
         rpc.dispatch_event(key, "sending", None)
         rpc.dispatch_event(key, "started", "review" if review else "author")
         replies[key] = json.dumps(reply)
@@ -543,7 +549,7 @@ with patch.object(dev, "PeerRPC") as client:
     try:
         dev.run(args, root, run, result)
     except KeyboardInterrupt:
-        if resume or sent != [("a", False), ("c", False), ("a", True)] or dev.load_context(run)["prompt_version"] != 8:
+        if resume or sent != [("a", False), ("c", False), ("a", True)] or dev.load_context(run)["prompt_version"] != version:
             raise
         draft.unlink()
     else:
@@ -551,7 +557,7 @@ with patch.object(dev, "PeerRPC") as client:
             raise AssertionError("unexpected installed grouped replay")
         if any((root / k).read_bytes() != ("done " + k).encode() for k in "abcd"):
             raise AssertionError("lost grouped edits")
-""", home / SKILL / "scripts", folder, str(int(resume)))
+""", home / SKILL / "scripts", folder, str(int(resume)), str(version))
 
 
 def test_edition(root, name, previous, current, dist, *, bundled=False):
@@ -570,16 +576,20 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
             install(home, old, dsh)
             if not dsh:
                 check_dispatch_replay(home, replay, 0)
-                if previous == "v1.6.35":
+                if previous in ("v1.6.35", "v1.6.36"):
                     check_group_replay(home, root / "group-replay", resume=False)
+                if previous == "v1.6.36":
+                    check_group_replay(home, root / "v9-upgrade", resume=False, version=9)
             verify(home, old_payload, dsh)
             preserve_edit(home, new, dsh, "scripts/peer_rpc.py" if dsh else "scripts/auto.py", upgrading=True)
         install(home, new, dsh)
         count = verify(home, payload, dsh)
         if upgrade and not dsh:
             check_dispatch_replay(home, replay, 1)
-            if previous == "v1.6.35":
+            if previous in ("v1.6.35", "v1.6.36"):
                 check_group_replay(home, root / "group-replay", resume=True)
+            if previous == "v1.6.36":
+                check_group_replay(home, root / "v9-upgrade", resume=True, version=9)
         before = files(home)
         install(home, new, dsh)
         check(before == files(home), "release reinstall changed bytes")
@@ -605,6 +615,8 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
             # Exercise the previous installer against a real new installation.
             # Preserve user modifications in either direction before changing it.
             preserve_edit(home, old, dsh, "scripts/board.py", upgrading=True)
+            if not dsh and previous == "v1.6.36":
+                check_group_replay(home, root / "v9-rollback", resume=False, version=9)
             install(home, old, dsh)
             retained = payload["scripts/desktop_recents.ps1"] if dsh and previous == "v2.2.32" else None
             desktop = None
@@ -623,6 +635,9 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
             verify(home, old_payload, dsh, retained_sidebar=retained, retained_desktop=desktop)
             if not dsh:
                 check_dispatch_replay(home, replay, 2)
+                if previous == "v1.6.36":
+                    check_group_replay(home, root / "v9-rollback", resume=True, version=9)
+                    print("  Installed v8/v9 upgrade and v9 rollback replay passed")
             if retained:
                 print("  v2.2.32 retained one byte-identical untracked Windows sidebar helper")
             install(home, new, dsh)
