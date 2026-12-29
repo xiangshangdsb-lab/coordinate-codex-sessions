@@ -41,6 +41,30 @@ class RootEvidence(unittest.TestCase):
         self.rpc._request = Mock(return_value=self.reply)
         self.rpc.require_root_evidence = True
 
+    def test_indexed_tool_uses_neighbor_offset_without_changing_small_wave_or_shared_schema(self):
+        from peer_rpc import PeerRPC
+        from review_context import REVIEW_TOOL
+        original = json.dumps(REVIEW_TOOL)
+        self.rpc.review_enabled = True
+        del self.rpc._request
+        with patch.object(PeerRPC, "_request", return_value=self.reply) as send:
+            for n in (10, 2):
+                self.rpc.prepare_wave([{}] * n)
+                uid = str(uuid4())
+                with patch.dict(self.thread, id=uid, sessionId=uid):
+                    self.rpc.start_root()
+                params = send.call_args.args[1]
+                tool, = [t for t in params["dynamicTools"] if t["name"] == "review_read"]
+                if n == 10:
+                    fields = tool["inputSchema"]["properties"]
+                    self.assertIn("index_sha256", fields["sha256"]["description"])
+                    self.assertIn("neighbor", fields["offset"]["description"])
+                    self.assertIn("next_offset", fields["offset"]["description"])
+                    self.assertNotIn("Start at 0", json.dumps(tool))
+                else:
+                    self.assertEqual(json.dumps(tool), original)
+                self.assertEqual(json.dumps(REVIEW_TOOL), original)
+
     def test_preflight_checks_last_profile_before_any_start_and_reuses_catalog(self):
         self.rpc.catalog = None
         tasks = [{} for _ in range(10)]

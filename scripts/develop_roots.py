@@ -1,4 +1,5 @@
 """V1 development-only checks for independent root identities."""
+from copy import deepcopy
 import json
 import os
 from uuid import UUID
@@ -7,6 +8,16 @@ from develop_checkpoint import DispatchHistoryMixin
 from peer_files import identity
 from peer_permissions import _native_path
 from peer_rpc import PeerRPC, PeerRPCError, _canonical_uuid
+from review_context import REVIEW_TOOL
+
+
+def _indexed_tool():
+    tool = deepcopy(REVIEW_TOOL)
+    tool["description"] = "Read a neighboring proposal or indexed assignment and proposal as JSON text."
+    fields = tool["inputSchema"]["properties"]
+    fields["sha256"]["description"] = "Use index_sha256 for an indexed neighbor, otherwise its own sha256."
+    fields["offset"]["description"] = "Use the neighbor's offset (default 0), then next_offset until null."
+    return tool
 
 
 class _ProfileReader:
@@ -72,13 +83,23 @@ def _owner():
 
 class DevelopmentRPC(DispatchHistoryMixin, PeerRPC):
     require_root_evidence = False
+    indexed_reviews = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.root_evidence = {}
 
+    def _request(self, method, params, *args, **kwargs):
+        # Only V1 wide waves use nonzero starting offsets. Keep the shared
+        # transport and the dynamic tools persisted on existing roots intact.
+        if method == "thread/start" and self.indexed_reviews and "dynamicTools" in params:
+            tools = [_indexed_tool() if t == REVIEW_TOOL else t for t in params["dynamicTools"]]
+            params = dict(params, dynamicTools=tools)
+        return super()._request(method, params, *args, **kwargs)
+
     def prepare_wave(self, tasks):
         """Resolve the entire model selection before opening even the first root."""
+        self.indexed_reviews = len(tasks) >= 5
         self.require_root_evidence = len(tasks) > 8
         if self.require_root_evidence and not self._managed():
             # An absent coordinator would otherwise allow a standalone permission probe.
