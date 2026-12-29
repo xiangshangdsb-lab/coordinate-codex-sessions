@@ -5,11 +5,13 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import develop
+import develop_checkpoint
 
 
 class PartialRoots(unittest.TestCase):
@@ -153,6 +155,59 @@ class PartialRoots(unittest.TestCase):
         self.assertEqual(self.rpc.start_root.call_count, 3)
         self.rpc.resume_root.assert_not_called()
         self.assertEqual(self.rpc.run_turns.call_count, 1)
+
+    def test_terminal_failure_preserves_receipt_without_reconnecting_ten_roots(self):
+        ids = [f"task{i}" for i in range(10)]
+        self.plan["tasks"] = [dict(id=k, goal="Inspect", files=[k + ".txt"]) for k in ids]
+        self.rpc.start_root.side_effect = ids
+
+        def fail(*args):
+            self.rpc.dispatch_event(ids[0], "sending", None)
+            self.rpc.dispatch_event(ids[0], "started", "original")
+            raise develop.PeerRPCError("failed", failed_turns={ids[0]: "private failure detail"})
+
+        self.rpc.run_turns.side_effect = fail
+        self.invoke("--plan", "-")
+        files = [self.run / name for name in ("dispatch.json", "progress.json", "result.json")]
+        original = [p.read_bytes() for p in files]
+        self.assertIn("private failure detail", original[0].decode())
+        self.client.reset_mock()
+        with patch.object(develop_checkpoint, "_read", wraps=develop_checkpoint._read) as read:
+            error = self.invoke("--resume")["error"]
+        self.client.assert_not_called()
+        read.assert_called_once_with(self.run)
+        self.assertIn("--status", error)
+        self.assertNotIn("private failure detail", error)
+        self.assertNotIn(ids[0], error)
+        with self.assertRaisesRegex(ValueError, "--status"):
+            develop.run(SimpleNamespace(resume=True), self.root, self.run, {})
+        self.client.assert_not_called()
+        self.assertEqual([p.read_bytes() for p in files], original)
+        self.assertEqual(develop.load_context(self.run)["plan"]["goal"], self.plan["goal"])
+
+    def test_resume_checks_all_batches_after_integrity_and_keeps_ambiguous_sends(self):
+        self.stop_after_first_intent()
+        data = json.loads(self.original)["data"]
+
+        def persist(digest=None):
+            develop.write_json(self.dispatch, dict(data=data, sha256=digest or develop_checkpoint._digest(data)))
+
+        batch = data["batches"][0]
+        batch["errors"].append("lost acknowledgement")
+        persist()
+        self.assertEqual(develop.load_context(self.run, for_resume=True), data["context"])
+        data["batches"].append(dict(batch, failed={}))
+        batch["failed"] = {"x": "terminal"}
+        persist("invalid")
+        with self.assertRaisesRegex(ValueError, "SHA256"):
+            develop.load_context(self.run, for_resume=True)
+        persist()
+        with self.assertRaisesRegex(ValueError, "--status"):
+            develop.load_context(self.run, for_resume=True)
+        batch["failed"] = []
+        persist()
+        with self.assertRaisesRegex(ValueError, "Invalid dispatch"):
+            develop.load_context(self.run, for_resume=True)
 
     def test_changed_profile_during_resume_does_not_confirm_or_open_later_roots(self):
         self.stop_after_first_intent()

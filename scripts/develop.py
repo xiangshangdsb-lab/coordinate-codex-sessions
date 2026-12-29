@@ -16,7 +16,7 @@ import develop_files as files
 from develop_checkpoint import Checkpoint, dispatch_status, load_context, pack_prompts
 from develop_files import as_text, decode, edited, encode, install_one, local_name, sha, snapshot
 from file_transaction import settle_reviewed
-from peer_files import bind_workspace
+from peer_files import bind_workspace, windows_reserved
 from peer_interaction import pending_requests
 import host_probe
 from peer_rpc import MissingPeerAnswers, PeerRPCError
@@ -62,6 +62,30 @@ def ready_tasks(tasks, complete):
             and all(parent in complete for parent in t.get("depends_on", ()))]
 
 
+class PlanIssue(ValueError):
+    """Public category for a validation failure whose message can contain private paths."""
+
+    def __init__(self, code, message, **public_ids):
+        super().__init__(message)
+        self.code = code
+        self.public_ids = public_ids
+
+
+def reviewer_tasks(ids):
+    return dict(zip(ids, ids[1:] + ids[:1]))
+
+
+def author_batches(tasks):
+    complete, batches = set(), []
+    while len(complete) < len(tasks):
+        ready = ready_tasks(tasks, complete)
+        if not ready:
+            raise PlanIssue("cycle", "Cyclic depends_on graph")
+        batches.append(ready)
+        complete.update(ready)
+    return batches
+
+
 def validate_graph(tasks):
     owners = {rel: t["id"] for t in tasks for rel in t["files"]}
     names = {t["id"] for t in tasks}
@@ -72,24 +96,21 @@ def validate_graph(tasks):
         if (not isinstance(parents, list) or len(parents) >= len(tasks)
                 or any(not isinstance(k, str) or k not in names or k == label for k in parents)
                 or len(set(parents)) != len(parents)):
-            raise ValueError(f"{label}.depends_on must list distinct other task IDs")
+            raise PlanIssue("invalid_dependency", f"{label}.depends_on must list distinct other task IDs")
         for rel in (*task["files"], *task.get("read_files", ())):
             key = rel.casefold()
             if paths.setdefault(key, rel) != rel:
                 raise ValueError(f"Conflicting path spelling: {rel}")
             writer = owners.get(rel)
             if writer and writer != label and writer not in parents:
-                raise ValueError(f"{label} must include {writer} in depends_on to read {rel}")
+                raise PlanIssue("missing_dependency",
+                                f"{label} must include {writer} in depends_on to read {rel}",
+                                task=label, writer=writer)
     for path in paths:
         parts = path.split("/")
         if any("/".join(parts[:i]) in paths for i in range(1, len(parts))):
             raise ValueError(f"Overlapping file and directory: {paths[path]}")
-    complete = set()
-    while len(complete) < len(tasks):
-        ready = ready_tasks(tasks, complete)
-        if not ready:
-            raise ValueError("Cyclic depends_on graph")
-        complete.update(ready)
+    author_batches(tasks)
 
 
 def parse_plan(data):
@@ -106,6 +127,8 @@ def parse_plan(data):
         if not isinstance(task, dict):
             raise ValueError("Each task must be a JSON object")
         label = identifier(task.get("id"), "task id")
+        if os.name == "nt" and windows_reserved(label):
+            raise PlanIssue("reserved_task_id", "Task ID cannot name a Windows scratch directory")
         reject_misplaced_profile(task, f"task {label}")
         if label.casefold() in seen_ids:
             raise ValueError(f"Duplicate task: {label}")
@@ -123,7 +146,7 @@ def parse_plan(data):
             key = local_name(rel).casefold()
             if any(key == old or key.startswith(old + "/") or old.startswith(key + "/")
                    for old in seen_files):
-                raise ValueError(f"Overlapping file assignment: {rel}")
+                raise PlanIssue("overlapping_writes", f"Overlapping file assignment: {rel}")
             seen_files.add(key)
         row = {"id": label, "goal": purpose, "files": files}
         if "depends_on" in task:
@@ -151,24 +174,38 @@ def parse_plan(data):
             **outcomes(data, "plan", graph)}
 
 
-def freeze(root, directory, plan, *, workspace=None, bindings=None):
-    if workspace is None:
-        workspace = bind_workspace(root)
-    before = {}
+def scan_inputs(workspace, directory, plan, visit):
+    """Inspect each path once, even if a reader precedes its writer."""
+    seen = set()
     writable = {rel for task in plan["tasks"] for rel in task["files"]}
     for task in plan["tasks"]:
         for rel in (*task["files"], *task.get("read_files", ())):
-            if rel in before:
+            if rel in seen:
                 continue
+            seen.add(rel)
             path = workspace.path / rel
-            if path == directory or directory in path.parents:
+            if directory is not None and (path == directory or directory in path.parents):
                 raise ValueError("The run directory cannot be a source of edits")
             data, binding = snapshot(workspace, rel)
             if rel in writable:
                 as_text(data)
-            if bindings is not None:
-                bindings[rel] = binding
+            visit(rel, data, binding, rel in writable)
+            del data
+
+
+def freeze(root, directory, plan, *, workspace=None, bindings=None, baseline=None, keep_reads=False):
+    before = {}
+
+    def capture(rel, data, binding, writable):
+        if bindings is not None:
+            bindings[rel] = binding
+        if baseline is not None:
+            baseline[rel] = sha(data)
+        # Legacy callers and v1–3 prompts hash read_files from the originals.
+        if writable or keep_reads or baseline is None:
             before[rel] = data
+
+    scan_inputs(workspace if workspace is not None else bind_workspace(root), directory, plan, capture)
     return before
 
 
@@ -576,6 +613,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
     tasks = plan["tasks"]
     rpc.require_root_evidence = len(tasks) > 8
     ids = [task["id"] for task in tasks]
+    review_by = reviewer_tasks(ids)
     roots = {}
     scratch = {}
     # A resumed connection must never replace the original roster with a
@@ -629,8 +667,8 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
             setup.update(phase="registered", confirmed=len(connected))
         elif not resume:
             write_json(directory / "progress.json", result)
-    for i, worker in enumerate(connected):
-        worker["reviewer_thread_id"] = roots[ids[(i + 1) % len(ids)]]
+    for worker in connected:
+        worker["reviewer_thread_id"] = roots[review_by[worker["task"]]]
     cp = None
     if context is not None:
         workers = fixed_workers(connected)
@@ -734,7 +772,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
             prefix = ("Your last review was missing or invalid. Return only approved "
                       "(JSON boolean) and reason (nonblank string).\n") if retry and version >= 4 else ""
             return prefix + review_for(batch, plan, by_id[label], snapshot,
-                                       scratch[ids[(ids.index(label) + 1) % len(ids)]], version)
+                                       scratch[review_by[label]], version)
 
         evidence, verified = {}, {}
         pending_reviews = ids
@@ -858,6 +896,111 @@ def settle(root, directory, journal):
                     check_approvals=check_approvals, write_json=write_json)
 
 
+def read_plan(path, *, strict=False):
+    if str(path) == "-":
+        raw = getattr(sys.stdin, "buffer", sys.stdin).read()
+        text = raw.decode("utf-8-sig") if isinstance(raw, bytes) else raw
+    else:
+        text = path.read_text(encoding="utf-8-sig")
+    if not strict:
+        return decode_input_json(text)
+
+    def unique(pairs):
+        row = dict(pairs)
+        if len(row) != len(pairs):
+            raise PlanIssue("duplicate_field", "Repeated JSON field")
+        # Escaped lone surrogates survive JSON decoding but cannot be saved as UTF-8.
+        for value in row.values():
+            for item in value if isinstance(value, list) else (value,):
+                if isinstance(item, str) and not item.isascii():
+                    try:
+                        item.encode("utf-8")
+                    except UnicodeEncodeError as exc:
+                        raise PlanIssue("invalid_unicode", "Invalid UTF-8 plan text") from exc
+        return row
+
+    return json.loads(text, object_pairs_hook=unique)
+
+
+def plan_profile(plan, args):
+    profile = dict(plan["profile"])
+    profile.update({k: getattr(args, k) for k in ("model", "effort", "difficulty")
+                    if getattr(args, k, None) is not None})
+    return options(profile, presets=V1_PRESETS)
+
+
+def plan_report(raw, plan, root):
+    tasks = plan["tasks"]
+    ids = [task["id"] for task in tasks]
+    warnings = []
+
+    def unknown(scope, keys):
+        if keys:
+            warnings.append(dict(code="unknown_fields", scope=scope, count=len(keys)))
+
+    unknown("plan", raw.keys() - plan.keys())
+    for i, task in enumerate(tasks):
+        # An explicit edit role is normalized away by parse_plan.
+        unknown(f"tasks[{i}]", raw["tasks"][i].keys() - task.keys() - {"role"})
+        if windows_reserved(task["id"]):
+            warnings.append(dict(code="reserved_task_id", scope=f"tasks[{i}]"))
+
+    sizes = {}
+
+    def measure(rel, data, binding, writable):
+        if not writable:
+            sizes[rel] = len(data) if data is not None else None
+
+    scan_inputs(bind_workspace(root), None, plan, measure)
+    owners = {rel.casefold(): task["id"] for task in tasks for rel in task["files"]}
+    uses = Counter()
+    graph = has_graph(tasks)
+    for source, task in zip(raw["tasks"], tasks):
+        for rel in task.get("read_files", ()):
+            writer = owners.get(rel.casefold())
+            if not graph and writer and writer != task["id"]:
+                warnings.append(dict(code="baseline_read", task=task["id"], writer=writer))
+            if rel in sizes:
+                uses[rel] += 1
+                if sizes[rel] is None:
+                    warnings.append(dict(code="missing_input", task=task["id"], index=source["read_files"].index(rel)))
+    return dict(status="needs_attention" if warnings else "checked", warnings=warnings,
+                prompt_version=wave_version(plan), author_batches=author_batches(tasks),
+                reviewers=reviewer_tasks(ids),
+                edges=sum(len(t.get("depends_on", ())) for t in tasks),
+                acceptance_count=sum(len(t.get("acceptance", ())) for t in [plan, *tasks]),
+                readonly=dict(paths=len(sizes), shared=sum(n > 1 for n in uses.values()),
+                              bytes=sum(size or 0 for size in sizes.values()),
+                              repeated_bytes=sum((n - 1) * (sizes[rel] or 0) for rel, n in uses.items())))
+
+
+def check_plan(args):
+    # Keep this branch independent of the run store, host, and user credentials.
+    report = dict(host_checked=False, can_dispatch=False, tokens=None)
+    reason = "options"
+    try:
+        if (args.run_dir or args.host != "auto" or args.schema_dir or args.allow_local_init
+                or args.compact or args.wait is not None or args.timeout <= 0):
+            raise ValueError("Incompatible plan check flags")
+        reason = "workspace"
+        root = args.workspace.resolve(strict=True)
+        if not root.is_dir():
+            raise ValueError("Expected a workspace directory")
+        reason = "plan_json"
+        raw = read_plan(args.check_plan, strict=True)
+        reason = "plan_contract"
+        plan = parse_plan(raw)
+        plan_profile(plan, args)
+        reason = "workspace_input"
+        report.update(plan_report(raw, plan, root))
+    except PlanIssue as exc:
+        report.update(status="invalid", reason=exc.code, **exc.public_ids)
+    except (ValueError, OSError, KeyError, TypeError, RuntimeError):
+        report.update(status="invalid", reason=reason)
+    print(json.dumps(report, separators=(",", ":")), flush=True)
+    return {"checked": 0, "invalid": 1, "needs_attention": 2}[report["status"]]
+
+
 def run(args, root, directory, result):
     journal_path = directory / "transaction.json"
     if args.resume and journal_path.is_file():
@@ -869,35 +1012,30 @@ def run(args, root, directory, result):
         result.update(load(directory / "progress.json"))
     else:
         if args.resume:
-            saved = load_context(directory)
+            saved = load_context(directory, for_resume=True)
             progress = load(directory / "progress.json")
             plan = validate_dispatch(directory, root, saved, progress)
             result.update(progress)
-        elif str(args.plan) == "-":
-            stream = getattr(sys.stdin, "buffer", sys.stdin)
-            data = stream.read()
-            plan = parse_plan(decode_input_json(data.decode("utf-8-sig") if isinstance(data, bytes) else data))
         else:
-            plan = parse_plan(load(args.plan))
+            plan = parse_plan(read_plan(args.plan))
         if not args.resume:
             write_json(directory / "plan.json", plan)
         result["root_setup"] = dict(operation="resume" if args.resume else "start", phase="preflight",
                                     total=len(plan["tasks"]), confirmed=0,
                                     dispatch="existing_checkpoint" if args.resume else "not_sent")
         workspace = bind_workspace(root)
-        bindings = {}
-        before = freeze(root, directory, plan, workspace=workspace, bindings=bindings)
+        bindings, baseline = {}, {}
+        before = freeze(root, directory, plan, workspace=workspace, bindings=bindings, baseline=baseline,
+                        keep_reads=args.resume and prompt_version(saved) < 4)
         result.update(status="working", goal=plan["goal"], workspace=str(root))
         if args.resume:
             profile = options(saved["profile"], presets=V1_PRESETS)
         else:
             write_json(directory / "progress.json", result)
-            profile = dict(plan["profile"])
-            profile.update({k: getattr(args, k) for k in ("model", "effort", "difficulty") if getattr(args, k, None) is not None})
-            profile = options(profile, presets=V1_PRESETS)
+            profile = plan_profile(plan, args)
         context = {"profile": profile, "workspace": str(root),
                    "workspace_identity": workspace.root, "bindings": bindings,
-                   "baseline": {rel: sha(data) for rel, data in before.items()}}
+                   "baseline": baseline}
         if not args.resume:
             context["prompt_version"] = wave_version(plan)
         elif "prompt_version" in saved:
@@ -1075,6 +1213,8 @@ def main(argv=None):
     parser.add_argument("--run-dir", type=Path, help="Private directory for this wave; allocated automatically for a new plan")
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--plan", type=Path)
+    action.add_argument("--check-plan", type=Path, metavar="FILE|-",
+                        help="Validate plan and workspace inputs offline without creating a run")
     action.add_argument("--probe-host", action="store_true", help="Inspect public capabilities without starting threads")
     parser.add_argument("--host", choices=host_probe.ADAPTERS, default="auto", help="Only stdio supports managed dispatch")
     parser.add_argument("--schema-dir", type=Path, help="Offline Codex protocol export for --probe-host")
@@ -1090,6 +1230,8 @@ def main(argv=None):
     parser.add_argument("--difficulty", choices=V1_PRESETS)
     parser.add_argument("--timeout", type=int, default=900, help="Total Codex wall time in seconds")
     args = parser.parse_args(argv)
+    if args.check_plan is not None:
+        return check_plan(args)
     result = {"status": "failed"}
     try:
         if args.compact and not args.status:
@@ -1140,7 +1282,7 @@ def main(argv=None):
                 elif not journal_path.exists() and not journal_path.is_symlink() and (directory / "dispatch.json").is_file():
                     host_probe.require_transport(args.host)
                     record = load(directory / "progress.json")
-                    validate_dispatch(directory, root, load_context(directory), record)
+                    validate_dispatch(directory, root, load_context(directory, for_resume=True), record)
                 else:
                     raise ValueError(
                         "No reviewed transaction to recover. Check --status with the same --workspace "
