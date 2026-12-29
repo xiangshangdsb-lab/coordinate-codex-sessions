@@ -160,3 +160,19 @@ class IncrementalDispatch(unittest.TestCase):
         batches = cp._read(self.folder)["batches"]
         self.assertEqual([b["answers"] for b in batches], [{str(i): payload + str(i)} for i in range(10)])
         self.assertLess(total, 3 * len(encode(batches)))
+
+    def test_exposing_mutable_state_invalidates_context_and_closed_batch_caches(self):
+        self.rpc.run_turns = lambda prompts, *args: {k: "ack" for k in prompts}
+        state = cp.Checkpoint(self.folder, self.context)
+        for key in ("a", "b"):
+            state.run(self.rpc, {key: "check"}, 30, {})
+        exposed = state.data
+        exposed["context"]["note"] = "changed"
+        exposed["batches"][0]["answers"]["a"] = "updated"
+        state._save()
+        self.assertEqual(cp._read(self.folder), exposed)
+        previous = self.path.read_bytes()
+        exposed["context"]["invalid"] = float("nan")
+        with self.assertRaises(ValueError):
+            state._save()
+        self.assertEqual(self.path.read_bytes(), previous)

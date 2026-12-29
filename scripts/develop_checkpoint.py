@@ -197,35 +197,43 @@ class Checkpoint:
             raise ValueError('Dispatch context must be an object')
         encoded = _encode(context)
         if resume:
-            self.data = _read(directory)
-            if _encode(self.data['context']) != encoded:
+            self._data = _read(directory)
+            if _encode(self._data['context']) != encoded:
                 raise ValueError('Dispatch context changed since the original run')
         else:
             if self.path.exists():
                 raise ValueError('Dispatch checkpoint already exists')
-            self.data = {'version': 1, 'context': json.loads(encoded), 'batches': []}
+            self._data = {'version': 1, 'context': json.loads(encoded), 'batches': []}
         # Context was detached from the caller or checked against a fresh read.
         # Cache only the exact canonical suffix of a known v1 envelope.
         self._suffix = None
         self._sealed = []
-        self._prefix_hash = hashlib.sha256(b'{"batches":[')
-        if set(self.data) == {'version', 'batches', 'context'} and type(self.data['version']) is int:
-            self._suffix = b'],"context":' + encoded + b',"version":1}'
+        self._prefix_hash = hashlib.sha256(b'{"batches":')
+        if set(self._data) == {'version', 'batches', 'context'} and type(self._data['version']) is int:
+            self._suffix = b',"context":' + encoded + b',"version":1}'
         if not resume:
             self._save()
 
     @property
+    def data(self):
+        # A legacy caller may retain a nested reference, even after a save.
+        # From the first exposure onward validate and encode the entire state.
+        self._suffix = None
+        self._sealed.clear()
+        return self._data
+
+    @property
     def has_recorded_batch(self):
-        return self.index < len(self.data['batches'])
+        return self.index < len(self._data['batches'])
 
     def _save(self):
         # Embed the exact JSON we hashed. Replay order comes from the prompts,
         # workers and batch list, never the order of keys in a saved mapping.
-        batches = self.data['batches']
+        batches = self._data['batches']
         if self._suffix is None or self.index != len(batches):
             # Legacy extensions or recovery in the middle of an archive. Later
             # signed batches must survive an update to the current batch.
-            payload = _encode(self.data)
+            payload = _encode(self._data)
             checksum = hashlib.sha256(payload).hexdigest()
             text = '{"sha256":"%s","data":%s}\n' % (checksum, payload.decode('ascii'))
         else:
@@ -233,20 +241,20 @@ class Checkpoint:
             # batches on the first subsequent write, including after a restart.
             while len(self._sealed) < len(batches) - 1:
                 i = len(self._sealed)
-                piece = (b',' if i else b'') + _encode(batches[i])
+                piece = (b',' if i else b'[') + _encode(batches[i])
                 self._prefix_hash.update(piece)
                 self._sealed.append(piece.decode('ascii'))
-            live = (b',' if self._sealed else b'') + _encode(batches[-1]) if batches else b''
+            live = b''.join((b',', _encode(batches[-1]), b']')) if self._sealed else _encode(batches)
             digest = self._prefix_hash.copy()
             digest.update(live)
             digest.update(self._suffix)
-            text = ''.join(('{"sha256":"', digest.hexdigest(), '","data":{"batches":[',
+            text = ''.join(('{"sha256":"', digest.hexdigest(), '","data":{"batches":',
                             *self._sealed, live.decode('ascii'), self._suffix.decode('ascii'), '}\n'))
         auto.write_text(self.path, text)
 
     def run(self, rpc, prompts, timeout, schema, *, stage=None):
         deadline = time.monotonic() + timeout
-        batches = self.data['batches']
+        batches = self._data['batches']
         number = self.index
         self.index += 1
         signature = _signature(number, prompts, schema)

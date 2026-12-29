@@ -6,7 +6,7 @@
 
 | 安装包 | 文件数 | SHA-256 |
 | --- | ---: | --- |
-| [Codex Team](dist/v1.6.32/codex-team.zip) | 35 | `1ad3dd18a014898049fcec9a8ddf46e56902ad2b1dc8ff7638aee99c0ed7cb56` |
+| [Codex Team](dist/v1.6.32/codex-team.zip) | 35 | `79b10826f747ec4397c727fa99be0bfb63af7ad1670286d4b22eaa907275ebaf` |
 
 - 长提示按接收者展开，签名按原顺序规范化。减少整批 Unicode 和转义副本，及时释放答复回调、复核提示及旧候选。
 - 在本次派工内复用冻结上下文和已完成批次的编码。旧断点重读验签，核对原授权、绑定和前批输入。现有发送意图、ACK、已验证答复都独立落盘。
