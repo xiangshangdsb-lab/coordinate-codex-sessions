@@ -10,7 +10,7 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.39](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.39/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| Codex | [Codex Team v1.6.40](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.40/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
 | DeepSeek Harness | [DSH-Codex Task v2.2.34](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.34/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
@@ -29,7 +29,22 @@
 
 ## 本次更新
 
-**Codex Team v1.6.39 支持按需扩大子主会话规模。** V1 移除开发 10 个根、调研 8 人和 128 条路线的固定上限。实际并发取决于宿主、额度和任务依赖。九个根起，开发任务使用[按需读取的目录](references/development.md#任务目录)。十个独立任务的初始提示与输出格式从 13,505 降到 10,731 个参考 token，减少 20.5%。全员补读目录可能抵消收益。11 人独立调研的模拟派工从三批减到两批。128 项模拟开发在复核中断后仅补发剩余 64 项。[实测与限制](references/parallel-catalog.md)
+**Codex Team v1.6.40 让调研与独立复核同时推进。** 例如 A 和 B 已交付，B 还有一项只能自己做的调查。现在 C 可以复核 A，A 复核 B，B 同时开始下一项。每份成果仍由另一名组员判断，缺少证据的结论会保留为待核实。
+
+| 场景 | 本轮验收 |
+| --- | --- |
+| 指定任务和自由任务混排 | 三人各领一项，连同互审，离线用例由四批减为两批。 |
+| 调研和复核并行 | 从候选 ZIP 启动三名独立组员，两个复核回合与一个调查回合重叠 18.688 秒。冷恢复零新增派工。 |
+| 九人开发中断 | 在 v1.6.39 收到九份提案和四份复核后主动中断。新进程只补发五份复核，九个模块均写回。 |
+| 长依赖链 | 1,024 条逆序路线的本地计划整理中位数由 3,337 毫秒降至 7.9 毫秒。仅计计划整理。 |
+
+受管 V1 的 `workspace_list({})` 默认列出项目根目录。读取文件仍需指定合法路径。原有模型选择、权限核验和独立复核保持不变。DSH-Codex Task 仍为 v2.2.34。
+
+[实测记录与复现](references/research-dispatch.md) · [更新记录和校验值](CHANGELOG.md#调研与互审并行) · [调研分工](references/automatic.md#指定任务和自由任务一起派发)
+
+## 组织较大的团队
+
+V1 支持按需增加独立组员和路线。九个开发根起，使用[任务目录](references/development.md#任务目录)补读完整分工和提案。大量会话同时加载工具会占用内存和额度。先做小批验证，再按实际资源扩大。[目录开销和模拟规模测试](references/parallel-catalog.md)
 
 **混合依赖派工。** 一批十项中，互不依赖的任务一起发，依赖新接口的任务收到上游完整提案后再开始。上游被退回时，只重做受影响的分支，整批重新互审。共享只读资料无需反复转发各分支原文。[示例和兼容范围](references/development.md#混合依赖与交接)
 
@@ -43,9 +58,9 @@
 - **复核时** 保留共同要求、主审任务和相关证据。无直接依赖的任务可只显示摘要，需要时按索引读取完整要求与提案。
 - **恢复时** 发送确认丢失会触发历史核对。派工正文变化、回合错误或状态不明时，保留证据并停止自动补发。
 
-本次测试使用模拟宿主，真实并发、用量和任务质量未测。回退前先完成新版目录任务和超出旧版规模的调研。DSH-Codex Task 仍为 v2.2.34，安装包不变。
+回退到 v1.6.38 或更早版本之前，先完成新版目录任务和超出旧版规模的调研。
 
-[桌面专员用法](references/desktop-tools.md) · [本版验收](references/parallel-catalog.md) · [版本与校验值](CHANGELOG.md#按需读取任务与并行互审) · [组员提醒](references/development.md#组员完成提醒) · [用量记录](references/development.md#可选用量统计)
+[桌面专员用法](references/desktop-tools.md) · [组员提醒](references/development.md#组员完成提醒) · [用量记录](references/development.md#可选用量统计)
 
 ### 大任务板和旧版回退
 
@@ -61,4 +76,4 @@
 
 ## 版本验证
 
-[验收与实测范围](references/parallel-catalog.md) · [查看自动测试](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/actions/workflows/verify.yml) · [本地复验与历史桌面实测](references/verification.md) · [测试会话清理](references/test-cleanup.md)
+[验收与实测范围](references/research-dispatch.md) · [查看自动测试](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/actions/workflows/verify.yml) · [本地复验与历史桌面实测](references/verification.md) · [测试会话清理](references/test-cleanup.md)

@@ -25,7 +25,7 @@ description: Codex Team 在 Codex 中用中文关键词「子主会话」调用�
 
 宿主能力不明时先做[公开接口预检](references/development.md#宿主预检)。协议声明、配置目录与实际授权分开核实。受限宿主拒绝时停止派工，不更换授权或自动转往其他服务。未确认的根不补建，跨批复用的回合、带错误的完成回执和已报告模型改派的答复不计入批准。
 
-可分别验收多项实现时，按实际需要拆成至少两项，不预设根数上限。每项一个独立根，另一个根负责复核。九项起先用小批次确认宿主能提供所需能力、额度和并发，再扩大规模。首次改源码前运行 `python -X utf8 <技能目录>/scripts/develop.py --workspace . --plan -`。从标准输入传 UTF-8 JSON，含 `goal` 和 `tasks`。每项必填 `id`、`goal` 和 `files`。用唯一的短 ASCII 标识作为 `id`，用 `title` 命名职责，`read_files` 登记关键依赖。每个写入目标只分给一人。按[开发分工说明](references/development.md)补充团队和单项的交付物与验收条件。
+可分别验收多项实现时，按实际需要拆成至少两项，不预设根数上限。每项一个独立根，另一个根负责复核。九项起先用小批次确认工具、额度、内存余量和实际并发，再扩大规模。首次改源码前运行 `python -X utf8 <技能目录>/scripts/develop.py --workspace . --plan -`。从标准输入传 UTF-8 JSON，含 `goal` 和 `tasks`。每项必填 `id`、`goal` 和 `files`。用唯一的短 ASCII 标识作为 `id`，用 `title` 命名职责，`read_files` 登记关键依赖。每个写入目标只分给一人。按[开发分工说明](references/development.md)补充团队和单项的交付物与验收条件。
 
 新开发计划为每项列出直接前置任务的 `depends_on`，无前置写 `[]`。需要另一项的新接口、文件或验证证据时，必须连边。共享只读资料只登记在 `read_files`，共同硬约束放到顶层 `acceptance`，分路原文和局部验收条件留在对应任务。按就绪批次派工，直接使用上游未落盘候选核查，不能把 ACK 当成产出。追加目标另起计划，只引用已验收的必要文件。最后按任务核对交付、证据、复核与未决项。
 
@@ -45,6 +45,6 @@ description: Codex Team 在 Codex 中用中文关键词「子主会话」调用�
 
 ## 调查或沿用已有聊天
 
-只读调查用 `python -X utf8 <技能目录>/scripts/auto.py --workspace . --goal "调查目标及验收条件"`，默认两人，可用 `--peers` 指定更多。需要监看时用同一脚本的 `--status <运行目录> --wait 30` 等待输入或结果。报告完成后核对证据、结论和限制。见[自动运行说明](references/automatic.md)。
+只读调查用 `python -X utf8 <技能目录>/scripts/auto.py --workspace . --goal "调查目标及验收条件"`，默认两人，可用 `--peers` 指定更多。调研按需指定负责人，留出可自由领取的独立路线。协调器可把无依赖的新调查和独立复核同时派给不同成员。需要监看时用同一脚本的 `--status <运行目录> --wait 30` 等待输入或结果。报告完成后核对证据、结论和限制。见[自动运行说明](references/automatic.md)。
 
 指定[已有聊天](references/workflow.md)时先核对状态、归属和可达性，沿用证据并等待在途工作。确需且获准更换时记录交接双方 ID。

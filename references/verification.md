@@ -12,6 +12,10 @@
 
 ### 本版验收
 
+[Codex Team v1.6.40 的分工、恢复和实测范围](research-dispatch.md)记录了真实三人调研、上版九人开发中断试验、调研依赖整理耗时和回退检查。此前版本的实验分别见 [v1.6.39 任务目录](parallel-catalog.md)、[v1.6.38 长答复保存](batch-answers.md)和 [v1.6.37 写回核验](settlement.md)。
+
+### v1.6.36 选择性复核与联合验收
+
 Codex Team v1.6.36 以 v1.6.35（`5048387`）为基线。先复跑上版留出三次，单项退回仍需 20 项次复核、25 回合、356083 字节。新实验增加逐条证据和跨任务验收，采用同一份 v9 计划切换 `review_scope.reuse`，只比较同协议全审和选择性复核。下表与旧实验的工作负载、答复格式不同。未启动真实模型或独立根，实际 token 和模型时延未知。
 
 **正确性门槛。** [图库回归](../tests/test_scoped_review.py)用纯合成的发布、重复发布和撤回事件。A 管图库成员，B 管地图标记和计数，C 改字体。C 同时是 A+B 联合验收的组外复核者。只改 C 时复用 A 与 B 的首轮批准。只改 A 并植入保留最后一条记录的故障时，两项局部检查依旧通过，B 未变。联合重审发现地图仍有一个标记，拒绝写回。覆盖组级批准与分项失败冲突、缺联合证据、输入变动、伪造旧回执、改换复核者和确认后中断。上游只改证据的失效用例沿用 v1.6.35。
@@ -605,6 +609,17 @@ python -B tools/check_upgrade.py --bundled-tests
 python -B tools/publish_releases.py
 python -B tools/measure_prompts.py
 python -B tools/measure_efficiency.py --routes 128 --repeat 5
+```
+
+### 在本机合并双平台测试清单
+
+Windows 可能无法把完整清单放进一个环境变量。可在两台系统分别把本次任务的 `GITHUB_OUTPUT` 指向新的空文件，运行 `python -B tools/verify_matrix.py run --parallel`。再为 `python -B tools/check_upgrade.py --bundled-tests` 指定另一个新文件。保存各自的实际退出码并恢复原环境变量。只比较同一提交、同一套件、两边都成功退出的报告。
+
+将一对报告放在同一台机器上，按 Windows、Linux 的顺序传入路径。每份文件须只含本次命令写入的一行平台结果。支持原始 JSON 和压缩格式。多次追加、平台错位、损坏、缺失或两端共同跳过的用例都会阻止验收。GitHub 工作流继续使用原环境变量入口。
+
+```sh
+python -B tools/verify_matrix.py check --reports windows-repo.out linux-repo.out
+python -B tools/verify_matrix.py check --bundled --reports windows-pack.out linux-pack.out
 ```
 
 ### Codex Team v1.6.4 桌面实测

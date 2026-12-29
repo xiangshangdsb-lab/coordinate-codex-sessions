@@ -319,12 +319,25 @@ def unique_keys(pairs):
     return obj
 
 
-def check(*, bundled=False):
+def read_result(path, platform):
+    """Read one fresh GITHUB_OUTPUT file without a Windows environment round trip."""
+    with path.open("rb") as stream:
+        data = stream.read(MAX_REPORT_BYTES + 1)
+    if len(data) > MAX_REPORT_BYTES:
+        raise ValueError(f"Oversized {platform} results file")
+    lines = data.decode("utf-8-sig").splitlines()
+    if len(lines) != 1 or not lines[0].startswith(platform + "="):
+        raise ValueError(f"Expected one {platform} result in {path}")
+    return lines[0].split("=", 1)[1]
+
+
+def check(*, bundled=False, reports=None):
     lines = ["## DSH ZIP Python test results" if bundled else "## Repository Python test results", ""]
     inventories = {}
     passed = {}
-    for platform in ("windows", "linux"):
-        raw = os.environ.get(platform.upper() + "_RESULTS", "")
+    for index, platform in enumerate(("windows", "linux")):
+        raw = (os.environ.get(platform.upper() + "_RESULTS", "") if reports is None
+               else read_result(reports[index], platform))
         report = json.loads(unpack_report(raw), object_pairs_hook=unique_keys)
         inventories[platform] = validate(report, platform)
         passed[platform] = set(report["passed"])
@@ -361,8 +374,10 @@ if __name__ == "__main__":
     runner.add_argument("--progress", type=Path, help="exclusive, temporary timing file for the bundle verifier")
     runner.add_argument("--group", choices=(*BUNDLE_GROUPS, *REPO_GROUPS), help="isolated test worker")
     runner.add_argument("--parallel", action="store_true", help="run the offline shell cases before the parallel repository groups")
-    actions.add_parser("check", help="compare Windows and Linux reports").add_argument(
-        "--bundled", action="store_true", help="label the summary for the DSH ZIP")
+    compare = actions.add_parser("check", help="compare Windows and Linux reports")
+    compare.add_argument("--bundled", action="store_true", help="label the summary for the DSH ZIP")
+    compare.add_argument("--reports", type=Path, nargs=2, metavar=("WINDOWS", "LINUX"),
+                         help="Read two single-run GITHUB_OUTPUT files instead of environment variables")
     args = parser.parse_args()
     try:
         if args.command == "run":
@@ -375,6 +390,6 @@ if __name__ == "__main__":
                 with args.progress.open("x", encoding="utf-8") as progress:
                     run(progress, group=args.group)
         else:
-            check(bundled=args.bundled)
+            check(bundled=args.bundled, reports=args.reports)
     except (OSError, ValueError) as error:
         sys.exit(f"Verification failed: {error}")

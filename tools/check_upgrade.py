@@ -24,7 +24,7 @@ PROGRESS_INTERVAL = 30
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.38", V1),
+    ("codex-team", "v1.6.39", V1),
     ("dsh-codex-task", "v2.2.33", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
@@ -494,7 +494,7 @@ if calls != ([["z", "a"]] if step < 2 else []):
 
 
 def check_group_replay(home, folder, *, resume, version=8):
-    """Interrupt a grouped review, then finish with another installed edition."""
+    """Interrupt a grouped or catalog review, then finish with another installed edition."""
     invoke(home, "-I", "-c", r"""
 import json, sys
 from pathlib import Path
@@ -504,12 +504,16 @@ sys.path.insert(0, sys.argv[1])
 import develop as dev
 folder, resume, version = Path(sys.argv[2]), bool(int(sys.argv[3])), int(sys.argv[4])
 root, run, draft = folder / "project", folder / "run", folder / "draft.json"
+catalog = version == 10
+keys = "abcdefghi" if catalog else "abcd"
+authors = keys if catalog else "ac"
+cut = 4 if catalog else 1
 if not resume:
     root.mkdir(parents=True)
     run.mkdir()
     (root / "rules").write_bytes(b"shared")
     plan = dict(goal="Export", tasks=[
-        dict(id=k, goal="same", files=[k], read_files=["rules"], acceptance=[k], depends_on=[]) for k in "abcd"])
+        dict(id=k, goal="same", files=[k], read_files=["rules"], acceptance=[k], depends_on=[]) for k in keys])
     if version == 9:
         plan["review_scope"] = dict(complete=True, reuse=True, joints=[])
     dev.write_json(draft, plan)
@@ -523,7 +527,21 @@ def answer(prompts, timeout, schema):
         body = json.loads(prompt.splitlines()[-1])
         task = body["review_assignment" if review else "your_assignment"]
         sent.append((task["id"], review))
-        note = "\n".join(f"[{p['id']}] checked" for p in task["parts"])
+        if catalog:
+            digest = body["team_plan"]["catalog_sha256"]
+            def read(offset):
+                page = json.loads(rpc.review_batch.read({"sha256": digest, "offset": offset}))
+                if page["next_offset"] is not None or page["sha256"] != digest:
+                    raise AssertionError("unexpected catalog page")
+                return json.loads(page["text"])
+            rows = read(0)
+            entry = read(next(r["offset"] for r in rows if r["id"] == task["id"]))
+            if (entry["assignment"] != task or (review and entry["proposal"] != body["proposal"])
+                    or (not review and "proposal" in entry) or (key == task["id"]) == review):
+                raise AssertionError("incorrect installed catalog assignment or review")
+            note = "checked " + task["id"]
+        else:
+            note = "\n".join(f"[{p['id']}] checked" for p in task["parts"])
         if review:
             note = note.replace("] checked", "] PASS checked")
         edits = [dict(path=k, before="", after="done " + k) for k in task["files"]]
@@ -535,7 +553,7 @@ def answer(prompts, timeout, schema):
         rpc.dispatch_event(key, "started", "review" if review else "author")
         replies[key] = json.dumps(reply)
         rpc.dispatch_event(key, "verified", replies[key])
-        if review and not resume:
+        if review and not resume and len(replies) == cut:
             raise KeyboardInterrupt
     return replies
 with patch.object(dev, "PeerRPC") as client:
@@ -543,21 +561,22 @@ with patch.object(dev, "PeerRPC") as client:
     rpc.profiles = rpc.permissions = {}
     rpc.supports_dispatch_events = True
     rpc.dispatch_event = None
-    rpc.start_root.side_effect = [] if resume else list("ac")
+    rpc.start_root.side_effect = [] if resume else list(authors)
     rpc.resume_root.side_effect = lambda root, profile: root
     rpc.run_turns.side_effect = answer
-    args = SimpleNamespace(plan=draft, resume=resume, auto_plan=not resume, timeout=60, codex="unused")
+    args = SimpleNamespace(plan=draft, resume=resume, auto_plan=not (resume or catalog), timeout=60, codex="unused")
     result = dict(run_dir=str(run))
     try:
         dev.run(args, root, run, result)
     except KeyboardInterrupt:
-        if resume or sent != [("a", False), ("c", False), ("a", True)] or dev.load_context(run)["prompt_version"] != version:
+        expected = [(k, False) for k in authors] + [(k, True) for k in authors[:cut]]
+        if resume or sent != expected or dev.load_context(run)["prompt_version"] != version:
             raise
         draft.unlink()
     else:
-        if not resume or sent != [("c", True)] or result["status"] != "applied":
+        if not resume or sent != [(k, True) for k in authors[cut:]] or result["status"] != "applied":
             raise AssertionError("unexpected installed grouped replay")
-        if any((root / k).read_bytes() != ("done " + k).encode() for k in "abcd"):
+        if any((root / k).read_bytes() != ("done " + k).encode() for k in keys):
             raise AssertionError("lost grouped edits")
         if version == 9:
             observed = {c["id"]: c["evidence"] for row in result["evidence"].values() for c in row["checks"]}
@@ -566,9 +585,78 @@ with patch.object(dev, "PeerRPC") as client:
 """, home / SKILL / "scripts", folder, str(int(resume)), str(version))
 
 
+def check_research_replay(home, folder, *, resume, mixed):
+    """Terminate after the review receipt and before its sibling work is sent."""
+    invoke(home, "-I", "-c", r"""
+import json, os, sys
+from pathlib import Path
+from uuid import UUID
+sys.path.insert(0, sys.argv[1])
+import auto, auto_run
+folder = Path(sys.argv[2])
+resume, mixed = map(int, sys.argv[3:5])
+plan = auto.normalize(dict(goal="Check", acceptance="Verify", routes=[
+    dict(id=k, question=k, acceptance=k, deliverable=k, assignee="a") for k in ("x", "y")]), folder.parent)
+saved = folder / "host.json"
+sent = []
+class Transport:
+    team_members = supports_dispatch_events = supports_mixed_schemas = True
+    dispatch_event = None
+    roots = set()
+    def start_root(self):
+        if resume:
+            raise AssertionError("Unexpected replacement root")
+        key = str(UUID(int=len(self.roots)+1))
+        self.roots.add(key)
+        return key
+    def resume_root(self, key):
+        self.roots.add(key)
+        return key
+    def find_turn(self, key, marker, **kw):
+        item = json.loads(saved.read_bytes())
+        if [key, marker] != item[:2]:
+            raise AssertionError("Unexpected recovery lookup")
+        return item[2]
+    def run_turns(self, prompts, **kw):
+        answers = {}
+        for key, text in prompts.items():
+            name = json.loads(text.rsplit("Project task: ", 1)[1])["route"]["id"]
+            schema = kw["output_schemas"][key] if "output_schemas" in kw else kw["output_schema"]
+            review = schema == auto_run.REVIEW_SCHEMA
+            expected = [("y", False), ("y", True)] if resume else [("x", False), ("x", True)]
+            sent.append((name, review))
+            if sent != expected[:len(sent)] or key != str(UUID(int=2 if review else 1)):
+                raise AssertionError("Repeated or reassigned dispatch")
+            self.dispatch_event(key, "sending", None)
+            turn = "turn-" + text.splitlines()[0].rsplit("-", 1)[1]
+            self.dispatch_event(key, "started", turn)
+            if review:
+                value = dict(verdict="accept", note="checked", inputs_used=[],
+                             checks=[dict(check="value", status="reasoned", evidence=name)])
+            else:
+                value = dict(disposition="adopt", findings=name, inputs_used=[], handoffs=[],
+                             evidence=[dict(reference="sample", observation=name)])
+            answers[key] = json.dumps(value)
+            self.dispatch_event(key, "verified", answers[key])
+            if review and not resume:
+                if ("output_schemas" in kw) != bool(mixed) or len(prompts) != 1 + mixed:
+                    raise AssertionError("Unexpected research batch format")
+                saved.write_text(json.dumps([key, text.splitlines()[0],
+                    dict(turn_id=turn, status="completed", output=answers[key])]), encoding="utf-8")
+                os._exit(73)
+        return answers
+result = auto_run.run(plan, folder, Transport(), timeout_seconds=20, poll_interval=0)
+if (not resume or result["status"] != "completed" or sent != [("y", False), ("y", True)]
+        or [(r["owner"], r["reviewer"], r["disposition"]) for r in result["routes"]]
+            != [("a", "b", "adopt")] * 2):
+    raise AssertionError((result["status"], result["message"], sent))
+""", home / SKILL / "scripts", folder, str(int(resume)), str(int(mixed)), code=0 if resume else 73)
+
+
 def test_edition(root, name, previous, current, dist, *, bundled=False):
     dsh = name == "dsh-codex-task"
-    scoped_replay = not dsh and previous in ("v1.6.36", "v1.6.37", "v1.6.38")
+    catalog_replay = not dsh and previous == "v1.6.39"
+    scoped_replay = catalog_replay or (not dsh and previous in ("v1.6.36", "v1.6.37", "v1.6.38"))
     old, old_payload = release(dist / previous / (name + ".zip"), root / "旧版本 解压", False)
     new, payload = release(dist / current / (name + ".zip"), root / "新版本 解压", True)
     if bundled and dsh:
@@ -587,6 +675,9 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
                     check_group_replay(home, root / "group-replay", resume=False)
                 if scoped_replay:
                     check_group_replay(home, root / "v9-upgrade", resume=False, version=9)
+                if catalog_replay:
+                    check_group_replay(home, root / "v10-upgrade", resume=False, version=10)
+                    check_research_replay(home, root / "research-upgrade", resume=False, mixed=False)
             verify(home, old_payload, dsh)
             preserve_edit(home, new, dsh, "scripts/peer_rpc.py" if dsh else "scripts/auto.py", upgrading=True)
         install(home, new, dsh)
@@ -597,6 +688,9 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
                 check_group_replay(home, root / "group-replay", resume=True)
             if scoped_replay:
                 check_group_replay(home, root / "v9-upgrade", resume=True, version=9)
+            if catalog_replay:
+                check_group_replay(home, root / "v10-upgrade", resume=True, version=10)
+                check_research_replay(home, root / "research-upgrade", resume=True, mixed=False)
         before = files(home)
         install(home, new, dsh)
         check(before == files(home), "release reinstall changed bytes")
@@ -624,6 +718,9 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
             preserve_edit(home, old, dsh, "scripts/board.py", upgrading=True)
             if scoped_replay:
                 check_group_replay(home, root / "v9-rollback", resume=False, version=9)
+            if catalog_replay:
+                check_group_replay(home, root / "v10-rollback", resume=False, version=10)
+                check_research_replay(home, root / "research-rollback", resume=False, mixed=True)
             install(home, old, dsh)
             retained = payload["scripts/desktop_recents.ps1"] if dsh and previous == "v2.2.32" else None
             desktop = None
@@ -645,6 +742,10 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
                 if scoped_replay:
                     check_group_replay(home, root / "v9-rollback", resume=True, version=9)
                     print("  Installed v8/v9 upgrade and v9 rollback replay passed")
+                if catalog_replay:
+                    check_group_replay(home, root / "v10-rollback", resume=True, version=10)
+                    check_research_replay(home, root / "research-rollback", resume=True, mixed=True)
+                    print("  Installed v10 catalog and research receipt upgrade and rollback replay passed")
             if retained:
                 print("  v2.2.32 retained one byte-identical untracked Windows sidebar helper")
             install(home, new, dsh)

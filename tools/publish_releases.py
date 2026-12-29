@@ -14,12 +14,11 @@ REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Validate both archives, but publish only the selected tags. The last is latest.
 PUBLISH_TAGS = (V1,)
 RELEASES = [
-    (V1, "按需读取任务与并行互审",
-     "V1 移除开发 10 个根、调研 8 人和 128 条路线的固定上限。实际并发取决于宿主、额度和任务依赖。"
-     "十个独立任务的初始提示与输出格式从 13,505 降到 10,731 个参考 token，减少 20.5%。全员补读目录可能抵消收益。"
-     "11 人独立调研的模拟派工从三批减到两批。128 项模拟开发在复核中断后仅补发剩余 64 项。"
-     "以上为离线计数和模拟结果，实际模型用量未测。可续接旧断点。回退前请用新版完成目录任务和超出旧版范围的调研。"
-     "DSH-Codex Task v2.2.34 保持不变。"),
+    (V1, "调研与互审并行",
+     "空闲组员优先领取指定路线。独立的新调查和初审可同批派发，各自使用原答复格式。"
+     "三名真实组员的两个复核回合与一个调查回合重叠 18.688 秒，完成后续跑没有新增派工。"
+     "1,024 条逆序路线的离线计划整理中位数由 3,337 毫秒降至 7.9 毫秒，未计模型调用。"
+     "受管 V1 列目录时可省略根路径。模型配置和独立复核保持不变。DSH-Codex Task v2.2.34 保持不变。"),
     (V2, "DSH 桌面单目标派工与首轮工具就绪",
      "首轮等待宿主明确报告正在启动的 MCP，保留现有模型、审批和独立复核。"
      "派工前检查项目指令文件，避免把 AGENTS.md 或 CLAUDE.md 当作变更或复核输入。"
@@ -50,8 +49,8 @@ def packages():
         base = f"https://github.com/{REPO}"
         other = ("DSH-Codex Task", V2) if v1 else ("Codex Team", V1)
         restart = "新开 Codex 聊天" if v1 else "空闲时重新打开 DSH，进入新的项目聊天"
-        section = "按需读取任务与并行互审" if v1 else "多层工具与桌面验收"
-        report = "parallel-catalog.md" if v1 else "verification.md#本版验收"
+        section = "调研与互审并行" if v1 else "多层工具与桌面验收"
+        report = "research-dispatch.md" if v1 else "verification.md#本版验收"
         notes = (f"[下载 {path.name}]({base}/releases/download/{tag}/{path.name}) · "
                  f"[另一版 {other[0]} {other[1]}]({base}/releases/tag/{other[1]})\n\n"
                  f"{summary}\n\n"

@@ -116,7 +116,8 @@ def normalize(plan, base, *, presets=PRESETS, legacy_limits=False):
     routes = plan.get("routes")
     if not isinstance(routes, list) or not routes or (legacy_limits and len(routes) > LEGACY_ROUTES):
         raise ValueError("Specify 1–128 routes" if legacy_limits else "Specify at least 1 route")
-    ordered, pending = [], {}
+    alias_set = set(aliases)
+    pending = {}
     for route in routes:
         if not isinstance(route, dict):
             raise ValueError("Route must be a JSON object")
@@ -127,19 +128,37 @@ def normalize(plan, base, *, presets=PRESETS, legacy_limits=False):
         record.update(id=rid, depends=list_field(route, "depends", identifier),
                       resource=list_field(route, "resource", nonempty))
         if route.get("assignee") is not None:
-            if route["assignee"] not in aliases:
+            if not isinstance(route["assignee"], str) or route["assignee"] not in alias_set:
                 raise ValueError(f"Unknown assignee for {rid}")
             record["assignee"] = route["assignee"]
         pending[rid] = record
-    known = set(pending)
-    for record in pending.values():
-        if set(record["depends"]) - known:
-            raise ValueError(f"Unknown dependency in {record['id']}")
-    while pending:
-        ready = [rid for rid, record in pending.items() if not set(record["depends"]).intersection(pending)]
-        if not ready:
-            raise ValueError("Cycle in route dependencies")
-        ordered.extend(pending.pop(rid) for rid in ready)
+    children = {rid: [] for rid in pending}
+    remaining = {}
+    for rid, record in pending.items():
+        remaining[rid] = len(record["depends"])
+        for parent in record["depends"]:
+            if parent not in children:
+                raise ValueError(f"Unknown dependency in {rid}")
+            children[parent].append(rid)
+
+    ready = [rid for rid in pending if not remaining[rid]]
+    levels, batches = {}, []
+    while ready:
+        following = []
+        for rid in ready:
+            levels[rid] = len(batches)
+            for child in children[rid]:
+                remaining[child] -= 1
+                if not remaining[child]:
+                    following.append(child)
+        batches.append([])
+        ready = following
+    if len(levels) != len(pending):
+        raise ValueError("Cycle in route dependencies")
+    # Parent traversal order can differ from plan order within a level.
+    for rid, record in pending.items():
+        batches[levels[rid]].append(record)
+    ordered = [record for batch in batches for record in batch]
     participants = []
     for alias, peer in zip(aliases, peers):
         participant = {"alias": alias}

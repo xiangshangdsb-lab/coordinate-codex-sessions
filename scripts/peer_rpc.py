@@ -276,6 +276,8 @@ class PeerRPC:
         self.register_v1_roots = team_members and host_mode is None and register_v1_roots is True
         self.inherit_permissions = inherit_permissions or host_mode is not None
         self.host_mode = host_mode
+        self.managed_v1 = self.register_v1_roots and self.inherit_permissions
+        self.supports_mixed_schemas = self.managed_v1
         self.host_permissions = None
         self.rollout_paths = {}
         self.profile_presets = team_presets if team_members else PRESETS
@@ -823,7 +825,11 @@ class PeerRPC:
                         raise ValueError("No proposal batch is under review")
                     text = batch.read(params["arguments"])
                 else:
-                    text = handle(params["tool"], params["arguments"], self.workspace)
+                    arguments = params["arguments"]
+                    if (self.managed_v1 and params["tool"] == "workspace_list"
+                            and isinstance(arguments, dict) and arguments.keys() <= {"offset", "limit"}):
+                        arguments = {"path": ".", **arguments}
+                    text = handle(params["tool"], arguments, self.workspace)
                 success = True
             except ValueError as exc:
                 text = str(exc)
@@ -1045,6 +1051,18 @@ class PeerRPC:
             self._pending_titles.pop(thread_id, None)
             self._forget_pending_title(thread_id)
 
+    def _dynamic_tools(self):
+        tools = []
+        for tool in SPEC:
+            if self.managed_v1 and tool["name"] == "workspace_list":
+                schema = tool["inputSchema"]
+                tool = {**tool, "description": tool["description"] + " The path defaults to '.' (project root).",
+                        "inputSchema": {**schema, "required": [key for key in schema["required"] if key != "path"]}}
+            tools.append(tool)
+        if getattr(self, "review_enabled", False):
+            tools.append(REVIEW_TOOL)
+        return tools
+
     def start_root(self, profile=None, title=None):
         if title is not None and (not isinstance(title, str) or not title.strip()):
             raise ValueError("A peer title must be a nonempty string")
@@ -1054,7 +1072,7 @@ class PeerRPC:
             {
                 **self._permissions(selected, worker_override=profile),
                 "ephemeral": False,
-                "dynamicTools": [*SPEC, REVIEW_TOOL] if getattr(self, "review_enabled", False) else SPEC,
+                "dynamicTools": self._dynamic_tools(),
                 "multiAgentMode": self._agent_mode,
             },
             timeout=_THREAD_SETUP_TIMEOUT,
@@ -1099,10 +1117,18 @@ class PeerRPC:
             self._restore_pending_title(thread_id, result["thread"])
         return thread_id
 
-    def run_turns(self, prompts, timeout=120, output_schema=None):
+    def run_turns(self, prompts, timeout=120, output_schema=None, *, output_schemas=None):
+        if output_schemas is not None:
+            if not self.supports_mixed_schemas or output_schema is not None:
+                raise ValueError("Per-root schemas require managed V1 and no shared schema")
+            if (not isinstance(output_schemas, dict) or output_schemas.keys() != prompts.keys()
+                    or not all(isinstance(schema, dict) for schema in output_schemas.values())):
+                raise ValueError("Provide exactly one schema dictionary per prompted root")
+            if not self.roots.issuperset(prompts):
+                raise PeerRPCError("Load each peer root before starting a turn")
         deadline = time.monotonic() + self._remaining(timeout)
         with self.workspace.directory(()), (self.usage.session() if self.usage is not None else nullcontext()):
-            replies = self._run_turns(prompts, deadline, output_schema)
+            replies = self._run_turns(prompts, deadline, output_schema, output_schemas)
             native = self._native_agents()
             if native:
                 native.settle(self, self.roots, deadline)
@@ -1261,7 +1287,7 @@ class PeerRPC:
         for root in roots:
             self._mcp_starting.pop(root, None)
 
-    def _run_turns(self, prompts, deadline, output_schema):
+    def _run_turns(self, prompts, deadline, output_schema, output_schemas=None):
         hard_deadline = deadline
         disposable = self._registered_test_batch(prompts)
         # An expired request cannot send an interrupt. Keep a bounded part
@@ -1434,7 +1460,9 @@ class PeerRPC:
                     params.update(grant.parameters(turn=True))
                 elif not self.team_members:
                     params.update(approvalPolicy="never", sandboxPolicy=_READ_ONLY_POLICY)
-                if output_schema is not None:
+                if output_schemas is not None:
+                    params["outputSchema"] = output_schemas[thread_id]
+                elif output_schema is not None:
                     params["outputSchema"] = output_schema
                 profile = self.profiles.get(thread_id)
                 if profile:

@@ -377,6 +377,10 @@ class Run:
         self.db = self.state_dir / "board.sqlite3"
         self.rpc = rpc
         self.team_members = getattr(rpc, "team_members", False) is True
+        # A DSH transport can also have team tools. Preserve its assignment
+        # policy and the legacy research path on a shared source install.
+        self.v1_allocation = (self.team_members and getattr(rpc, "host_mode", None) is None
+                              and getattr(rpc, "register_v1_roots", True) is True)
         self.protected = self.team_members or getattr(rpc, "inherit_permissions", False) is True
         self.deliveries = {}
         self.verified = {}
@@ -1101,7 +1105,30 @@ class Run:
                 versions[row["stage"]] = self.submission(value) if row["stage"] == "work" else value
         return versions if "review" in versions or "recheck" in versions else {}
 
+    def claim_queues(self, tasks):
+        if not self.v1_allocation:
+            for alias in self.aliases:
+                yield alias, tasks
+            return
+
+        queues = {}
+        for task in tasks:
+            queues.setdefault(task["assignee"], []).append(task)
+        for alias in self.aliases:
+            if alias in queues:
+                yield alias, queues[alias]
+        # Unassigned work has the same eligibility for every idle peer.
+        free = iter(queues.get(None, ()))
+        for alias in self.aliases:
+            yield alias, free
+
+    def mixed_capable(self):
+        return (self.v1_allocation and self.protected
+                and getattr(self.rpc, "supports_dispatch_events", False) is True
+                and getattr(self.rpc, "supports_mixed_schemas", False) is True)
+
     def schedule(self):
+        self.mixed_pending = None
         with self.write_transaction() as conn:
             if board.project(conn)["state"] != "active":
                 return []
@@ -1122,9 +1149,23 @@ class Run:
             reviews = [task for task in tasks if task["state"] == "review"
                        and unsettled.isdisjoint(task["depends"])]
             # Greedy matching can leave only the author for the last review.
-            # Rotate a full roster only. Stored dispatches already returned above.
+            # Keep full-team rotation. Stored dispatches already returned above.
             rotate = (len(reviews) == len(idle) and len(idle) > 1
                       and {task["owner"] for task in reviews} == idle)
+            reviewer_order = self.aliases
+            # Full review cohorts have no spare actor. Avoid querying each
+            # candidate's work history just to rule out a mixed delivery.
+            independent = 0 < len(reviews) < len(idle) and not late_targets and self.mixed_capable()
+            if independent:
+                reserved = {t["assignee"] for t in tasks
+                            if t["assignee"] and t["state"] == "ready" and not t["attempt"]
+                            and not t["depends"] and not self.work_context(conn, t, index)}
+                if reserved:
+                    owners = {t["owner"] for t in reviews}
+                    reviewer_order = sorted(self.aliases, key=lambda a: (a in reserved, a not in owners))
+                    # If the preferred subset is exactly the authors, rotate
+                    # it too so the last review cannot strand its own author.
+                    rotate = len(reviews) > 1 and set(reviewer_order[:len(reviews)]) == owners
             for position, task in enumerate(reviews):
                 candidate = self.work_candidate(conn, task)
                 history = self.dispatch_history(conn, task, "review")
@@ -1137,8 +1178,12 @@ class Run:
                 if rotate:
                     reviewer = reviews[(position + 1) % len(reviews)]["owner"]
                 else:
-                    reviewer = next((alias for alias in self.aliases if alias in idle and alias != task["owner"]), None)
+                    reviewer = next((alias for alias in reviewer_order if alias in idle and alias != task["owner"]), None)
                 if reviewer is not None:
+                    if independent:
+                        work_history = self.dispatch_history(conn, task, "work")
+                        independent = (not history and not task["depends"] and candidate["id"] in self.verified
+                                       and len(work_history) == 1 and work_history[0]["inputs"] == "{}")
                     self.new_dispatch(conn, task, "review", reviewer, {
                         "worker": task["owner"], "attempt": task["attempt"],
                         "submission": self.submission(json.loads(candidate["output"])),
@@ -1176,16 +1221,17 @@ class Run:
                         # resources needed to make that revision.
                         self.release_claim(conn, task)
                         continue
+                    independent = False
                     self.new_dispatch(conn, task, "work", worker, {
                         "cross_route_context": self.work_context(conn, task, index), "previous_error": previous[-1]["error"],
                         "previous_version": self.revision_context(conn, task),
                     })
                     idle.remove(worker)
             claimed = set()
-            for alias in self.aliases:
+            for alias, candidates in self.claim_queues(tasks):
                 if alias not in idle:
                     continue
-                for task in tasks:
+                for task in candidates:
                     # This transaction's snapshot predates earlier claims in the
                     # same batch. Only try candidates this peer could still own.
                     if task["id"] in claimed or task["assignee"] not in (None, alias):
@@ -1205,13 +1251,22 @@ class Run:
                         if exc.code != "task_unavailable":
                             raise
                         continue
+                    independent = independent and not task["depends"]
                     claimed.add(leased["id"])
+                    idle.remove(alias)
                     self.new_dispatch(conn, leased, "work", alias, {
                         "cross_route_context": self.work_context(conn, leased, index),
                         "previous_version": self.revision_context(conn, leased),
                     })
                     break
-            return self.pending(conn)
+            pending = self.pending(conn)
+            if (independent and {job["stage"] for job in pending} == {"review", "work"}
+                    and all(job["attempt"] == 1 and job["state"] == "ready" and not job["sends"]
+                            and job["inputs"] == "{}" and not job["error"]
+                            and not self.routes[job["task_id"]].get("depends") for job in pending)):
+                # Only this exact, newly built batch may bypass stage barriers.
+                self.mixed_pending = pending
+            return pending
 
     def review_failures(self, history, candidate, context):
         if not candidate:
@@ -1878,9 +1933,11 @@ class Run:
             # resend an old prompt before that evidence has been reconciled.
             time.sleep(min(self.poll_interval, self.remaining()))
             return
-        for stage in ("review", "recheck", "work"):
+        mixed = pending is getattr(self, "mixed_pending", None) and self.mixed_capable()
+        self.mixed_pending = None
+        for stage in ((None,) if mixed else ("review", "recheck", "work")):
             launches = {}
-            for job in (item for item in pending if item["stage"] == stage):
+            for job in (item for item in pending if stage is None or item["stage"] == stage):
                 if job["state"] == "buffered":
                     continue
                 thread = peers[job["actor"]]
@@ -1951,8 +2008,14 @@ class Run:
                                     and (end == len(prompt) or prompt[end] == "\n")):
                                 prompts[thread] = "".join((prompt[:start], TEAM_RESEARCH_SCOPE, prompt[end:]))
                     with self.delivery_events(launches, authorities) if tracked else nullcontext():
-                        outputs = self.rpc_call("run_turns", prompts, timeout=self.batch_timeout(),
-                                                output_schema=WORK_SCHEMA if stage == "work" else REVIEW_SCHEMA)
+                        if mixed:
+                            schemas = {thread: WORK_SCHEMA if job["stage"] == "work" else REVIEW_SCHEMA
+                                       for thread, job in launches.items()}
+                            outputs = self.rpc_call("run_turns", prompts, timeout=self.batch_timeout(),
+                                                    output_schemas=schemas)
+                        else:
+                            outputs = self.rpc_call("run_turns", prompts, timeout=self.batch_timeout(),
+                                                    output_schema=WORK_SCHEMA if stage == "work" else REVIEW_SCHEMA)
                 except TransportFault as exc:
                     origin = exc.__cause__
                     if isinstance(origin, MissingPeerAnswers):
