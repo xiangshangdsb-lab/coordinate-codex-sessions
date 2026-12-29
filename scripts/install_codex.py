@@ -20,7 +20,7 @@ FILES = (
     "scripts/desktop_member.py", "scripts/desktop_receipts.py", "references/desktop-tools.md",
     "scripts/artifact_paths.py",
     "scripts/auto.py", "scripts/auto_run.py", "scripts/board.py", "scripts/develop.py",
-    "scripts/develop_checkpoint.py", "scripts/native_agents.py",
+    "scripts/develop_checkpoint.py", "scripts/develop_roots.py", "scripts/native_agents.py",
     "scripts/desktop_recents.ps1", "scripts/develop_files.py", "scripts/file_transaction.py", "scripts/install_codex.py",
     "scripts/install_files.py", "scripts/notify.py", "scripts/review_context.py",
     "scripts/peer_files.py", "scripts/peer_interaction.py", "scripts/peer_permissions.py", "scripts/peer_rpc.py", "scripts/peer_usage.py", "scripts/test_cleanup.py",

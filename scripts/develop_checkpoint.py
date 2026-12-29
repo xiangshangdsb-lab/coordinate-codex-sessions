@@ -70,6 +70,39 @@ def _marker():
     return '[codex-team dispatch ' + secrets.token_hex(24) + ']'
 
 
+class DispatchHistoryMixin:
+    """Check the original V1 input on every matching page of the RPC's history scan."""
+
+    _expected_dispatch = None
+
+    def find_dispatch_turn(self, root, marker, prompt, *, timeout):
+        # find_turn performs one synchronous scan, including duplicate pages.
+        # Keep the expected body out of the checkpoint, logs and later lookups.
+        previous = self._expected_dispatch
+        self._expected_dispatch = (len(marker) + 1, prompt)
+        try:
+            return self.find_turn(root, marker, timeout=timeout)
+        finally:
+            self._expected_dispatch = previous
+
+    def _check_history_turn(self, thread_id, turn, user, match):
+        super()._check_history_turn(thread_id, turn, user, match)
+        if self._expected_dispatch is None:
+            return
+        start, prompt = self._expected_dispatch
+        # The shared scanner already matched the marker (possibly alone).
+        # Compare in place, without copying large task or review bodies.
+        content = user["content"]
+        text = content[0]["text"]
+        if len(content) != 1 or len(text) != start + len(prompt) or not text.startswith(prompt, start):
+            reason = "Dispatched input differs from peer history"
+        elif turn.get("status") == "completed" and turn.get("error") is not None:
+            reason = "Completed dispatch has a historical error"
+        else:
+            return
+        raise PeerRPCError(reason, failed_turns={thread_id: reason})
+
+
 def _validate_delivery(batch, prompts):
     # An invalid "sent" container must never look like proof that no send began.
     for field in ('markers', 'sent', 'answers', 'failed'):
@@ -229,7 +262,11 @@ class Checkpoint:
                         blocked.append(root + ' prior turn has uncertain effects')
                     continue
                 try:
-                    turn = rpc.find_turn(root, markers[root][-1], timeout=remaining())
+                    marker = markers[root][-1]
+                    if isinstance(rpc, DispatchHistoryMixin):
+                        turn = rpc.find_dispatch_turn(root, marker, prompts[root], timeout=remaining())
+                    else:
+                        turn = rpc.find_turn(root, marker, timeout=remaining())
                 except PeerRPCError as exc:
                     if unbound_history_failure(exc, root, sent[root]):
                         blocked.append(root + ' historical failure has no matching turn ID')
@@ -251,6 +288,10 @@ class Checkpoint:
                     if status != 'failed' and (status != 'completed' or not isinstance(turn.get('output', ''), str)):
                         self._save()
                 if status == 'completed':
+                    if turn.get('error') is not None:
+                        failed[root] = 'Completed dispatch has a historical error'
+                        self._save()
+                        continue
                     output = turn.get('output', '')
                     if not isinstance(output, str):
                         raise PeerRPCError('Invalid persisted peer output for ' + root,

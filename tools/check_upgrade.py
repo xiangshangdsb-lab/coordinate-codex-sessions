@@ -24,13 +24,14 @@ PROGRESS_INTERVAL = 30
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.27", V1),
+    ("codex-team", "v1.6.28", V1),
     ("dsh-codex-task", "v2.2.33", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
 DESKTOP_FILES = {"scripts/desktop_member.py", "references/desktop-tools.md"}
 ARTIFACT_PATHS = "scripts/artifact_paths.py"
 DESKTOP_RECEIPTS = "scripts/desktop_receipts.py"
+DEVELOP_ROOTS = "scripts/develop_roots.py"
 NOTES = "\ufeff# 自定义说明  \r\n".encode()
 COMMON = {"auto", "board", "notify", "peer_interaction", "test_cleanup"}
 
@@ -325,8 +326,10 @@ def verify(home, payload, dsh, *, retained_sidebar=None, retained_desktop=None):
         check(block.count(b"<!-- BEGIN") == block.count(b"<!-- END") == 1, "duplicate routing")
         check(digest(block) == manifest["routing"], "wrong routing hash")
     if retained_desktop is not None:
-        markers = (DESKTOP_FILES | {ARTIFACT_PATHS, DESKTOP_RECEIPTS}).intersection(payload)
-        if markers == DESKTOP_FILES | {ARTIFACT_PATHS}:
+        markers = (DESKTOP_FILES | {ARTIFACT_PATHS, DESKTOP_RECEIPTS, DEVELOP_ROOTS}).intersection(payload)
+        if markers == DESKTOP_FILES | {ARTIFACT_PATHS, DESKTOP_RECEIPTS}:
+            allowed = {DEVELOP_ROOTS}
+        elif markers == DESKTOP_FILES | {ARTIFACT_PATHS}:
             allowed = {DESKTOP_RECEIPTS}
         elif markers == DESKTOP_FILES:
             allowed = {ARTIFACT_PATHS}
@@ -462,6 +465,8 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
                 desktop = {ARTIFACT_PATHS: payload[ARTIFACT_PATHS]}
             elif not dsh and previous == "v1.6.26":
                 desktop = {DESKTOP_RECEIPTS: payload[DESKTOP_RECEIPTS]}
+            elif not dsh and previous == "v1.6.28":
+                desktop = {DEVELOP_ROOTS: payload[DEVELOP_ROOTS]}
             verify(home, old_payload, dsh, retained_sidebar=retained, retained_desktop=desktop)
             if retained:
                 print("  v2.2.32 retained one byte-identical untracked Windows sidebar helper")

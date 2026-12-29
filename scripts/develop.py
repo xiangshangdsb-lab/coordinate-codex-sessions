@@ -2,6 +2,7 @@
 
 import argparse
 from collections import Counter
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,8 @@ from develop_files import as_text, decode, edited, encode, install_one, local_na
 from file_transaction import settle_reviewed
 from peer_files import bind_workspace
 from peer_interaction import pending_requests
-from peer_rpc import MissingPeerAnswers, PeerRPC, PeerRPCError
+from peer_rpc import MissingPeerAnswers, PeerRPCError
+from develop_roots import DevelopmentRPC as PeerRPC
 from review_context import BlockedAssignment, REVIEW_INSTRUCTIONS, ReviewBatch
 from worker_models import V1_PRESETS, options, reject_misplaced_profile
 
@@ -51,8 +53,8 @@ def parse_plan(data):
     reject_misplaced_profile(data, "plan")
     goal = nonempty(data.get("goal"), "goal")
     tasks = data.get("tasks")
-    if not isinstance(tasks, list) or not 2 <= len(tasks) <= 8:
-        raise ValueError("Assign 2–8 independent tasks per wave")
+    if not isinstance(tasks, list) or not 2 <= len(tasks) <= 10:
+        raise ValueError("Assign 2–10 independent tasks per wave")
     seen_ids, seen_files, parsed = set(), set(), []
     for task in tasks:
         if not isinstance(task, dict):
@@ -148,8 +150,13 @@ def draft(task, proposal, before):
     return changes
 
 
-PROMPT_VERSION = 5
+PROMPT_VERSION = 6
 MAX_AUTHOR_ATTEMPTS = 2
+
+
+def wave_version(plan):
+    # Small waves keep their established wire format and rollback support.
+    return PROMPT_VERSION if len(plan["tasks"]) >= 5 else 5
 
 
 def prompt_version(context):
@@ -157,7 +164,7 @@ def prompt_version(context):
     if "prompt_version" not in context:
         return 1
     version = context["prompt_version"]
-    if type(version) is not int or version not in (2, 3, 4, PROMPT_VERSION):
+    if type(version) is not int or version not in (2, 3, 4, 5, PROMPT_VERSION):
         raise ValueError("Unsupported dispatch prompt_version")
     return version
 
@@ -237,7 +244,74 @@ def previous_author_prompt(plan, task, before, feedback, scratch, *, version):
         + json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 
 
-def review_prompt(plan, task, proposal, adjacent, snapshot, scratch, *, version=PROMPT_VERSION):
+class IndexedReview(ReviewBatch):
+    """One digest for the ordered JSON lines, with page boundaries per assignment."""
+
+    def read(self, arguments):
+        if not isinstance(arguments, dict) or arguments.get("sha256") != self.index_sha256:
+            return super().read(arguments)
+        offset = arguments.get("offset")
+        if type(offset) is not int or offset not in self.pages:
+            raise ValueError("Unknown review index offset")
+        body, start, digest = self.pages[offset]
+        end = min(start + 16000, len(body))
+        return json.dumps({"sha256": self.index_sha256, "item_sha256": digest, "offset": offset,
+                           "text": body[start:end], "next_offset": offset + 16000 if end < len(body) else None},
+                          ensure_ascii=False)
+
+
+def review_batch(proposals, tasks, version):
+    """Prepare a single content-addressed copy of each independent review input."""
+    if version < 6 or len(tasks) < 5:
+        return ReviewBatch(proposals, tasks=tasks if version >= 5 else ())
+    batch = IndexedReview(proposals, tasks=tasks)
+    batch.pages, batch.bundles = {}, {}
+    index_hash = hashlib.sha256()
+    offset = 0
+
+    def encode(value):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    for task in tasks:
+        key = task["id"]
+        if key not in batch.scopes:
+            continue
+        proposal = proposals[key]
+        inline = batch.previews.get(key, proposal)
+        body = encode({"assignment": task, "proposal": proposal})
+        index = {k: task[k] for k in ("id", "title", "role", "files", "read_files") if k in task}
+        entry = {"offset": offset, "outcome": proposal["outcome"], "summary": proposal["summary"][:160]}
+        # Leave short neighbors alone. Account for the extra tool instructions below.
+        saved = len(encode([task, inline])) - len(encode([index, entry]))
+        if saved >= 96:
+            index_hash.update(body)
+            index_hash.update(b"\n")
+            text, digest = body.decode("utf-8"), sha(body)
+            for start in range(0, len(text), 16000):
+                batch.pages[offset + start] = (text, start, digest)
+            batch.bundles[key] = (index, entry, saved)
+            offset += len(text) + 1
+    batch.index_sha256 = index_hash.hexdigest()
+    return batch
+
+
+def review_for(batch, plan, task, snapshot, scratch, version):
+    label = task["id"]
+    adjacent = batch.neighbors(label, task.get("read_files", ()))
+    own = batch.scopes.get(label)
+    index_sha256 = None
+    if own and isinstance(batch, IndexedReview):
+        selected = {key: item for key, item in batch.bundles.items()
+                    if own.isdisjoint(batch.scopes[key])}
+        if sum(item[2] for item in selected.values()) >= 384:
+            plan = dict(plan, tasks=[selected[t["id"]][0] if t["id"] in selected else t for t in plan["tasks"]])
+            adjacent.update({key: entry for key, (_, entry, _) in selected.items()})
+            index_sha256 = batch.index_sha256
+    return review_prompt(plan, task, batch.proposals[label], adjacent, snapshot, scratch,
+                         version=version, index_sha256=index_sha256)
+
+
+def review_prompt(plan, task, proposal, adjacent, snapshot, scratch, *, version=PROMPT_VERSION, index_sha256=None):
     if version < 3:
         return legacy_review_prompt(plan, task, proposal, adjacent, snapshot, scratch, version=version)
     # Only project the prompt. Approval, recovery and writeback retain the full snapshot.
@@ -247,6 +321,10 @@ def review_prompt(plan, task, proposal, adjacent, snapshot, scratch, *, version=
         for key in ("baseline_sha256", "changed_sha256"):
             view[key] = {rel: digest for rel, digest in snapshot[key].items() if rel.casefold() in scope}
     paging = REVIEW_INSTRUCTIONS if any(row.get("truncated") for row in adjacent.values()) else ""
+    if index_sha256:
+        paging += ("For relevant or uncertain neighbors with offset, use review_read with sha256=index_sha256 "
+                   "and that offset, then next_offset until null for the full assignment and proposal. "
+                   "Reject if evidence is missing. ")
     team = brief(plan, task, review=True, compact=version >= 4)
     if version >= 4:
         specific = ("Compare edits to originals. " if proposal["outcome"] == "edit"
@@ -272,6 +350,8 @@ def review_prompt(plan, task, proposal, adjacent, snapshot, scratch, *, version=
             "static vs executed checks, actual assistant roles and observed handles, confirmed links only and gaps.\n")
     payload = {"team_plan": team, "review_assignment": task, "proposal": proposal, "neighbors": adjacent,
                "snapshot": view, "scratch_directory": str(scratch)}
+    if index_sha256:
+        payload["index_sha256"] = index_sha256
     return instruction + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -404,10 +484,11 @@ def validate_dispatch(directory, root, context, progress):
 
 def collaborate(rpc, plan, before, directory, deadline, result, *, project, context=None, resume=False):
     if context is not None and not resume:
-        context = {"prompt_version": PROMPT_VERSION, **context}
-    version = prompt_version(context) if context is not None else PROMPT_VERSION
+        context = {"prompt_version": wave_version(plan), **context}
+    version = prompt_version(context) if context is not None else wave_version(plan)
     rpc.review_enabled = True
     tasks = plan["tasks"]
+    rpc.require_root_evidence = len(tasks) > 8
     ids = [task["id"] for task in tasks]
     roots = {}
     scratch = {}
@@ -429,6 +510,9 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
         if tid in roots.values():
             raise ValueError("Codex returned duplicate worker roots")
         roots[task["id"]] = tid
+        evidence = getattr(rpc, "root_evidence", None)
+        if isinstance(evidence, dict) and tid in evidence:
+            result.setdefault("root_evidence", {})[task["id"]] = evidence[tid]
         worker = {"task": task["id"], "role": task.get("role", "edit"), "thread_id": tid, "title": title}
         if tid in getattr(rpc, "profiles", {}):
             worker["profile"] = rpc.profiles[tid]
@@ -512,7 +596,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
         # Review the entire new candidate set, including unchanged proposals.
         updated = {rel: data for label in ids for rel, data in changes[label].items()}
         snapshot = snapshot_fingerprints(baseline, {rel: sha(data) for rel, data in updated.items()})
-        batch = ReviewBatch(proposals, tasks=tasks if version >= 5 else ())
+        batch = review_batch(proposals, tasks, version)
         if version >= 3:
             # Compare the full proposals, including evidence. Different edit context
             # or an updated explanation can justify a review of the same file bytes.
@@ -521,9 +605,8 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                 raise ValueError("Unchanged rejected proposals: " + json.dumps(
                     {label: feedback[label] for label in pending}, ensure_ascii=False))
             reviewed_proposals.add(combination)
-        prompts = {label: review_prompt(plan, by_id[label], proposals[label],
-                                        batch.neighbors(label, by_id[label].get("read_files", ())), snapshot,
-                                        scratch[ids[(i + 1) % len(ids)]], version=version)
+        prompts = {label: review_for(batch, plan, by_id[label], snapshot,
+                                     scratch[ids[(i + 1) % len(ids)]], version)
                    for i, label in enumerate(ids)}
         evidence, verified = {}, {}
         pending_reviews = ids
@@ -676,7 +759,7 @@ def run(args, root, directory, result):
                    "workspace_identity": workspace.root, "bindings": bindings,
                    "baseline": {rel: sha(data) for rel, data in before.items()}}
         if not args.resume:
-            context["prompt_version"] = PROMPT_VERSION
+            context["prompt_version"] = wave_version(plan)
         elif "prompt_version" in saved:
             context["prompt_version"] = prompt_version(saved)
         context = json.loads(json.dumps(context))
@@ -690,6 +773,7 @@ def run(args, root, directory, result):
                      team_members=True, workspace=workspace, inherit_permissions=True, register_v1_roots=True,
                      interaction_dir=directory / "interactions") as rpc:
             try:
+                rpc.prepare_wave(plan["tasks"])
                 updated = collaborate(rpc, plan, before, directory, deadline, result, project=root.name or root.anchor,
                                       context=context, resume=args.resume)
             finally:

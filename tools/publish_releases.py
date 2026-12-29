@@ -14,11 +14,11 @@ REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Validate both archives, but publish only the selected tags. The last is latest.
 PUBLISH_TAGS = (V1,)
 RELEASES = [
-    (V1, "多回合核验与派工恢复",
-     "查询桌面助手进度时，每位助手的多回合日志只扫描一次，仍逐回合核验权限和消息。"
-     "派工进度文件复用校验时的编码，兼容旧记录。修复原生幻灯片重连后账号变化、"
-     "工具内部报错和 Stitch 列表错位可能误报成功的问题。"
-     "本版性能数据来自离线回放。DSH-Codex Task v2.2.34 保持不变。"),
+    (V1, "十项独立派工与按需复核",
+     "开发计划上限提高到 10 项。派工前检查整批模型和强度，核对独立根身份。"
+     "大批次对照协调者授权与实际回合配置。复核时按需读取无直接依赖的任务全文，恢复时逐字核对已发指令。"
+     "本轮宿主未能初始化，已验证协议与提示体积，未取得真实十根并发、耗时或 token 数据。"
+     "DSH-Codex Task v2.2.34 保持不变。"),
     (V2, "DSH 桌面单目标派工与首轮工具就绪",
      "首轮等待宿主明确报告正在启动的 MCP，保留现有模型、审批和独立复核。"
      "派工前检查项目指令文件，避免把 AGENTS.md 或 CLAUDE.md 当作变更或复核输入。"
@@ -49,7 +49,7 @@ def packages():
         base = f"https://github.com/{REPO}"
         other = ("DSH-Codex Task", V2) if v1 else ("Codex Team", V1)
         restart = "新开 Codex 聊天" if v1 else "空闲时重新打开 DSH，进入新的项目聊天"
-        section = "多回合核验与派工恢复" if v1 else "多层工具与桌面验收"
+        section = "十项独立派工与按需复核" if v1 else "多层工具与桌面验收"
         notes = (f"[下载 {path.name}]({base}/releases/download/{tag}/{path.name}) · "
                  f"[另一版 {other[0]} {other[1]}]({base}/releases/tag/{other[1]})\n\n"
                  f"{summary}\n\n"
