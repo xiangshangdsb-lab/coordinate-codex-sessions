@@ -10,7 +10,7 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.40](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.40/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| Codex | [Codex Team v1.6.41](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.41/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
 | DeepSeek Harness | [DSH-Codex Task v2.2.34](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.34/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
@@ -29,18 +29,18 @@
 
 ## 本次更新
 
-**Codex Team v1.6.40 让调研与独立复核同时推进。** 例如 A 和 B 已交付，B 还有一项只能自己做的调查。现在 C 可以复核 A，A 复核 B，B 同时开始下一项。每份成果仍由另一名组员判断，缺少证据的结论会保留为待核实。
+**Codex Team v1.6.41 降低了 Windows 上多人同时启动的内存峰值。** 当远程插件目录缓存很大时，协调器根据文件大小和系统余量错开初始化。它继续处理已启动成员的工具请求、审批和回执。人数、模型、思考强度和工具权限沿用原设置。
 
-| 场景 | 本轮验收 |
-| --- | --- |
-| 指定任务和自由任务混排 | 三人各领一项，连同互审，离线用例由四批减为两批。 |
-| 调研和复核并行 | 从候选 ZIP 启动三名独立组员，两个复核回合与一个调查回合重叠 18.688 秒。冷恢复零新增派工。 |
-| 九人开发中断 | 在 v1.6.39 收到九份提案和四份复核后主动中断。新进程只补发五份复核，九个模块均写回。 |
-| 长依赖链 | 1,024 条逆序路线的本地计划整理中位数由 3,337 毫秒降至 7.9 毫秒。仅计计划整理。 |
+| 同一份九人开发计划 | v1.6.40 | v1.6.41 |
+| --- | ---: | ---: |
+| 进程树私有提交内存峰值 | 已观测 8,343.6 MiB | 2,802.5 MiB |
+| 工作集之和的采样峰值 | 3,228.4 MiB | 2,893.9 MiB |
+| 进入首批作者派工 | 9.14 秒 | 14.94 秒 |
+| 交付结果 | 内存耗尽，采样止于 33.56 秒 | 176.14 秒，9 项均通过独立复核 |
 
-受管 V1 的 `workspace_list({})` 默认列出项目根目录。读取文件仍需指定合法路径。原有模型选择、权限核验和独立复核保持不变。DSH-Codex Task 仍为 v2.2.34。
+新版九个作者回合共同运行 13.01 秒。收到前四份复核后主动中断，恢复只发出其余五份。旧版没有完整交付耗时，无法计算九人提速比例。以上是单机实测，其他设备和项目会有差异。
 
-[实测记录与复现](references/research-dispatch.md) · [更新记录和校验值](CHANGELOG.md#调研与互审并行) · [调研分工](references/automatic.md#指定任务和自由任务一起派发)
+[测量方法、工具就绪和限制](references/startup-memory.md) · [启动与恢复规则](references/development.md#启动内存压力) · [更新记录和校验值](CHANGELOG.md#大团队启动内存) · [上版调研并行](references/research-dispatch.md)
 
 ## 组织较大的团队
 
@@ -76,4 +76,4 @@ V1 支持按需增加独立组员和路线。九个开发根起，使用[任务�
 
 ## 版本验证
 
-[验收与实测范围](references/research-dispatch.md) · [查看自动测试](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/actions/workflows/verify.yml) · [本地复验与历史桌面实测](references/verification.md) · [测试会话清理](references/test-cleanup.md)
+[验收与实测范围](references/startup-memory.md) · [查看自动测试](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/actions/workflows/verify.yml) · [本地复验与历史桌面实测](references/verification.md) · [测试会话清理](references/test-cleanup.md)
