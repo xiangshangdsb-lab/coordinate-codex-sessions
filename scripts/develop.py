@@ -20,7 +20,7 @@ from peer_files import bind_workspace, windows_reserved
 from peer_interaction import pending_requests
 import host_probe
 from peer_rpc import MissingPeerAnswers, PeerRPCError
-from develop_roots import DevelopmentRPC as PeerRPC
+from develop_roots import DevelopmentRPC as PeerRPC, workload_size
 from review_context import BlockedAssignment, REVIEW_INSTRUCTIONS, ReviewBatch
 from worker_models import V1_PRESETS, options, reject_misplaced_profile
 
@@ -113,7 +113,7 @@ def validate_graph(tasks):
     author_batches(tasks)
 
 
-def parse_plan(data):
+def parse_plan(data, *, restoring=False):
     if not isinstance(data, dict):
         raise ValueError("Expected a plan JSON object")
     reject_misplaced_profile(data, "plan")
@@ -126,6 +126,9 @@ def parse_plan(data):
     for task in tasks:
         if not isinstance(task, dict):
             raise ValueError("Each task must be a JSON object")
+        if (not restoring and isinstance(task.get("parts"), list)
+                and any(isinstance(part, dict) and "files" in part and "id" in part for part in task["parts"])):
+            raise PlanIssue("frozen_parts", "Use --resume for grouped parts or supply the original draft")
         label = identifier(task.get("id"), "task id")
         if os.name == "nt" and windows_reserved(label):
             raise PlanIssue("reserved_task_id", "Task ID cannot name a Windows scratch directory")
@@ -172,6 +175,127 @@ def parse_plan(data):
         raise ValueError("An edit wave needs an implementation owner; use research for a read-only goal")
     return {"goal": goal, "tasks": parsed, "profile": options(data.get("profile", {}), presets=V1_PRESETS),
             **outcomes(data, "plan", graph)}
+
+
+def pair_key(task, producers):
+    """Match only interchangeable setup, never infer equivalence from similar prose."""
+    if (task["id"] in producers or task.get("role") == "check" or len(task["files"]) != 1
+            or not task.get("read_files") or not task.get("acceptance")):
+        return None
+    return (task["goal"], task.get("profile"), task["files"][0].rpartition("/")[0],
+            task["read_files"], task["depends_on"])
+
+
+PART_FIELDS = ("id", "files", "title", "deliverables", "acceptance")
+
+
+def paired_task(left, right):
+    common = {k: v for k, v in left.items() if k not in PART_FIELDS}
+    parts = [{k: row[k] for k in PART_FIELDS if k in row} for row in (left, right)]
+    return dict(common, id=left["id"], files=left["files"] + right["files"], parts=parts)
+
+
+def plan_draft(raw, plan=None):
+    """Pair terminal edits in source order before assigning any real owners."""
+    if plan is None:
+        plan = parse_plan(raw)
+    tasks = plan["tasks"]
+    if raw.keys() - plan.keys():
+        raise PlanIssue("unknown_fields", "Unexpected planning fields")
+    producers = {p for t in tasks for p in t.get("depends_on", ())}
+    keys = {}
+    for src, task in zip(raw["tasks"], tasks):
+        if "depends_on" not in task:
+            raise PlanIssue("explicit_graph_required", "Declare depends_on on every draft task")
+        if src.keys() - task.keys() - {"role", "keep_separate"}:
+            raise PlanIssue("unknown_fields", "Unexpected draft task fields", task=task["id"])
+        separate = src.get("keep_separate", False)
+        if not isinstance(separate, bool):
+            raise PlanIssue("invalid_keep_separate", "keep_separate must be boolean", task=task["id"])
+        if not separate:
+            keys[task["id"]] = pair_key(task, producers)
+
+    # Preserve simultaneous alternatives and the existing five-root review index.
+    slots = len(tasks) - (5 if len(tasks) >= 5 else 2)
+    owners = {t["id"]: t for t in tasks}
+    candidates = []
+    for batch in author_batches(tasks):
+        if len(batch) <= 2:
+            continue
+        pending = []
+        for key in batch:
+            if keys.get(key) is None:
+                continue
+            left = next((k for k in pending if keys[k] == keys[key]), None)
+            if left is None:
+                pending.append(key)
+            else:
+                pending.remove(left)
+                candidates.append((left, key))
+    if not candidates or not slots:
+        return plan
+    if len(candidates) > slots:
+        # Rank only contested slots. UTF-8 goal bytes are not a token estimate.
+        candidates.sort(key=lambda pair: len(owners[pair[0]]["goal"].encode("utf-8")), reverse=True)
+    for left, right in candidates[:slots]:
+        owners[left] = paired_task(owners[left], owners.pop(right))
+    grouped = list(owners.values())
+    validate_graph(grouped)
+    return dict(plan, tasks=grouped)
+
+
+def restore_plan(stored):
+    """Validate frozen pairs and the original graph without making new planning decisions."""
+    plan = parse_plan(stored, restoring=True)
+    tasks = plan["tasks"]
+    producers = {p for t in tasks for p in t.get("depends_on", ())}
+    expanded = []
+    for row, task in zip(stored["tasks"], tasks):
+        if "parts" not in row:
+            expanded.append(task)
+            continue
+        parts = row["parts"]
+        if (not isinstance(parts, list) or len(parts) != 2 or "depends_on" not in task
+                or any(not isinstance(p, dict) or p.keys() - set(PART_FIELDS)
+                       or not {"id", "files", "acceptance"} <= p.keys() for p in parts)):
+            raise ValueError("Invalid frozen task parts")
+        common = {k: v for k, v in task.items() if k not in PART_FIELDS}
+        expanded.extend(dict(common, **part) for part in parts)
+        task["parts"] = parts
+    if len(expanded) != len(tasks):
+        checked = parse_plan(dict(plan, tasks=expanded))["tasks"]
+        by_id = {t["id"]: t for t in checked}
+        for index, task in enumerate(tasks):
+            if "parts" in task:
+                left, right = [by_id[p["id"]] for p in task["parts"]]
+                key = pair_key(left, producers)
+                pair = paired_task(left, right)
+                if key is None or key != pair_key(right, producers) or pair != task:
+                    raise ValueError("Invalid frozen pair contract")
+                # Prompt signatures bind insertion order as well as values.
+                tasks[index] = pair
+    return plan
+
+
+def planning_report(plan):
+    tasks = plan["tasks"]
+    ids = [task["id"] for task in tasks]
+    groups = {t["id"]: [p["id"] for p in t["parts"]] for t in tasks if "parts" in t}
+    return dict(groups=groups, author_batches=author_batches(tasks), reviewers=reviewer_tasks(ids),
+                roots=len(tasks), turns=2 * len(tasks))
+
+
+def part_evidence(task, text):
+    lines = text.strip().splitlines()
+    evidence = {}
+    for part, line in zip(task["parts"], lines):
+        key = part["id"]
+        prefix = f"[{key}] "
+        if line.startswith(prefix) and line[len(prefix):].strip():
+            evidence[key] = line[len(prefix):].strip()
+    if len(lines) != len(task["parts"]) or len(evidence) != len(lines):
+        raise ValueError("Missing per-part evidence. Use one '[id] evidence' line per part in order.")
+    return evidence
 
 
 def scan_inputs(workspace, directory, plan, visit):
@@ -221,6 +345,8 @@ def draft(task, proposal, before):
         if edits:
             raise ValueError("Blocked work must return an empty edit list")
         raise BlockedAssignment(proposal["summary"])
+    if "parts" in task:
+        part_evidence(task, proposal["summary"])
     if len(edits) > 256 or (outcome == "satisfied" and edits):
         raise ValueError("Invalid number of edits")
     grouped = {}
@@ -310,6 +436,10 @@ def author_prompt(plan, task, before, feedback, scratch, *, version=PROMPT_VERSI
         instruction = ("Inspect source, tests and read_files. Flag missing dependencies. Preserve user edits. "
                        "Propose ordered replacements only in assigned files. Match before exactly once "
                        "or use an empty string for new/empty files. If satisfied, cite evidence and return edits=[]. ")
+    if "parts" in task:
+        instruction += ("Share setup for both parts. Apply the common goal to each part's own files and criteria. "
+                        "For edit or satisfied, summary must contain exactly one '[id] evidence' line per part "
+                        "in listed order. Explain any unchanged file. ")
     if not checking or graph:
         payload["baseline_sha256"] = {
             rel: baseline[rel] if baseline is not None else sha(before[rel])
@@ -449,6 +579,9 @@ def review_prompt(plan, task, proposal, adjacent, snapshot, scratch, *, version=
     if version >= 4:
         specific = ("Compare edits to originals. " if proposal["outcome"] == "edit"
                     else "Require project evidence for no edits. ")
+        if "parts" in task:
+            specific += ("Check each part's files and criteria separately. Approve only if both pass. "
+                         "Give exactly one '[id] evidence' line per part in listed order in reason. ")
         if task.get("role") == "check":
             specific += "Verify the test oracle. "
         instruction = (
@@ -582,7 +715,7 @@ def validate_dispatch(directory, root, context, progress):
     if "review_sha256" in progress or progress.get("status") != "working":
         raise ValueError("No reviewed transaction to recover. Cannot replay reviewed progress without its journal")
     stored = load(directory / "plan.json")
-    plan = parse_plan(stored)
+    plan = restore_plan(stored)
     check_graph_version(plan, version)
     if (plan != context["plan"] or stored != plan
             or progress.get("goal") != plan["goal"] or progress.get("run_dir") != str(directory)
@@ -596,7 +729,9 @@ def validate_dispatch(directory, root, context, progress):
     if len(set(roots)) != len(tasks):
         raise ValueError("Expected distinct worker roots")
     for i, (task, row) in enumerate(zip(tasks, workers)):
-        if (row.get("task") != task["id"] or row.get("role") != task.get("role", "edit")
+        members = [part["id"] for part in task["parts"]] if "parts" in task else None
+        if (row.get("parts") != members or row.get("task") != task["id"]
+                or row.get("role") != task.get("role", "edit")
                 or row.get("title") != worker_title(root.name or root.anchor, task)
                 or row.get("reviewer_thread_id") != roots[(i + 1) % len(roots)]):
             raise ValueError("Dispatch task or reviewer assignment changed")
@@ -611,7 +746,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
     graph = version == GRAPH_VERSION
     rpc.review_enabled = True
     tasks = plan["tasks"]
-    rpc.require_root_evidence = len(tasks) > 8
+    rpc.require_root_evidence = workload_size(tasks) > 8
     ids = [task["id"] for task in tasks]
     review_by = reviewer_tasks(ids)
     roots = {}
@@ -651,6 +786,8 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
             if not resume:
                 result["root_evidence"] = observed
         worker = {"task": task["id"], "role": task.get("role", "edit"), "thread_id": tid, "title": title}
+        if "parts" in task:
+            worker["parts"] = [part["id"] for part in task["parts"]]
         if tid in getattr(rpc, "profiles", {}):
             worker["profile"] = rpc.profiles[tid]
         permissions = getattr(rpc, "permissions", {})
@@ -801,6 +938,9 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                     if not isinstance(verdict.get("approved"), bool):
                         raise ValueError("Review approval must be a JSON boolean")
                     reason = nonempty(verdict.get("reason"), "review reason")
+                    # One explicit veto is enough. Never retry it as a formatting error.
+                    if verdict["approved"] and "parts" in by_id[label]:
+                        part_evidence(by_id[label], reason)
                 except (ValueError, TypeError, RecursionError) as exc:
                     malformed[label] = str(exc)
                     continue
@@ -809,6 +949,8 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                 evidence[label] = {"summary": answer["summary"], "outcome": answer["outcome"],
                                    "review": reason, "round": round_number, "approved": verdict["approved"],
                                    "candidate_sha256": snapshot["candidate_sha256"]}
+                if "parts" in by_id[label]:
+                    evidence[label]["parts"] = [p["id"] for p in by_id[label]["parts"]]
             # Persist before asking any other reviewer to correct a missing answer.
             evidence = {label: evidence[label] for label in ids if label in evidence}
             result["evidence"] = evidence
@@ -929,7 +1071,7 @@ def plan_profile(plan, args):
     return options(profile, presets=V1_PRESETS)
 
 
-def plan_report(raw, plan, root):
+def plan_report(raw, plan, root, *, automatic=False):
     tasks = plan["tasks"]
     ids = [task["id"] for task in tasks]
     warnings = []
@@ -941,7 +1083,8 @@ def plan_report(raw, plan, root):
     unknown("plan", raw.keys() - plan.keys())
     for i, task in enumerate(tasks):
         # An explicit edit role is normalized away by parse_plan.
-        unknown(f"tasks[{i}]", raw["tasks"][i].keys() - task.keys() - {"role"})
+        if not automatic:
+            unknown(f"tasks[{i}]", raw["tasks"][i].keys() - task.keys() - {"role"})
         if windows_reserved(task["id"]):
             warnings.append(dict(code="reserved_task_id", scope=f"tasks[{i}]"))
 
@@ -992,7 +1135,9 @@ def check_plan(args):
         plan = parse_plan(raw)
         plan_profile(plan, args)
         reason = "workspace_input"
-        report.update(plan_report(raw, plan, root))
+        if args.auto_plan:
+            report["planning"] = planning_report(plan_draft(raw, plan))
+        report.update(plan_report(raw, plan, root, automatic=args.auto_plan))
     except PlanIssue as exc:
         report.update(status="invalid", reason=exc.code, **exc.public_ids)
     except (ValueError, OSError, KeyError, TypeError, RuntimeError):
@@ -1017,7 +1162,10 @@ def run(args, root, directory, result):
             plan = validate_dispatch(directory, root, saved, progress)
             result.update(progress)
         else:
-            plan = parse_plan(read_plan(args.plan))
+            automatic = getattr(args, "auto_plan", False)
+            raw = read_plan(args.plan, strict=automatic)
+            plan = plan_draft(raw) if automatic else parse_plan(raw)
+            del raw
         if not args.resume:
             write_json(directory / "plan.json", plan)
         result["root_setup"] = dict(operation="resume" if args.resume else "start", phase="preflight",
@@ -1126,6 +1274,9 @@ def compact_status(receipt):
     summary = {key: receipt[key] for key in keys if key in receipt}
     if "workers" in receipt:
         summary["tasks"] = [worker["task"] for worker in receipt["workers"]]
+        groups = {w["task"]: w["parts"] for w in receipt["workers"] if "parts" in w}
+        if groups:
+            summary["groups"] = groups
     if "changed_files" in receipt:
         summary["changed_count"] = len(receipt["changed_files"])
     for field in ("evidence", "native_agents"):
@@ -1222,6 +1373,8 @@ def main(argv=None):
     action.add_argument("--resume", action="store_true", help="Resume a checkpointed collaboration or recover a reviewed transaction")
     action.add_argument("--status", action="store_true", help="Read the latest receipt without starting or resuming work")
     action.add_argument("--refresh-agents", action="store_true", help="Recheck pending native agents without dispatch")
+    parser.add_argument("--auto-plan", action="store_true",
+                        help="Pair compatible terminal draft edits with --check-plan or a new --plan")
     parser.add_argument("--compact", action="store_true", help="Summarize --status and keep pending requests intact")
     parser.add_argument("--wait", type=int, help="With --status, wait up to 0–300 seconds for input or completion")
     parser.add_argument("--codex", default="codex")
@@ -1234,6 +1387,8 @@ def main(argv=None):
         return check_plan(args)
     result = {"status": "failed"}
     try:
+        if args.auto_plan and not args.plan:
+            raise ValueError("--auto-plan requires --check-plan or a new --plan")
         if args.compact and not args.status:
             raise ValueError("--compact requires --status")
         if args.wait is not None and (not args.status or not 0 <= args.wait <= 300):
