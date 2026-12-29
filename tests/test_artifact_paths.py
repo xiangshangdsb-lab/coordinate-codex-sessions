@@ -149,6 +149,74 @@ class ArtifactPathsTests(unittest.TestCase):
         if os.name == 'nt':
             self.unchanged('clear', shadow, packaged, repair=True)
 
+    def export_pair(self, label, *, shadow_exists=False, leaf='presentation-export-slide-1.png'):
+        shadow, packaged = self.pair(label)
+        if not shadow_exists:
+            (shadow / 'store').rmdir()
+            shadow.rmdir()
+        published = packaged / 'exports' / ('a' * 64) / leaf
+        latest = packaged / 'exports' / 'latest' / ('b' * 64) / leaf
+        for path in (published, latest):
+            path.parent.mkdir(parents=True)
+        published.write_bytes(b'synthetic preview')
+        os.link(published, latest)
+        return shadow, packaged, published, latest
+
+    def test_clear_accepts_both_names_of_a_published_slide(self):
+        shadow, packaged, published, latest = self.export_pair('normal')
+        self.assertTrue(published.samefile(latest))
+        self.assertEqual(published.stat().st_nlink, 2)
+        self.unchanged('clear', shadow, packaged)
+        if os.name == 'nt':
+            self.unchanged('clear', shadow, packaged, repair=True)
+
+    def test_real_shadow_cannot_be_repaired_with_a_published_preview(self):
+        shadow, packaged, _, _ = self.export_pair('busy', shadow_exists=True)
+        self.blocked(shadow, packaged)
+        self.assertFalse(shadow.with_name(BACKUP).exists())
+
+    def test_unrecognized_or_unaccounted_hardlinks_block_diagnosis(self):
+        for case in ('external', 'store', 'third', 'two-publications', 'two-latest',
+                     'different-name', 'short-id', 'not-preview', 'extra-level'):
+            with self.subTest(case=case):
+                filename = 'unrelated.json' if case == 'not-preview' else 'presentation-export-slide-2.png'
+                shadow, packaged, pub, latest = self.export_pair(case, leaf=filename)
+                if case == 'third':
+                    os.link(latest, self.base / 'third-link')
+                elif case != 'not-preview':
+                    exports = packaged / 'exports'
+                    target = {
+                        'external': self.base / 'outside.png',
+                        'store': packaged / 'store' / filename,
+                        'two-publications': exports / ('c' * 64) / filename,
+                        'two-latest': exports / 'latest' / ('c' * 64) / filename,
+                        'different-name': latest.with_name('presentation-export-slide-3.png'),
+                        'short-id': exports / 'latest' / 'abc' / filename,
+                        'extra-level': latest.parent / 'other' / filename,
+                    }[case]
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    (pub if case == 'two-latest' else latest).rename(target)
+                self.blocked(shadow, packaged)
+
+    def test_replacing_latest_between_read_only_snapshots_still_blocks(self):
+        import artifact_paths
+        shadow, packaged, pub, latest = self.export_pair('swap')
+        original = artifact_paths._entries
+        calls = []
+
+        def inspect_then_move(*args, **kwargs):
+            records = original(*args, **kwargs)
+            if not calls:
+                calls.append(True)
+                latest.rename(self.base / 'moved.png')
+            return records
+
+        with patch.object(artifact_paths, '_entries', side_effect=inspect_then_move):
+            self.check('blocked', shadow, packaged)
+        self.assertTrue(calls)
+        self.assertTrue(pub.samefile(self.base / 'moved.png'))
+        self.assertFalse(shadow.exists())
+
     def test_empty_missing_and_wrong_type(self):
         for part in ('shadow', 'shadow-store', 'packaged', 'store', 'exports'):
             for replacement in ('missing', 'file'):

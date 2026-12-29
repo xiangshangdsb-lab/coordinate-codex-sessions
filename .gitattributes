@@ -1,0 +1,12 @@
+# Both release ZIPs preserve the exact bytes of their inputs. Keep the
+# checked-in LF and legacy CRLF files intact on autocrlf checkouts.
+/SKILL.md -text
+/agents/*.yaml -text
+/references/*.md -text
+/references/*.yml -text
+/scripts/*.py -text
+/scripts/*.ps1 -text
+/integrations/dsh/*.cjs -text
+/tests/*.py -text
+/tests/*.cjs -text
+/dist/**/*.zip binary

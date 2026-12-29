@@ -101,6 +101,8 @@ python -X utf8 $entry --workspace . --run-dir $run --status --turn-id $turnId
 
 先在技能目录用非打包的 Python 运行 `python -X utf8 scripts/artifact_paths.py`。默认只读，`clear` 表示未见遮蔽目录，`shadow` 表示发现符合条件的空目录。`blocked` 时停下查看 `reason`，`unsupported` 表示平台不支持。
 
+没有遮蔽目录时，若渲染生成的幻灯片预览 `.png` 仅在 `exports` 的发布目录和 `exports/latest` 下各有一个同名硬链接，且确认两者指向同一文件，这对链接不会阻止只读诊断。链接位于外部、缺失、多出或无法配对时，诊断仍会返回 `blocked`。若遮蔽目录确实存在，修复前仍须确认 `exports` 为空。
+
 仅在已获修复授权、宿主空闲且查到 `shadow` 时运行 `python -X utf8 scripts/artifact_paths.py --repair-empty-shadow`。遮蔽目录须仅含空 `store`，同级备份不存在，包内目录仅含非空 `store` 和空 `exports`，路径和内容须通过安全复查。`repaired` 表示已将遮蔽目录改名为同级 `artifact-sessions.codex-team-backup` 并复核。若返回 `blocked` 且原因为 `verify_backup`，改名已发生，保留现场核对备份，勿自动恢复。
 
 `host_checked` 始终为 `false`。目录修复不保证卡死的服务恢复。不要杀进程，等空闲时正常完整退出并重开应用，重连后实测 `configure_outputs`。
