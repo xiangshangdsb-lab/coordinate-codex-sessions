@@ -10,7 +10,7 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.28](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.28/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| Codex | [Codex Team v1.6.29](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.29/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
 | DeepSeek Harness | [DSH-Codex Task v2.2.34](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.34/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
@@ -25,21 +25,21 @@
 - **只想调查**，说“比较这几个方案，给出依据，先别改代码”。
 - **中途断了**，回到原聊天说“检查上次进度，接着做”。如果原任务还在运行，先等它完成。
 
-多会话会消耗额外额度。工作能拆开时，每批安排 2–8 位组员，各自起草，由另一人复核。主聊天负责在项目里跑测试。**文件已写入不代表测试已通过。** 要关闭 Codex 自动分工，可运行 `python -X utf8 scripts/install_codex.py --remove-routing`。
+多会话会消耗额外额度。工作能拆开时，Codex 版每批可安排 2–10 个独立根会话，各自起草，由另一个根复核。主聊天负责在项目里跑测试。**文件已写入不代表测试已通过。** 要关闭 Codex 自动分工，可运行 `python -X utf8 scripts/install_codex.py --remove-routing`。
 
 ## 本次更新
 
-**Codex Team v1.6.28 加快了多轮任务的进度查询。** 用原来的方式询问进度即可。
+**Codex Team v1.6.29 支持一批分配十项独立开发任务。** 子主会话分别在自己的上下文中工作，每项都有独立复核人。
 
-> 看看刚才的团队任务到了哪一步，哪些人已经回复了？先别重复派工。
+> 子主会话。给十个独立的导出模块分别补边界测试。先用两个模块确认所需工具和权限都可用，再处理其余模块。每人只改自己的测试文件，互审后由主聊天跑全套测试。
 
-- **查看进度** 同一个桌面助手收到多轮追加任务时，每次查询只读一遍它的日志。约 2 MiB 的离线样本中，四回合带消息核验从 83 毫秒降至 29 毫秒。单回合耗时基本持平。
-- **断点恢复** 派工记录只编码一次，仍在每次保存时同步写入。中途升级可继续读取旧记录。遇到重复的交互编号会停止核验，避免把消息当成追加任务。
-- **在线幻灯片与 Stitch** 原生幻灯片重连后仍要确认同一文档和账号。内部报错或 Stitch 返回了错误类型的列表时，状态显示未核验。具体任务仍需主聊天核对最终内容。
+- **派工前** 先检查整批模型和思考强度。9–10 项还需核实协调者当轮授权、工作区与根身份。工具需要逐根确认，不能靠提升权限补齐。
+- **复核时** 保留共同要求、主审任务和相关证据。无直接依赖的任务可只显示摘要，需要时按索引读取完整要求与提案。
+- **恢复时** 发送确认丢失会触发历史核对。派工正文变化、回合错误或状态不明时，保留证据并停止自动补发。
 
-上述耗时只覆盖本地核验。两版沿用现有模型策略。DSH-Codex Task 保持 v2.2.34，发布包不变。
+十项是计划上限。宿主决定能同时运行多少个根。本版已验证派工协议与传输体积，当前测试环境无法启动真实多根对照。DSH-Codex Task 仍为 v2.2.34，安装包不变。
 
-[桌面专员用法](references/desktop-tools.md) · [本版验收](references/verification.md#本版验收) · [版本与校验值](CHANGELOG.md#多回合核验与派工恢复) · [组员提醒](references/development.md#组员完成提醒) · [用量记录](references/development.md#可选用量统计)
+[桌面专员用法](references/desktop-tools.md) · [本版验收](references/verification.md#本版验收) · [版本与校验值](CHANGELOG.md#十项独立派工与按需复核) · [组员提醒](references/development.md#组员完成提醒) · [用量记录](references/development.md#可选用量统计)
 
 ### 大任务板和旧版回退
 
