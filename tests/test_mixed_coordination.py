@@ -40,3 +40,29 @@ class MixedCoordination(unittest.TestCase):
             self.assertEqual(batch["verified"], turns)
             self.assertEqual(batch["candidate"], serial["candidate"])
             self.assertEqual(batch["wire_bytes"], serial["wire_bytes"])
+
+    def test_appended_wave_survives_partial_delivery_and_rejects_changed_import(self):
+        from unittest.mock import patch
+        baseline = lab.exercise("extend", "batch")
+        restored = lab.exercise("extend_resume", "batch")
+        self.assertEqual(restored["candidate"], baseline["candidate"])
+        self.assertEqual(restored["wave_turns"], [16, 4])
+        self.assertEqual(restored["restarts"], 1)
+        self.assertEqual(restored["wire_bytes"], baseline["wire_bytes"])
+        self.assertEqual(len(restored["wave_ms"]), 2)
+        original = lab.dev.run
+        def change(args, root, folder, result):
+            if args.resume:
+                (root / "t7").write_bytes(b"changed dependency")
+            return original(args, root, folder, result)
+        with patch.object(lab.dev, "run", change), self.assertRaisesRegex(ValueError, "baseline"):
+            lab.exercise("extend_resume", "batch")
+
+    def test_two_task_tail_uses_only_previously_committed_dependencies(self):
+        previous = lab.exercise("extend", "batch")
+        tail = lab.exercise("tail", "batch")
+        self.assertEqual(tail["candidate"], previous["candidate"])
+        self.assertEqual(tail["wave_turns"], [4])
+        self.assertEqual(tail["outputs"], 2)
+        self.assertEqual(tail["edges"], 3)
+        self.assertLess(tail["wire_bytes"], previous["wire_bytes"] // 3)

@@ -13,7 +13,7 @@ from uuid import uuid4
 from auto import decode_input_json, identifier, load, nonempty, run_lock, save_peer_evidence, write_json
 from auto_run import decode_peer_json, diagnostic_text
 import develop_files as files
-from develop_checkpoint import Checkpoint, dispatch_status, load_context
+from develop_checkpoint import Checkpoint, dispatch_status, load_context, pack_prompts
 from develop_files import as_text, decode, edited, encode, install_one, local_name, sha, snapshot
 from file_transaction import settle_reviewed
 from peer_files import bind_workspace
@@ -664,14 +664,15 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
     attempts = dict.fromkeys(ids, 0)
 
     def collect(pending, round_number):
-        prompts = {}
-        for label in pending:
+        def assignment(label):
             attempts[label] += 1
             task = by_id[label]
             parents = {k: proposals[k] for k in task.get("depends_on", ())}
-            prompts[roots[label]] = worker_title(project, task) + "\n" + author_prompt(
+            return worker_title(project, task) + "\n" + author_prompt(
                 plan, task, before, feedback.get(label, ""), scratch[label],
                 version=version, baseline=baseline, upstream=parents)
+
+        prompts = pack_prompts((roots[k], assignment(k)) for k in pending)
         try:
             replies = dispatch(prompts, max(0, deadline - time.monotonic()), PROPOSAL)
         except MissingPeerAnswers as exc:
@@ -729,17 +730,19 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                 raise ValueError("Unchanged rejected proposals: " + json.dumps(
                     {label: feedback[label] for label in pending if label in feedback}, ensure_ascii=False))
             reviewed_proposals.add(combination)
-        prompts = {label: review_for(batch, plan, by_id[label], snapshot,
-                                     scratch[ids[(i + 1) % len(ids)]], version)
-                   for i, label in enumerate(ids)}
+        def review_input(label, retry):
+            prefix = ("Your last review was missing or invalid. Return only approved "
+                      "(JSON boolean) and reason (nonblank string).\n") if retry and version >= 4 else ""
+            return prefix + review_for(batch, plan, by_id[label], snapshot,
+                                       scratch[ids[(ids.index(label) + 1) % len(ids)]], version)
+
         evidence, verified = {}, {}
         pending_reviews = ids
         for review_attempt in range(2):
+            prompts = pack_prompts((reviewers[k], review_input(k, review_attempt)) for k in pending_reviews)
             try:
                 with batch.expose(rpc):
-                    verdicts = dispatch(
-                        {reviewers[label]: prompts[label] for label in pending_reviews},
-                        max(0, deadline - time.monotonic()), REVIEW)
+                    verdicts = dispatch(prompts, max(0, deadline - time.monotonic()), REVIEW)
             except MissingPeerAnswers as exc:
                 verdicts = exc.replies
             except PeerRPCError as exc:
@@ -782,10 +785,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                 if exhausted:
                     raise ValueError("Unresolved assignments: " + json.dumps(exhausted, ensure_ascii=False))
             pending_reviews = list(malformed)
-            if version >= 4 and review_attempt == 0:
-                for label in pending_reviews:
-                    prompts[label] = ("Your last review was missing or invalid. Return only approved "
-                                      "(JSON boolean) and reason (nonblank string).\n" + prompts[label])
+        del prompts, batch
         if malformed:
             raise ValueError("Malformed review responses after retry: " + json.dumps(malformed, ensure_ascii=False))
         for label, row in evidence.items():
@@ -895,18 +895,21 @@ def run(args, root, directory, result):
             profile = dict(plan["profile"])
             profile.update({k: getattr(args, k) for k in ("model", "effort", "difficulty") if getattr(args, k, None) is not None})
             profile = options(profile, presets=V1_PRESETS)
-        context = {"plan": plan, "profile": profile, "workspace": str(root),
+        context = {"profile": profile, "workspace": str(root),
                    "workspace_identity": workspace.root, "bindings": bindings,
                    "baseline": {rel: sha(data) for rel, data in before.items()}}
         if not args.resume:
             context["prompt_version"] = wave_version(plan)
         elif "prompt_version" in saved:
             context["prompt_version"] = prompt_version(saved)
-        context = json.loads(json.dumps(context))
+        # The parsed plan already contains JSON values. Normalize filesystem
+        # identities without round-tripping all of the long task originals.
+        context = dict(plan=plan, **json.loads(json.dumps(context)))
         if args.resume:
             context["workers"] = saved["workers"]
             if context != saved:
                 raise ValueError("Dispatch workspace identity, file bindings, baseline or profile changed")
+            del saved
             write_json(directory / "progress.json", result)
         deadline = time.monotonic() + args.timeout
         with PeerRPC(root, codex=args.codex, worker_profile=profile, run_directory=directory,
