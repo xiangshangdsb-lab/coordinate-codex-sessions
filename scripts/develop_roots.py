@@ -12,6 +12,11 @@ from peer_rpc import PeerRPC, PeerRPCError, _canonical_uuid
 from review_context import REVIEW_TOOL
 
 
+def workload_size(tasks):
+    # Pairing draft items must never relax the large-wave permission checks.
+    return sum(len(t["parts"]) if "parts" in t else 1 for t in tasks)
+
+
 def _indexed_tool():
     tool = deepcopy(REVIEW_TOOL)
     tool["description"] = "Read a neighboring proposal or indexed assignment and proposal as JSON text."
@@ -130,7 +135,7 @@ class DevelopmentRPC(DispatchHistoryMixin, PeerRPC):
     def prepare_wave(self, tasks):
         """Resolve the entire model selection before opening even the first root."""
         self.indexed_reviews = len(tasks) >= 5
-        self.require_root_evidence = len(tasks) > 8
+        self.require_root_evidence = workload_size(tasks) > 8
         if self.require_root_evidence and not self._managed():
             # An absent coordinator would otherwise allow a standalone permission probe.
             raise PeerRPCError("A Codex coordinator is required for a large development batch")

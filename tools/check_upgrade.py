@@ -24,7 +24,7 @@ PROGRESS_INTERVAL = 30
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.32", V1),
+    ("codex-team", "v1.6.33", V1),
     ("dsh-codex-task", "v2.2.33", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
@@ -388,6 +388,15 @@ def help_checks(home, dsh):
                   and checked["reviewers"] == {"builder": "report", "report": "builder"}
                   and checked["host_checked"] is False and checked["can_dispatch"] is False
                   and list(workspace.iterdir()) == [plan], "installed dependency plan failed")
+            plan.write_text(json.dumps(dict(goal="pair", tasks=[
+                dict(id=k, goal="same", files=[k], depends_on=[], acceptance=[k], read_files=["plan.json"])
+                for k in "abcd"])), encoding="utf-8")
+            preview = invoke(home, scripts / "develop.py", "--workspace", workspace, "--check-plan", plan, "--auto-plan")
+            schedule = json.loads(preview.stdout)["planning"]
+            check(schedule["groups"] == {"a": ["a", "b"], "c": ["c", "d"]}
+                  and schedule["reviewers"] == {"a": "c", "c": "a"} and schedule["turns"] == 4
+                  and list(workspace.iterdir()) == [plan], "installed automatic planning failed")
+        print("  Installed automatic planning passed")
         print("  Installed dependency plan passed (offline preflight)")
     print(f"  {len(commands)} CLI usage checks passed" + (" (dsh_check expected exit 2)" if dsh else ""))
 
