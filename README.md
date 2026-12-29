@@ -10,7 +10,7 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.37](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.37/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| Codex | [Codex Team v1.6.38](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.38/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
 | DeepSeek Harness | [DSH-Codex Task v2.2.34](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.34/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
@@ -29,7 +29,7 @@
 
 ## 本次更新
 
-**Codex Team v1.6.37 优化[写回校验和回退](references/development.md#写回校验和回退)。** 保留[选择性复核和跨任务联合验收](references/development.md#选择性复核)。十任务港口离线选择性复核与 v1.6.36 交替对照 31 轮，总耗时中位数从 73.1 降至 57.9 毫秒，22 条证据和独立复核者一致。部分场景尾延迟上升。真实模型时延和用量未知。[复测方法与限制](references/settlement.md)
+**Codex Team v1.6.38 加快了[同批长答复的断点保存](references/development.md#长答复与断点恢复)。** 多个子主会话陆续交回长答复时，协调器可以复用已确认答复的编码。十项任务两次中断的离线测试中，选择性复核总耗时中位数从 90.7 降至 83.9 毫秒。短答复没有稳定提速，部分尾延迟增加。真实模型耗时和用量未知。[复测方法与限制](references/batch-answers.md)
 
 **混合依赖派工。** 一批十项中，互不依赖的任务一起发，依赖新接口的任务收到上游完整提案后再开始。上游被退回时，只重做受影响的分支，整批重新互审。共享只读资料无需反复转发各分支原文。[示例和兼容范围](references/development.md#混合依赖与交接)
 
@@ -45,7 +45,7 @@
 
 十项是计划上限。宿主决定能同时运行多少个根。当前工作模式没有可核实的同权根派工接口，真实并发、用量和任务质量未测。DSH-Codex Task 仍为 v2.2.34，安装包不变。
 
-[桌面专员用法](references/desktop-tools.md) · [本版验收](references/settlement.md) · [版本与校验值](CHANGELOG.md#证据复验与事务写入) · [组员提醒](references/development.md#组员完成提醒) · [用量记录](references/development.md#可选用量统计)
+[桌面专员用法](references/desktop-tools.md) · [本版验收](references/batch-answers.md) · [版本与校验值](CHANGELOG.md#同批长答复的断点保存) · [组员提醒](references/development.md#组员完成提醒) · [用量记录](references/development.md#可选用量统计)
 
 ### 大任务板和旧版回退
 
@@ -61,4 +61,4 @@
 
 ## 版本验证
 
-[验收与实测范围](references/settlement.md) · [查看自动测试](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/actions/workflows/verify.yml) · [本地复验与历史桌面实测](references/verification.md) · [测试会话清理](references/test-cleanup.md)
+[验收与实测范围](references/batch-answers.md) · [查看自动测试](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/actions/workflows/verify.yml) · [本地复验与历史桌面实测](references/verification.md) · [测试会话清理](references/test-cleanup.md)

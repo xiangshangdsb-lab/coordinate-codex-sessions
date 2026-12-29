@@ -24,7 +24,7 @@ PROGRESS_INTERVAL = 30
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.36", V1),
+    ("codex-team", "v1.6.37", V1),
     ("dsh-codex-task", "v2.2.33", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
@@ -514,6 +514,8 @@ if not resume:
         plan["review_scope"] = dict(complete=True, reuse=True, joints=[])
     dev.write_json(draft, plan)
 sent = []
+def proof(name):
+    return "checked " + name + (" verified \r\n \U0001f9ed" * 480)
 def answer(prompts, timeout, schema):
     review = schema is (dev.SCOPED_REVIEW if version == 9 else dev.REVIEW)
     replies = {}
@@ -528,7 +530,7 @@ def answer(prompts, timeout, schema):
         reply = dict(approved=True, reason=note) if review else dict(outcome="edit", edits=edits, summary=note)
         if review and version == 9:
             reply.update(bounded=True, checks=[
-                dict(id=name, status="PASS", evidence="checked " + name) for name in body["review_contract"]["checks"]])
+                dict(id=name, status="PASS", evidence=proof(name)) for name in body["review_contract"]["checks"]])
         rpc.dispatch_event(key, "sending", None)
         rpc.dispatch_event(key, "started", "review" if review else "author")
         replies[key] = json.dumps(reply)
@@ -557,11 +559,16 @@ with patch.object(dev, "PeerRPC") as client:
             raise AssertionError("unexpected installed grouped replay")
         if any((root / k).read_bytes() != ("done " + k).encode() for k in "abcd"):
             raise AssertionError("lost grouped edits")
+        if version == 9:
+            observed = {c["id"]: c["evidence"] for row in result["evidence"].values() for c in row["checks"]}
+            if observed != {k+"/1": proof(k+"/1") for k in "abcd"}:
+                raise AssertionError("lost long review evidence during installation change")
 """, home / SKILL / "scripts", folder, str(int(resume)), str(version))
 
 
 def test_edition(root, name, previous, current, dist, *, bundled=False):
     dsh = name == "dsh-codex-task"
+    scoped_replay = not dsh and previous in ("v1.6.36", "v1.6.37")
     old, old_payload = release(dist / previous / (name + ".zip"), root / "旧版本 解压", False)
     new, payload = release(dist / current / (name + ".zip"), root / "新版本 解压", True)
     if bundled and dsh:
@@ -576,9 +583,9 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
             install(home, old, dsh)
             if not dsh:
                 check_dispatch_replay(home, replay, 0)
-                if previous in ("v1.6.35", "v1.6.36"):
+                if previous == "v1.6.35" or scoped_replay:
                     check_group_replay(home, root / "group-replay", resume=False)
-                if previous == "v1.6.36":
+                if scoped_replay:
                     check_group_replay(home, root / "v9-upgrade", resume=False, version=9)
             verify(home, old_payload, dsh)
             preserve_edit(home, new, dsh, "scripts/peer_rpc.py" if dsh else "scripts/auto.py", upgrading=True)
@@ -586,9 +593,9 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
         count = verify(home, payload, dsh)
         if upgrade and not dsh:
             check_dispatch_replay(home, replay, 1)
-            if previous in ("v1.6.35", "v1.6.36"):
+            if previous == "v1.6.35" or scoped_replay:
                 check_group_replay(home, root / "group-replay", resume=True)
-            if previous == "v1.6.36":
+            if scoped_replay:
                 check_group_replay(home, root / "v9-upgrade", resume=True, version=9)
         before = files(home)
         install(home, new, dsh)
@@ -615,7 +622,7 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
             # Exercise the previous installer against a real new installation.
             # Preserve user modifications in either direction before changing it.
             preserve_edit(home, old, dsh, "scripts/board.py", upgrading=True)
-            if not dsh and previous == "v1.6.36":
+            if scoped_replay:
                 check_group_replay(home, root / "v9-rollback", resume=False, version=9)
             install(home, old, dsh)
             retained = payload["scripts/desktop_recents.ps1"] if dsh and previous == "v2.2.32" else None
@@ -635,7 +642,7 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
             verify(home, old_payload, dsh, retained_sidebar=retained, retained_desktop=desktop)
             if not dsh:
                 check_dispatch_replay(home, replay, 2)
-                if previous == "v1.6.36":
+                if scoped_replay:
                     check_group_replay(home, root / "v9-rollback", resume=True, version=9)
                     print("  Installed v8/v9 upgrade and v9 rollback replay passed")
             if retained:
