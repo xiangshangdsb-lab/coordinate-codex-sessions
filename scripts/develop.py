@@ -13,6 +13,7 @@ from uuid import uuid4
 from auto import decode_input_json, identifier, load, nonempty, run_lock, save_peer_evidence, write_json
 from auto_run import decode_peer_json, diagnostic_text
 import develop_files as files
+import develop_review as scoped
 from develop_checkpoint import Checkpoint, dispatch_status, load_context, pack_prompts
 from develop_files import as_text, decode, edited, encode, install_one, local_name, sha, snapshot
 from file_transaction import settle_reviewed
@@ -35,6 +36,9 @@ EDIT = obj({"path": TEXT, "before": TEXT, "after": TEXT})
 PROPOSAL = obj({"outcome": {"type": "string", "enum": ["edit", "satisfied", "blocked"]},
                 "summary": TEXT, "edits": {"type": "array", "items": EDIT}})
 REVIEW = obj({"approved": {"type": "boolean"}, "reason": TEXT})
+CHECK = obj({"id": TEXT, "status": {"type": "string", "enum": ["PASS", "KEEP", "FAIL"]}, "evidence": TEXT})
+SCOPED_REVIEW = obj({**REVIEW["properties"], "bounded": {"type": "boolean"},
+                     "checks": {"type": "array", "items": CHECK}})
 
 
 def plan_text(value, label, exact):
@@ -171,10 +175,18 @@ def parse_plan(data, *, restoring=False):
         parsed.append(row)
     if graph:
         validate_graph(parsed)
+    policy = {}
+    if "review_scope" in data:
+        if data.keys() - {"goal", "tasks", "acceptance", "deliverables", "profile", "review_scope"}:
+            raise ValueError("Unknown scoped plan field")
+        extra = {"parts"} if restoring else {"work_units", "keep_separate", "risk"}
+        if any(t.keys() - row.keys() - extra - {"role"} for t, row in zip(tasks, parsed)):
+            raise ValueError("Unknown scoped task field")
+        policy["review_scope"] = scoped.parse_scope(data["review_scope"], parsed, restoring=restoring)
     if not seen_files:
         raise ValueError("An edit wave needs an implementation owner; use research for a read-only goal")
     return {"goal": goal, "tasks": parsed, "profile": options(data.get("profile", {}), presets=V1_PRESETS),
-            **outcomes(data, "plan", graph)}
+            **outcomes(data, "plan", graph), **policy}
 
 
 def pair_key(task, producers):
@@ -242,6 +254,7 @@ def plan_draft(raw, plan=None):
     if raw.keys() - plan.keys():
         raise PlanIssue("unknown_fields", "Unexpected planning fields")
     producers = {p for t in tasks for p in t.get("depends_on", ())}
+    producers.update(k for j in plan.get("review_scope", {}).get("joints", []) for k in j["members"])
     units = draft_units(raw)
     keys = {}
     for src, task in zip(raw["tasks"], tasks):
@@ -279,6 +292,7 @@ def restore_plan(stored):
     plan = parse_plan(stored, restoring=True)
     tasks = plan["tasks"]
     producers = {p for t in tasks for p in t.get("depends_on", ())}
+    producers.update(k for j in plan.get("review_scope", {}).get("joints", []) for k in j["members"])
     expanded = []
     for row, task in zip(stored["tasks"], tasks):
         if "parts" not in row:
@@ -483,10 +497,13 @@ def draft(task, proposal, before):
 PROMPT_VERSION = 6
 GRAPH_VERSION = 7
 PART_VERSION = 8
+SCOPE_VERSION = 9
 MAX_AUTHOR_ATTEMPTS = 2
 
 
 def wave_version(plan):
+    if "review_scope" in plan:
+        return SCOPE_VERSION
     if has_graph(plan["tasks"]):
         return PART_VERSION if any("parts" in t for t in plan["tasks"]) else GRAPH_VERSION
     # Small waves keep their established wire format and rollback support.
@@ -498,12 +515,14 @@ def prompt_version(context):
     if "prompt_version" not in context:
         return 1
     version = context["prompt_version"]
-    if type(version) is not int or version not in (2, 3, 4, 5, PROMPT_VERSION, GRAPH_VERSION, PART_VERSION):
+    if type(version) is not int or version not in (2, 3, 4, 5, PROMPT_VERSION, GRAPH_VERSION, PART_VERSION, SCOPE_VERSION):
         raise ValueError("Unsupported dispatch prompt_version")
     return version
 
 
 def check_graph_version(plan, version):
+    if (version == SCOPE_VERSION) != ("review_scope" in plan):
+        raise ValueError("Review scope does not match dispatch version")
     if version == PART_VERSION and not any("parts" in t for t in plan["tasks"]):
         raise ValueError("Grouped prompt_version requires task parts")
     if has_graph(plan["tasks"]) != (version >= GRAPH_VERSION):
@@ -662,13 +681,15 @@ def review_batch(proposals, tasks, version):
     return batch
 
 
-def review_for(batch, plan, task, snapshot, scratch, version):
+def review_for(batch, plan, task, snapshot, scratch, version, contract=None):
     label = task["id"]
     adjacent = batch.neighbors(label, task.get("read_files", ()))
     own = batch.scopes.get(label)
     index_sha256 = None
     if version >= GRAPH_VERSION:
         related = {t["id"] for t in plan["tasks"] if linked(task, t)}
+        if contract:
+            related.update(contract["sources"])
         for key in adjacent:
             if key in related:
                 adjacent[key] = batch.proposals[key]
@@ -682,14 +703,18 @@ def review_for(batch, plan, task, snapshot, scratch, version):
             adjacent.update({key: entry for key, (_, entry, _) in selected.items()})
             index_sha256 = batch.index_sha256
     return review_prompt(plan, task, batch.proposals[label], adjacent, snapshot, scratch,
-                         version=version, index_sha256=index_sha256)
+                         version=version, index_sha256=index_sha256, contract=contract)
 
 
-def review_prompt(plan, task, proposal, adjacent, snapshot, scratch, *, version=PROMPT_VERSION, index_sha256=None):
+def review_prompt(plan, task, proposal, adjacent, snapshot, scratch, *, version=PROMPT_VERSION, index_sha256=None,
+                  contract=None):
     if version < 3:
         return legacy_review_prompt(plan, task, proposal, adjacent, snapshot, scratch, version=version)
     # Only project the prompt. Approval, recovery and writeback retain the full snapshot.
     scope = {rel.casefold() for rel in (*task["files"], *task.get("read_files", ()))}
+    if contract:
+        scope.update(p.casefold() for t in plan["tasks"] if t["id"] in contract["sources"]
+                     for p in (*t["files"], *t.get("read_files", ())))
     view = dict(snapshot)
     if scope:
         for key in ("baseline_sha256", "changed_sha256"):
@@ -703,7 +728,14 @@ def review_prompt(plan, task, proposal, adjacent, snapshot, scratch, *, version=
     if version >= 4:
         specific = ("Compare edits to originals. " if proposal["outcome"] == "edit"
                     else "Require project evidence for no edits. ")
-        if "parts" in task and version == PART_VERSION:
+        if contract:
+            specific += ("Return checks in review_contract order with evidence for EACH. id/N means the Nth "
+                         "acceptance of that task or part (from 1), +name is a joint acceptance: test the "
+                         "combined behavior of all members. PASS or FAIL each. KEEP only for a passed part "
+                         "unaffected by sibling repair. Set bounded true only if the listed sources, declared "
+                         "inputs and evidence fully bound this decision. If uncertain or relying on anything "
+                         "else set false. Veto on any failure. ")
+        elif "parts" in task and version == PART_VERSION:
             specific += ("Check each part separately. In reason give exactly one '[id] PASS evidence' or "
                          "'[id] FAIL reason' line per part in order. Use KEEP instead of PASS only if "
                          "the part remains valid independently of any sibling repair. Approve iff neither fails. ")
@@ -731,6 +763,8 @@ def review_prompt(plan, task, proposal, adjacent, snapshot, scratch, *, version=
             "static vs executed checks, actual assistant roles and observed handles, confirmed links only and gaps.\n")
     payload = {"team_plan": team, "review_assignment": task, "proposal": proposal, "neighbors": adjacent,
                "snapshot": view, "scratch_directory": str(scratch)}
+    if contract:
+        payload["review_contract"] = contract
     if index_sha256:
         payload["index_sha256"] = index_sha256
     return instruction + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -877,6 +911,8 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
     rpc.require_root_evidence = workload_size(tasks) > 8
     ids = [task["id"] for task in tasks]
     review_by = reviewer_tasks(ids)
+    scopes = scoped.ReviewMap(plan, review_by) if version == SCOPE_VERSION else None
+    review_schema = SCOPED_REVIEW if scopes else REVIEW
     roots = {}
     scratch = {}
     # A resumed connection must never replace the original roster with a
@@ -954,7 +990,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
     def dispatch(prompts, timeout, schema):
         if cp is None:
             return rpc.run_turns(prompts, timeout, schema)
-        return cp.run(rpc, prompts, timeout, schema, stage="review" if schema is REVIEW else "author")
+        return cp.run(rpc, prompts, timeout, schema, stage="review" if schema is review_schema else "author")
 
     # run() hashes the current freeze before validating any replay. Reuse only
     # that in-memory snapshot, never hashes read from a previous execution.
@@ -1007,6 +1043,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
 
     # A graph can have many author batches per candidate. Keep the original
     # round numbering (including correction batches) for signed legacy replays.
+    previous = {}
     reviewed_proposals = set()
     round_number = 0
     while True:
@@ -1039,19 +1076,32 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                 raise ValueError("Unchanged rejected proposals: " + json.dumps(
                     {label: feedback[label] for label in pending if label in feedback}, ensure_ascii=False))
             reviewed_proposals.add(combination)
+        carried, prior = {}, None
+        if scopes:
+            signatures = scopes.signatures(fixed_workers(connected), baseline, batch.digests)
+            if previous and cp is not None:
+                verify_repair_inputs(context, by_id, ids.copy())
+                carried = scopes.carry(previous, signatures, reviewers, snapshot, round_number)
+                prior = scoped.digest(previous)
+
         def review_input(label, retry):
+            if scopes:
+                prefix = "Correct the missing or malformed checks. " if retry else ""
+                return prefix + review_for(batch, plan, by_id[label], snapshot, scratch[review_by[label]],
+                                           version, scopes.contract(label, signatures, prior))
             prefix = ("Your last review was missing or invalid. Return only approved "
                       "(JSON boolean) and reason (nonblank string).\n") if retry and version >= 4 else ""
             return prefix + review_for(batch, plan, by_id[label], snapshot,
                                        scratch[review_by[label]], version)
 
-        evidence, verified = {}, {}
-        pending_reviews = ids
-        for review_attempt in range(2):
+        evidence, verified = dict(carried), {}
+        pending_reviews = [k for k in ids if k not in carried]
+        review_attempt = 0
+        while pending_reviews:
             prompts = pack_prompts((reviewers[k], review_input(k, review_attempt)) for k in pending_reviews)
             try:
                 with batch.expose(rpc):
-                    verdicts = dispatch(prompts, max(0, deadline - time.monotonic()), REVIEW)
+                    verdicts = dispatch(prompts, max(0, deadline - time.monotonic()), review_schema)
             except MissingPeerAnswers as exc:
                 verdicts = exc.replies
             except PeerRPCError as exc:
@@ -1066,7 +1116,13 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                 try:
                     if reviewer not in verdicts:
                         raise ValueError("Missing reviewer response")
-                    verdict = peer_reply(verdicts[reviewer], "Review")
+                    detail = {}
+                    if scopes:
+                        verdict, detail = scopes.verdict(label, verdicts[reviewer])
+                        detail.update(scope_sha256=signatures[label], reviewer_thread_id=reviewer,
+                                      sources=sorted(scopes.sources[label]))
+                    else:
+                        verdict = peer_reply(verdicts[reviewer], "Review")
                     paired = version == PART_VERSION and "parts" in by_id[label]
                     # A partial or out-of-order veto must never become a format retry.
                     reason = verdict.get("reason")
@@ -1085,7 +1141,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                         reason = nonempty(reason, "review reason")
                         if paired:
                             part_verdicts(by_id[label], reason)
-                        elif verdict["approved"] and "parts" in by_id[label]:
+                        elif not scopes and verdict["approved"] and "parts" in by_id[label]:
                             part_evidence(by_id[label], reason)
                 except (ValueError, TypeError, RecursionError) as exc:
                     malformed[label] = str(exc)
@@ -1094,7 +1150,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                 answer = proposals[label]
                 evidence[label] = {"summary": answer["summary"], "outcome": answer["outcome"],
                                    "review": reason, "round": round_number, "approved": verdict["approved"],
-                                   "candidate_sha256": snapshot["candidate_sha256"]}
+                                   "candidate_sha256": snapshot["candidate_sha256"], **detail}
                 if "parts" in by_id[label]:
                     evidence[label]["parts"] = [p["id"] for p in by_id[label]["parts"]]
                     if label in repairs:
@@ -1104,22 +1160,36 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
             result["evidence"] = evidence
             write_json(directory / f"reviews-{round_number}.json", evidence)
             if not malformed:
+                if carried and any(not row["bounded"] for row in evidence.values()):
+                    # An unexpected dependency discovered by a fresh reviewer
+                    # requires independent checks for all tentative carryovers.
+                    pending_reviews = list(carried)
+                    for key in pending_reviews:
+                        del evidence[key]
+                    carried = {}
+                    review_attempt = 0
+                    continue
                 break
-            if review_attempt == 0 and (cp is None or not cp.has_recorded_batch):
+            if review_attempt:
+                break
+            if cp is None or not cp.has_recorded_batch:
                 # No other verdict can rescue an exhausted author's rejection.
                 # Older checkpoints may already contain a signed correction.
                 exhausted = {label: row["review"] for label, row in evidence.items()
                              if not row["approved"] and attempts[label] >= MAX_AUTHOR_ATTEMPTS}
                 if exhausted:
                     raise ValueError("Unresolved assignments: " + json.dumps(exhausted, ensure_ascii=False))
+            review_attempt += 1
             pending_reviews = list(malformed)
         proposal_digests = batch.digests
         del prompts, batch
         if malformed:
             raise ValueError("Malformed review responses after retry: " + json.dumps(malformed, ensure_ascii=False))
-        # Keep only independent local work. Every fresh candidate still requires
-        # a complete review, bound to its own digest and exact proposal set.
-        if version == PART_VERSION and context is not None:
+        # Only independently verified, bounded receipts can survive a revision.
+        # The final record covers every task in the current candidate.
+        if scopes:
+            previous = evidence
+        if version >= PART_VERSION and context is not None:
             for label, row in evidence.items():
                 if row["approved"] or "parts" not in row:
                     continue
@@ -1188,6 +1258,9 @@ def check_approvals(directory, journal):
         digest = review_digest(plan, proposals, workers, approvals)
         if digest != journal.get("review_sha256") or digest != receipt.get("review_sha256"):
             raise ValueError("The independent review does not match the original plan, proposals or reviewers")
+        if "review_scope" in plan:
+            scoped.ReviewMap(plan, reviewer_tasks([t["id"] for t in plan["tasks"]])).verify(
+                directory, fixed_workers(workers), journal["baseline"], proposals, approvals)
     for worker in workers:
         reviewer = worker["reviewer_thread_id"]
         row = approvals[worker["task"]]
@@ -1209,7 +1282,9 @@ def read_plan(path, *, strict=False):
     else:
         text = path.read_text(encoding="utf-8-sig")
     if not strict:
-        return decode_input_json(text)
+        decoded = decode_input_json(text)
+        if not isinstance(decoded, dict) or "review_scope" not in decoded:
+            return decoded
 
     def unique(pairs):
         row = dict(pairs)
@@ -1299,8 +1374,13 @@ def check_plan(args):
         plan = parse_plan(raw)
         plan_profile(plan, args)
         reason = "workspace_input"
+        scheduled = plan_draft(raw, plan) if args.auto_plan else plan
         if args.auto_plan:
-            report["planning"] = planning_report(plan_draft(raw, plan), raw)
+            report["planning"] = planning_report(scheduled, raw)
+        if "review_scope" in plan:
+            scopes = scoped.ReviewMap(scheduled, reviewer_tasks([t["id"] for t in scheduled["tasks"]]))
+            report["review_scope"] = dict(reuse=scopes.enabled, witnesses=scopes.witnesses,
+                                          checks=scopes.checks, always=sorted(scopes.always))
         report.update(plan_report(raw, plan, root, automatic=args.auto_plan))
     except PlanIssue as exc:
         report.update(status="invalid", reason=exc.code, **exc.public_ids)

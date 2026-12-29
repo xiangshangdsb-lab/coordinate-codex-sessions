@@ -1,5 +1,6 @@
 """Run verbose unittest discovery or verify coverage across the two CI jobs."""
 import argparse
+import base64
 import json
 import os
 import re
@@ -7,6 +8,7 @@ from pathlib import Path
 import sys
 import time
 import unittest
+import zlib
 
 
 class Results(unittest.TextTestResult):
@@ -180,6 +182,37 @@ def merge_workers(platform, reports):
     return results
 
 
+# GitHub passes the final inventory through a single process environment
+# variable. Worker reports stay plain JSON files, including the full inventory.
+MAX_ENV_BYTES = 96 * 1024
+MAX_REPORT_BYTES = 4 * 1024 * 1024
+
+
+def pack_report(raw):
+    data = raw.encode("utf-8")
+    if len(data) <= MAX_ENV_BYTES:
+        return raw
+    if len(data) > MAX_REPORT_BYTES:
+        raise ValueError("CI coverage report too large")
+    encoded = "z1:" + base64.b64encode(zlib.compress(data)).decode("ascii")
+    if len(encoded) > MAX_ENV_BYTES:
+        raise ValueError("Compressed CI coverage report exceeds the environment budget")
+    return encoded
+
+
+def unpack_report(raw):
+    if not raw.startswith("z1:"):
+        return raw
+    stream = zlib.decompressobj()
+    try:
+        data = stream.decompress(base64.b64decode(raw[3:], validate=True), MAX_REPORT_BYTES + 1)
+    except zlib.error as exc:
+        raise ValueError("Invalid compressed CI report") from exc
+    if len(data) > MAX_REPORT_BYTES or not stream.eof or stream.unused_data or stream.unconsumed_tail:
+        raise ValueError("Invalid length or trailing data in CI report")
+    return data.decode("utf-8")
+
+
 def parallel_repository():
     """Split by whole module, using the same discovery and coverage gates as the ZIP."""
     from concurrent.futures import ThreadPoolExecutor
@@ -225,7 +258,7 @@ def parallel_repository():
     print(f"Repository total elapsed={time.monotonic()-started:.3f}s", flush=True)
     raw = json.dumps(report, separators=(",", ":"))
     if "GITHUB_OUTPUT" in os.environ:
-        append(os.environ["GITHUB_OUTPUT"], f"{platform}={raw}")
+        append(os.environ["GITHUB_OUTPUT"], f"{platform}={pack_report(raw)}")
     else:
         print(raw)
 
@@ -292,7 +325,7 @@ def check(*, bundled=False):
     passed = {}
     for platform in ("windows", "linux"):
         raw = os.environ.get(platform.upper() + "_RESULTS", "")
-        report = json.loads(raw, object_pairs_hook=unique_keys)
+        report = json.loads(unpack_report(raw), object_pairs_hook=unique_keys)
         inventories[platform] = validate(report, platform)
         passed[platform] = set(report["passed"])
         lines.append(f"- {platform.capitalize()} ran {len(passed[platform])} passing tests and skipped {len(report['skipped'])}.")

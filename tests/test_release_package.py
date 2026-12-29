@@ -89,9 +89,9 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertNotIn(rel, build_release.package_files("dsh-codex-task"))
 
     def test_artifact_paths_release_and_upgrade_versions(self):
-        self.assertEqual((build_release.V1, build_release.V2), ("v1.6.35", "v2.2.34"))
+        self.assertEqual((build_release.V1, build_release.V2), ("v1.6.36", "v2.2.34"))
         self.assertEqual(tuple(check_upgrade.EDITIONS), (
-            ("codex-team", "v1.6.34", "v1.6.35"),
+            ("codex-team", "v1.6.35", "v1.6.36"),
             ("dsh-codex-task", "v2.2.33", "v2.2.34"),
         ))
         self.assertEqual(check_upgrade.DESKTOP_FILES, set(self.DESKTOP))
@@ -135,6 +135,9 @@ class ReleasePackageTests(unittest.TestCase):
 
     def test_probe_is_v1_only_and_rollback_requires_the_exact_file(self):
         self.check_v1_rollback_helper("v1.6.29", "scripts/host_probe.py")
+
+    def test_scoped_review_rollback_requires_the_exact_file(self):
+        self.check_v1_rollback_helper("v1.6.35", "scripts/develop_review.py")
 
     def check_v1_rollback_helper(self, version, rel):
         data = build_release.package_files("codex-team")[rel]

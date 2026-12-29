@@ -11,3 +11,4 @@
 /tests/*.cjs -text
 /dist/**/*.zip binary
 /tools/planning_holdout.json -text
+/tools/review_holdout.json -text

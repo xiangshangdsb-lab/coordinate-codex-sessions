@@ -14,11 +14,11 @@ REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Validate both archives, but publish only the selected tags. The last is latest.
 PUBLISH_TAGS = (V1,)
 RELEASES = [
-    (V1, "分项返工与并行决策",
-     "主聊天可在 --auto-plan 草案上标明工作量和高风险项，避免两项长任务挤到同一根。"
-     "独立复核明确确认另一项可保留时，只重做失败项，再完整复核新候选。"
-     "十项离线留出中，返工从两项减为一项，相比旧版多三回合，传输增加约 4.1%。真实多根性能和 token 未测。"
-     "旧断点可续跑。回退到 v1.6.34 前请完成新版分组运行。"
+    (V1, "选择性复核与联合验收",
+     "以 review_scope 声明跨任务联合验收。每项保留独立复核证据，仅复用同一次运行中已确认且范围未变的批准。"
+     "范围不明时完整复核。十任务离线留出与同协议全审比较，复核 20 降至 13 项次，传输减少约 31.8%，"
+     "离线总耗时和恢复耗时上升。真实模型时延与 token 未测。"
+     "原有计划和断点仍可使用。请在回退到 v1.6.35 前完成 v9 运行，旧版不能执行联合验收协议。"
      "DSH-Codex Task v2.2.34 保持不变。"),
     (V2, "DSH 桌面单目标派工与首轮工具就绪",
      "首轮等待宿主明确报告正在启动的 MCP，保留现有模型、审批和独立复核。"
@@ -50,7 +50,7 @@ def packages():
         base = f"https://github.com/{REPO}"
         other = ("DSH-Codex Task", V2) if v1 else ("Codex Team", V1)
         restart = "新开 Codex 聊天" if v1 else "空闲时重新打开 DSH，进入新的项目聊天"
-        section = "分项返工与并行决策" if v1 else "多层工具与桌面验收"
+        section = "选择性复核与联合验收" if v1 else "多层工具与桌面验收"
         notes = (f"[下载 {path.name}]({base}/releases/download/{tag}/{path.name}) · "
                  f"[另一版 {other[0]} {other[1]}]({base}/releases/tag/{other[1]})\n\n"
                  f"{summary}\n\n"
