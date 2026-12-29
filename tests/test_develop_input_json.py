@@ -30,7 +30,8 @@ class DevelopmentInputJSON(unittest.TestCase):
         ]}
 
     def invoke(self, run, stream, expected):
-        with patch.object(sys, "stdin", stream), redirect_stdout(io.StringIO()) as output:
+        with patch.object(develop.host_probe, "require_transport"), patch.object(sys, "stdin", stream), \
+                redirect_stdout(io.StringIO()) as output:
             code = develop.main(["--workspace", str(self.root), "--run-dir", str(run), "--plan", "-"])
         self.assertEqual(code, expected, output.getvalue())
         receipt = json.loads(output.getvalue())

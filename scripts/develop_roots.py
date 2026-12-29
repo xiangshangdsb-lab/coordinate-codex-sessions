@@ -5,6 +5,7 @@ import os
 from uuid import UUID
 
 from develop_checkpoint import DispatchHistoryMixin
+from host_probe import require_transport
 from peer_files import identity
 from peer_permissions import _native_path
 from peer_rpc import PeerRPC, PeerRPCError, _canonical_uuid
@@ -82,12 +83,41 @@ def _owner():
 
 
 class DevelopmentRPC(DispatchHistoryMixin, PeerRPC):
+    def __enter__(self):
+        require_transport("stdio")
+        return super().__enter__()
+
+    _stream_methods = PeerRPC._stream_methods | {"model/rerouted"}
     require_root_evidence = False
     indexed_reviews = False
+
+    def _stream_event(self, message):
+        # The normal receiver and the final disconnect drain both pass here.
+        # A route change is evidence about the actual model, not a new ACK or
+        # a terminal event. Wait for its completion and quarantine only that turn.
+        if message.get("method") == "model/rerouted" and "id" not in message:
+            params = message.get("params")
+            if isinstance(params, dict):
+                root, turn = params.get("threadId"), params.get("turnId")
+                if isinstance(root, str) and root in self.working_roots and isinstance(turn, str):
+                    key = root, turn
+                    self._rerouted.add(key)
+                    if key in self.finished_turns:
+                        self.finished_turns[key] = {"id": turn, "status": "conflict"}
+            return True
+        return super()._stream_event(message)
+
+    def _conflicting_turn(self, key, params, turn, previous):
+        # Match V1 replay checks before a streamed final or snapshot can count.
+        # The same hook also sees late duplicates during the transport drain.
+        if key in self._rerouted or (turn.get("status") == "completed" and turn.get("error") is not None):
+            return True
+        return super()._conflicting_turn(key, params, turn, previous)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.root_evidence = {}
+        self._rerouted = set()
 
     def _request(self, method, params, *args, **kwargs):
         # Only V1 wide waves use nonzero starting offsets. Keep the shared

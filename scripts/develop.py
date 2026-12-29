@@ -18,6 +18,7 @@ from develop_files import as_text, decode, edited, encode, install_one, local_na
 from file_transaction import settle_reviewed
 from peer_files import bind_workspace
 from peer_interaction import pending_requests
+import host_probe
 from peer_rpc import MissingPeerAnswers, PeerRPCError
 from develop_roots import DevelopmentRPC as PeerRPC
 from review_context import BlockedAssignment, REVIEW_INSTRUCTIONS, ReviewBatch
@@ -492,14 +493,25 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
     ids = [task["id"] for task in tasks]
     roots = {}
     scratch = {}
-    result["workers"] = []
+    # A resumed connection must never replace the original roster with a
+    # partial one. The setup receipt is diagnostic, not a replay checkpoint.
+    connected, observed = [], {}
+    if not resume:
+        result["workers"] = connected
+    setup = result.get("root_setup")
     for index, task in enumerate(tasks):
         scratch[task["id"]] = directory / "drafts" / task["id"]
         folder = scratch[task["id"]]
-        if resume and folder.resolve() != folder:
+        if folder.resolve() != folder.absolute():
             raise ValueError("Worker scratch directory was redirected")
         folder.mkdir(mode=0o700, parents=True, exist_ok=resume)
         title = worker_title(project, task)
+        if setup is not None:
+            # Checkpoint the preceding confirmations and next intent together.
+            # A lost start acknowledgement may already have created a root.
+            intent = dict(setup, phase="resuming" if resume else "starting", unconfirmed_task=task["id"])
+            write_json(directory / "progress.json", dict(result, root_setup=intent))
+            setup = result["root_setup"] = intent
         if resume:
             expected = context["workers"][index]["thread_id"]
             tid = rpc.resume_root(expected, profile=task.get("profile"))
@@ -512,29 +524,44 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
         roots[task["id"]] = tid
         evidence = getattr(rpc, "root_evidence", None)
         if isinstance(evidence, dict) and tid in evidence:
-            result.setdefault("root_evidence", {})[task["id"]] = evidence[tid]
+            observed[task["id"]] = evidence[tid]
+            if not resume:
+                result["root_evidence"] = observed
         worker = {"task": task["id"], "role": task.get("role", "edit"), "thread_id": tid, "title": title}
         if tid in getattr(rpc, "profiles", {}):
             worker["profile"] = rpc.profiles[tid]
         permissions = getattr(rpc, "permissions", {})
         if isinstance(permissions, dict) and tid in permissions:
             worker["host_permissions"] = permissions[tid]
-        result["workers"].append(worker)
-        if not resume:
+        if resume:
+            # A changed grant must not count as a confirmed reconnection.
+            worker["reviewer_thread_id"] = context["workers"][(index + 1) % len(tasks)]["thread_id"]
+            if fixed_workers([worker])[0] != context["workers"][index]:
+                raise ValueError("Resumed worker identity, profile or host permissions changed")
+        connected.append(worker)
+        if setup is not None:
+            setup.pop("unconfirmed_task")
+            setup.update(phase="registered", confirmed=len(connected))
+        elif not resume:
             write_json(directory / "progress.json", result)
-    for i, worker in enumerate(result["workers"]):
+    for i, worker in enumerate(connected):
         worker["reviewer_thread_id"] = roots[ids[(i + 1) % len(ids)]]
     cp = None
     if context is not None:
-        workers = fixed_workers(result["workers"])
+        workers = fixed_workers(connected)
         if resume and workers != context["workers"]:
             raise ValueError("Resumed worker identity, profile or host permissions changed")
         context = dict(context, workers=workers)
         if not resume:
             write_json(directory / "progress.json", result)
         cp = Checkpoint(directory, context, resume=resume)
-    if resume or context is None:
-        write_json(directory / "progress.json", result)
+    result["workers"] = connected
+    if observed:
+        result["root_evidence"] = observed
+    # Clear any "not_sent" assertion on disk before entering the send path.
+    if setup is not None or resume or context is None:
+        write_json(directory / "progress.json", {k: v for k, v in result.items() if k != "root_setup"})
+    result.pop("root_setup", None)
 
     def dispatch(prompts, timeout, schema):
         if cp is None:
@@ -736,6 +763,7 @@ def run(args, root, directory, result):
             saved = load_context(directory)
             progress = load(directory / "progress.json")
             plan = validate_dispatch(directory, root, saved, progress)
+            result.update(progress)
         elif str(args.plan) == "-":
             stream = getattr(sys.stdin, "buffer", sys.stdin)
             data = stream.read()
@@ -744,6 +772,9 @@ def run(args, root, directory, result):
             plan = parse_plan(load(args.plan))
         if not args.resume:
             write_json(directory / "plan.json", plan)
+        result["root_setup"] = dict(operation="resume" if args.resume else "start", phase="preflight",
+                                    total=len(plan["tasks"]), confirmed=0,
+                                    dispatch="existing_checkpoint" if args.resume else "not_sent")
         workspace = bind_workspace(root)
         bindings = {}
         before = freeze(root, directory, plan, workspace=workspace, bindings=bindings)
@@ -767,6 +798,7 @@ def run(args, root, directory, result):
             context["workers"] = saved["workers"]
             if context != saved:
                 raise ValueError("Dispatch workspace identity, file bindings, baseline or profile changed")
+            write_json(directory / "progress.json", result)
         deadline = time.monotonic() + args.timeout
         with PeerRPC(root, codex=args.codex, worker_profile=profile, run_directory=directory,
                      deadline=deadline,
@@ -839,7 +871,7 @@ def refresh_agents(directory, root, args):
 
 def compact_status(receipt):
     """Summarize only the output. Keep errors, pending decisions and the original receipt intact."""
-    keys = ("status", "run_dir", "transaction_phase", "verification", "error", "requests",
+    keys = ("status", "run_dir", "transaction_phase", "verification", "error", "requests", "root_setup",
             "pending_agents", "pending_titles", "interactive_server_requests")
     summary = {key: receipt[key] for key in keys if key in receipt}
     if "workers" in receipt:
@@ -931,6 +963,10 @@ def main(argv=None):
     parser.add_argument("--run-dir", type=Path, help="Private directory for this wave; allocated automatically for a new plan")
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--plan", type=Path)
+    action.add_argument("--probe-host", action="store_true", help="Inspect public capabilities without starting threads")
+    parser.add_argument("--host", choices=host_probe.ADAPTERS, default="auto", help="Only stdio supports managed dispatch")
+    parser.add_argument("--schema-dir", type=Path, help="Offline Codex protocol export for --probe-host")
+    parser.add_argument("--allow-local-init", action="store_true", help="Permit a local catalog probe on an authorized host")
     action.add_argument("--resume", action="store_true", help="Resume a checkpointed collaboration or recover a reviewed transaction")
     action.add_argument("--status", action="store_true", help="Read the latest receipt without starting or resuming work")
     action.add_argument("--refresh-agents", action="store_true", help="Recheck pending native agents without dispatch")
@@ -951,6 +987,18 @@ def main(argv=None):
         root = args.workspace.resolve(strict=True)
         if not root.is_dir() or args.timeout <= 0:
             raise ValueError("Expected an existing workspace and positive timeout")
+        if args.probe_host:
+            if args.run_dir:
+                raise ValueError("A probe does not use a run directory")
+            profile = {k: getattr(args, k) for k in ("model", "effort", "difficulty") if getattr(args, k) is not None}
+            report = host_probe.probe(args.host, root, schema_dir=args.schema_dir, authorize_local=args.allow_local_init,
+                                     codex=args.codex, profile=profile, timeout=args.timeout)
+            print(json.dumps(report, separators=(",", ":")), flush=True)
+            return 0 if report["status"] == "inspected" else 2
+        if args.schema_dir or args.allow_local_init:
+            raise ValueError("Probe flags require --probe-host")
+        if not args.status and (args.host not in ("auto", "stdio") or args.plan or args.refresh_agents):
+            host_probe.require_transport(args.host)
         if (args.resume or args.status or args.refresh_agents) and not args.run_dir:
             raise ValueError("Specify the existing --run-dir for status or resume")
         home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
@@ -978,6 +1026,7 @@ def main(argv=None):
                     if not isinstance(record, dict):
                         raise ValueError("Expected a transaction object")
                 elif not journal_path.exists() and not journal_path.is_symlink() and (directory / "dispatch.json").is_file():
+                    host_probe.require_transport(args.host)
                     record = load(directory / "progress.json")
                     validate_dispatch(directory, root, load_context(directory), record)
                 else:

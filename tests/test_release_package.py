@@ -89,9 +89,9 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertNotIn(rel, build_release.package_files("dsh-codex-task"))
 
     def test_artifact_paths_release_and_upgrade_versions(self):
-        self.assertEqual((build_release.V1, build_release.V2), ("v1.6.29", "v2.2.34"))
+        self.assertEqual((build_release.V1, build_release.V2), ("v1.6.30", "v2.2.34"))
         self.assertEqual(tuple(check_upgrade.EDITIONS), (
-            ("codex-team", "v1.6.28", "v1.6.29"),
+            ("codex-team", "v1.6.29", "v1.6.30"),
             ("dsh-codex-task", "v2.2.33", "v2.2.34"),
         ))
         self.assertEqual(check_upgrade.DESKTOP_FILES, set(self.DESKTOP))
@@ -131,14 +131,19 @@ class ReleasePackageTests(unittest.TestCase):
                 verify(retained)
 
     def test_root_checks_are_v1_only_and_rollback_requires_the_exact_file(self):
-        rel = "scripts/develop_roots.py"
+        self.check_v1_rollback_helper("v1.6.28", "scripts/develop_roots.py")
+
+    def test_probe_is_v1_only_and_rollback_requires_the_exact_file(self):
+        self.check_v1_rollback_helper("v1.6.29", "scripts/host_probe.py")
+
+    def check_v1_rollback_helper(self, version, rel):
         data = build_release.package_files("codex-team")[rel]
         self.assertNotIn(rel, build_release.package_files("dsh-codex-task"))
         with tempfile.TemporaryDirectory() as folder:
             home = Path(folder).resolve()
             (home / "AGENTS.md").write_bytes(check_upgrade.NOTES)
             old, previous = check_upgrade.release(
-                ROOT / "dist/v1.6.28/codex-team.zip", home / "old", False)
+                ROOT / "dist" / version / "codex-team.zip", home / "old", False)
             self.assertNotIn(rel, previous)
             check_upgrade.install(home, old, False)
             count = check_upgrade.verify(home, previous, False)

@@ -231,6 +231,8 @@ class _Inbox(Queue):
 class PeerRPC:
     # The text transport accepts self-contained research evidence. No external
     # reference resolution, host cache or shared conversation is required.
+    _stream_methods = frozenset({"item/completed", "turn/completed", "serverRequest/resolved",
+                                 "thread/readState/changed"})
     inline_evidence_version = 1
     supports_dispatch_events = True
     dispatch_event = None
@@ -511,9 +513,9 @@ class PeerRPC:
             except Empty:
                 break
             if message is not _END_OF_STREAM:
-                self._usage_event(message)
+                self._stream_event(message)
 
-    def _usage_event(self, message):
+    def _stream_event(self, message):
         if "id" in message or message.get("method") != "rawResponse/completed":
             return False
         if self.usage is not None:
@@ -547,9 +549,7 @@ class PeerRPC:
                             if fields:
                                 messages.put({"method": _MCP_STARTUP, "params": fields})
                         continue
-                    if "id" in message or message.get("method") in {
-                        "item/completed", "turn/completed", "serverRequest/resolved", "thread/readState/changed"
-                    }:
+                    if "id" in message or message.get("method") in self._stream_methods:
                         messages.put(message)
         except (OSError, ValueError):
             pass
@@ -654,7 +654,7 @@ class PeerRPC:
             if future or (startup_deferred and ("id" in message or message.get("method") != _MCP_STARTUP)):
                 startup_deferred.append(message)
                 return
-        if self._usage_event(message):
+        if self._stream_event(message):
             return
         method = message.get("method")
         if self.notices.accept(message):
@@ -1109,7 +1109,7 @@ class PeerRPC:
             if message is _END_OF_STREAM:
                 self.stream_closed = True
                 break
-            if self._usage_event(message):
+            if self._stream_event(message):
                 continue
             if "id" in message or message.get("method") != "turn/completed":
                 continue
@@ -1512,7 +1512,7 @@ class PeerRPC:
                 self.stream_closed = True
                 return
             method = message.get("method")
-            if self._usage_event(message):
+            if self._stream_event(message):
                 continue
             if "method" not in message and type(message.get("id")) is int and message["id"] in pending_requests:
                 request_id = message["id"]
