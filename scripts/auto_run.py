@@ -1101,6 +1101,23 @@ class Run:
                 versions[row["stage"]] = self.submission(value) if row["stage"] == "work" else value
         return versions if "review" in versions or "recheck" in versions else {}
 
+    def claim_queues(self, tasks):
+        if not self.team_members:
+            for alias in self.aliases:
+                yield alias, tasks
+            return
+
+        queues = {}
+        for task in tasks:
+            queues.setdefault(task["assignee"], []).append(task)
+        for alias in self.aliases:
+            if alias in queues:
+                yield alias, queues[alias]
+        # Unassigned work has the same eligibility for every idle peer.
+        free = iter(queues.get(None, ()))
+        for alias in self.aliases:
+            yield alias, free
+
     def schedule(self):
         with self.write_transaction() as conn:
             if board.project(conn)["state"] != "active":
@@ -1182,10 +1199,10 @@ class Run:
                     })
                     idle.remove(worker)
             claimed = set()
-            for alias in self.aliases:
+            for alias, candidates in self.claim_queues(tasks):
                 if alias not in idle:
                     continue
-                for task in tasks:
+                for task in candidates:
                     # This transaction's snapshot predates earlier claims in the
                     # same batch. Only try candidates this peer could still own.
                     if task["id"] in claimed or task["assignee"] not in (None, alias):
@@ -1206,6 +1223,7 @@ class Run:
                             raise
                         continue
                     claimed.add(leased["id"])
+                    idle.remove(alias)
                     self.new_dispatch(conn, leased, "work", alias, {
                         "cross_route_context": self.work_context(conn, leased, index),
                         "previous_version": self.revision_context(conn, leased),
