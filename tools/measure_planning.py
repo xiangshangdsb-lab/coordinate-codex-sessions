@@ -84,7 +84,10 @@ class Transport:
         require(body["proposal"] == proposal, "stale proposal")
         reject = self.case == "recover" and task["id"] == "t0" and self.reviewed["t0"] == 1
         # A single failed criterion is already a rejection, even without a full report.
-        return dict(approved=not reject, reason="[t0] recheck zero" if reject else proposal["summary"] + " verified")
+        reason = proposal["summary"] + " verified"
+        if "parts" in task and hasattr(dev, "PART_VERSION"):
+            reason = reason.replace("] Evidence", "] PASS Evidence")
+        return dict(approved=not reject, reason="[t0] recheck zero" if reject else reason)
 
     def run_turns(self, prompts, timeout, schema):
         review = schema is dev.REVIEW
@@ -138,7 +141,8 @@ def exercise(case, mode):
             require(worker["thread_id"] != worker["reviewer_thread_id"] and proof["approved"], "invalid review")
             for key in worker.get("parts", [worker["task"]]):
                 note = f"[{key}] Evidence {expected(rpc.rows[key])} attempt {rpc.authored[key]}"
-                require(note in proof["summary"] and note in proof["review"], "incomplete evidence")
+                review = proof["review"].replace("] PASS Evidence", "] Evidence")
+                require(note in proof["summary"] and note in review, "incomplete evidence")
                 verified.append(key)
         require(sorted(verified) == sorted(rpc.rows), "missing or duplicated original")
         return dict(rpc.counts, roots=len(rpc.keys), ms=round(elapsed, 3), tasks=len(rpc.rows),

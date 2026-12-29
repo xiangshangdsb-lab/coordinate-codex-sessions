@@ -10,3 +10,4 @@
 /tests/*.py -text
 /tests/*.cjs -text
 /dist/**/*.zip binary
+/tools/planning_holdout.json -text

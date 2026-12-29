@@ -74,8 +74,10 @@ class PlannedReplay(unittest.TestCase):
         return result
 
     def pause(self):
-        with self.assertRaises(KeyboardInterrupt):
+        # Capture the signed v1.6.34 format. Resume on the current, unpatched reader.
+        with patch.object(develop, "wave_version", return_value=7), self.assertRaises(KeyboardInterrupt):
             self.invoke(False)
+        self.assertEqual(develop.load_context(self.folder)["prompt_version"], 7)
         self.input.unlink()
         self.assertEqual(self.writes, list("acd"))
         self.assertEqual(self.reviews, ["a"])
