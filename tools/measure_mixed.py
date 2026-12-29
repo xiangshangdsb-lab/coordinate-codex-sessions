@@ -8,6 +8,7 @@ scheduler but inlines every assignment. Batch uses the normal graph projection.
 import argparse
 from collections import Counter
 from contextlib import ExitStack, nullcontext
+import gc
 import hashlib
 import json
 from pathlib import Path
@@ -23,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import develop as dev
 
 PARENTS = ((), (), (), (), (0,), (1,), (2, 3), (4, 5), (6,), (7, 8))
-CASES = ("low", "mixed", "long", "extend", "recover", "scan")
+CASES = ("low", "mixed", "long", "extend", "extend_resume", "tail", "recover", "scan")
 MODES = ("serial", "full", "batch")
 RULE = "Keep the order, zero and Unicode.  \r\n".encode()
 GLOBAL = dict(goal="Build a catalog from ordered branch receipts", deliverables=["One file per branch"],
@@ -170,7 +171,8 @@ class Fixture:
             total["reply_bytes"] += len(replies[slot].encode())
             self.dispatch_event(slot, "verified", replies[slot])
             total["verified"] += 1
-            if self.case == "recover" and total["verified"] == 22:
+            if ((self.case == "recover" and total["verified"] == 22)
+                    or (self.case == "extend_resume" and total["verified"] == 19)):
                 raise Pause
         return replies
 
@@ -205,15 +207,23 @@ def exercise(case, mode):
     require(case in CASES and mode in MODES, "unknown fixture")
     totals = Counter(fetch_bytes=0, pages=0, neighbors_read=0, restarts=0)
     keys = [f"t{i}" for i in range(2 if case == "low" else 10)]
-    waves = [keys[:8], keys[8:]] if case == "extend" else [keys]
+    waves = [keys[:8], keys[8:]] if case in ("extend", "extend_resume") else [keys]
     expected = {"rules": RULE}
-    elapsed = 0
+    wave_ms, wave_turns = [], []
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         controls(stack, mode)
         base = Path(tmp).resolve()
         root = base / "project"
         root.mkdir()
         (root / "rules").write_bytes(RULE)
+        if case == "tail":
+            # Seed the same accepted first wave outside the timed interval.
+            # None of its dispatch records or original prompts go to the second wave.
+            for k in keys[:8]:
+                expected[k] = value(assignment(k, keys[:8], case),
+                                    [expected[p].decode() for p in parents(k)]).encode()
+                (root / k).write_bytes(expected[k])
+            waves = [keys[8:]]
         for index, wave in enumerate(waves):
             folder = base / f"run{index}"
             folder.mkdir()
@@ -222,6 +232,7 @@ def exercise(case, mode):
             dev.write_json(args.plan, plan)
             fixture = Fixture(plan, root, case, totals)
             with patch.object(dev, "PeerRPC", lambda *a, **kw: nullcontext(fixture)):
+                before = totals["verified"]
                 start = time.perf_counter_ns()
                 result = dict(run_dir=str(folder))
                 try:
@@ -231,7 +242,8 @@ def exercise(case, mode):
                     args.resume = True
                     result = dict(run_dir=str(folder))
                     dev.run(args, root, folder, result)
-                elapsed += time.perf_counter_ns() - start
+                wave_ms.append((time.perf_counter_ns() - start) / 1e6)
+                wave_turns.append(totals["verified"] - before)
             require(result["status"] == "applied" and result["evidence"].keys() == set(wave), "receipt")
             for k in wave:
                 again = case == "recover" and k in ("t0", "t4", "t7", "t9")
@@ -242,28 +254,38 @@ def exercise(case, mode):
                 totals["edges"] += len(parents(k))
             require({p.name: p.read_bytes() for p in root.iterdir()} == expected, "incorrect committed output")
     size = sum(v for k, v in totals.items() if k.endswith("_bytes"))
-    return dict(totals, outputs=len(keys), wire_bytes=size, ms=elapsed / 1e6,
+    return dict(totals, outputs=sum(map(len, waves)), wire_bytes=size, ms=sum(wave_ms),
+                wave_ms=wave_ms, wave_turns=wave_turns,
                 candidate=digest("".join(expected[k].decode() for k in keys)), tokens=None)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--case", action="append", choices=CASES, help="Limit to one or more cases")
+    parser.add_argument("--mode", action="append", choices=MODES, help="Limit to one or more controls")
     args = parser.parse_args()
+    modes = tuple(dict.fromkeys(args.mode or MODES))
     if args.repeat < 1:
         parser.error("positive repeat required")
-    for case in CASES:
-        times = {mode: [] for mode in MODES}
+    for case in args.case or CASES:
+        times = {mode: [] for mode in modes}
         for i in range(args.repeat):
-            for mode in MODES[i % 3:] + MODES[:i % 3]:
-                times[mode].append(exercise(case, mode)["ms"])
-        for mode in MODES:
+            offset = i % len(modes)
+            for mode in modes[offset:] + modes[:offset]:
+                gc.collect()
+                times[mode].append(exercise(case, mode)["wave_ms"])
+        for mode in modes:
+            gc.collect()
             tracemalloc.start()
             row = exercise(case, mode)
             peak = tracemalloc.get_traced_memory()[1]
             tracemalloc.stop()
             row.pop("ms")
-            print(encode(dict(case=case, mode=mode, median_ms=round(statistics.median(times[mode]), 3),
+            row.pop("wave_ms")
+            by_wave = [round(statistics.median(values), 3) for values in zip(*times[mode])]
+            total = round(statistics.median(map(sum, times[mode])), 3)
+            print(encode(dict(case=case, mode=mode, median_ms=total, wave_median_ms=by_wave,
                               python_peak_bytes=peak, **row)), flush=True)
 
 

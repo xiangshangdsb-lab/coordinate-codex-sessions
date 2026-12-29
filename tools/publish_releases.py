@@ -14,10 +14,10 @@ REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Validate both archives, but publish only the selected tags. The last is latest.
 PUBLISH_TAGS = (V1,)
 RELEASES = [
-    (V1, "混合依赖派工与按需复核",
-     "通过 depends_on 声明直接依赖。按就绪批次派工，直接传递完整上游候选，退回后重做受影响分支并整批互审。"
-     "旧计划保留原流程。回退前完成版本 7 的在途任务，不用旧版重派依赖计划。"
-     "离线十项长原文的上下文与答复等载荷比同图全量发送减少约 71%，补读全部索引后减少约 30%。"
+    (V1, "长任务上下文复用与增量恢复",
+     "大批提示按接收者展开，检查点复用已冻结上下文和已完成批次编码。每次 ACK 仍独立持久化。"
+     "同一离线八加二用例的分批协调中位耗时下降约 29%，Python 峰值分配下降约 50%。"
+     "保留原提示、权限与断点格式。支持与 v1.6.31 双向重放，恢复前仍须核实工作区和原授权。"
      "当前环境未运行真实多根对照，实际耗时、质量、约束保持率及 token 未知。"
      "DSH-Codex Task v2.2.34 保持不变。"),
     (V2, "DSH 桌面单目标派工与首轮工具就绪",
@@ -50,7 +50,7 @@ def packages():
         base = f"https://github.com/{REPO}"
         other = ("DSH-Codex Task", V2) if v1 else ("Codex Team", V1)
         restart = "新开 Codex 聊天" if v1 else "空闲时重新打开 DSH，进入新的项目聊天"
-        section = "混合依赖派工与按需复核" if v1 else "多层工具与桌面验收"
+        section = "长任务上下文复用与增量恢复" if v1 else "多层工具与桌面验收"
         notes = (f"[下载 {path.name}]({base}/releases/download/{tag}/{path.name}) · "
                  f"[另一版 {other[0]} {other[1]}]({base}/releases/tag/{other[1]})\n\n"
                  f"{summary}\n\n"

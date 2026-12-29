@@ -1,11 +1,13 @@
 """Replay V1 collaboration batches against their original peer roots."""
 
+from collections.abc import Mapping
 import hashlib
 import json
 from pathlib import Path
 import re
 import secrets
 import time
+import weakref
 
 import auto
 from peer_rpc import MissingPeerAnswers, PeerRPCError, unbound_history_failure
@@ -18,6 +20,62 @@ def _encode(value):
 
 def _digest(value):
     return hashlib.sha256(_encode(value)).hexdigest()
+
+
+_PACK_THRESHOLD = 64 * 1024
+
+
+class _PackedPrompts(Mapping):
+    """Keep one UTF-8 body per recipient. Materialize marked text only on access."""
+
+    def __init__(self, bodies, prefixes=None):
+        self._bodies = bodies
+        self._prefixes = prefixes
+
+    def __iter__(self):
+        return iter(self._bodies if self._prefixes is None else self._prefixes)
+
+    def __len__(self):
+        return len(self._bodies if self._prefixes is None else self._prefixes)
+
+    def __getitem__(self, key):
+        body = self._bodies[key]
+        if self._prefixes is not None:
+            body = self._prefixes[key] + body
+        return body.decode("utf-8", "surrogatepass")
+
+    def marked(self, pending, markers):
+        prefixes = {key: (markers[key][-1] + '\n').encode('ascii') for key in pending}
+        return _PackedPrompts(self._bodies, prefixes)
+
+
+def pack_prompts(items):
+    """Stay with ordinary mappings for short waves and drop wide strings as we go."""
+    bodies = {}
+    size = 0
+    for key, text in items:
+        if size < _PACK_THRESHOLD:
+            size += len(text)
+            if size >= _PACK_THRESHOLD:
+                bodies = {k: v.encode("utf-8", "surrogatepass") for k, v in bodies.items()}
+        bodies[key] = text if size < _PACK_THRESHOLD else text.encode("utf-8", "surrogatepass")
+    return bodies if size < _PACK_THRESHOLD else _PackedPrompts(bodies)
+
+
+def _signature(number, prompts, schema):
+    if not isinstance(prompts, _PackedPrompts):
+        return _digest([number, prompts, schema])
+    # Exactly _encode([number, prompts, schema]), without a batch-sized escape
+    # buffer. Sorting is for the signature only, never for actual delivery.
+    digest = hashlib.sha256(b'[' + _encode(number) + b',{')
+    for i, key in enumerate(sorted(prompts)):
+        if i:
+            digest.update(b',')
+        digest.update(_encode(key))
+        digest.update(b':')
+        digest.update(_encode(prompts[key]))
+    digest.update(b'},' + _encode(schema) + b']')
+    return digest.hexdigest()
 
 
 def _read(directory):
@@ -137,33 +195,69 @@ class Checkpoint:
         self.resume = resume
         if not isinstance(context, dict):
             raise ValueError('Dispatch context must be an object')
+        encoded = _encode(context)
         if resume:
-            self.data = _read(directory)
-            if _encode(self.data['context']) != _encode(context):
+            self._data = _read(directory)
+            if _encode(self._data['context']) != encoded:
                 raise ValueError('Dispatch context changed since the original run')
         else:
             if self.path.exists():
                 raise ValueError('Dispatch checkpoint already exists')
-            self.data = {'version': 1, 'context': json.loads(_encode(context)), 'batches': []}
+            self._data = {'version': 1, 'context': json.loads(encoded), 'batches': []}
+        # Context was detached from the caller or checked against a fresh read.
+        # Cache only the exact canonical suffix of a known v1 envelope.
+        self._suffix = None
+        self._sealed = []
+        self._prefix_hash = hashlib.sha256(b'{"batches":')
+        if set(self._data) == {'version', 'batches', 'context'} and type(self._data['version']) is int:
+            self._suffix = b',"context":' + encoded + b',"version":1}'
+        if not resume:
             self._save()
 
     @property
+    def data(self):
+        # A legacy caller may retain a nested reference, even after a save.
+        # From the first exposure onward validate and encode the entire state.
+        self._suffix = None
+        self._sealed.clear()
+        return self._data
+
+    @property
     def has_recorded_batch(self):
-        return self.index < len(self.data['batches'])
+        return self.index < len(self._data['batches'])
 
     def _save(self):
         # Embed the exact JSON we hashed. Replay order comes from the prompts,
         # workers and batch list, never the order of keys in a saved mapping.
-        payload = _encode(self.data)
-        checksum = hashlib.sha256(payload).hexdigest()
-        auto.write_text(self.path, '{"sha256":"%s","data":%s}\n' % (checksum, payload.decode('ascii')))
+        batches = self._data['batches']
+        if self._suffix is None or self.index != len(batches):
+            # Legacy extensions or recovery in the middle of an archive. Later
+            # signed batches must survive an update to the current batch.
+            payload = _encode(self._data)
+            checksum = hashlib.sha256(payload).hexdigest()
+            text = '{"sha256":"%s","data":%s}\n' % (checksum, payload.decode('ascii'))
+        else:
+            # Only the active batch can still receive an event. Freeze previous
+            # batches on the first subsequent write, including after a restart.
+            while len(self._sealed) < len(batches) - 1:
+                i = len(self._sealed)
+                piece = (b',' if i else b'[') + _encode(batches[i])
+                self._prefix_hash.update(piece)
+                self._sealed.append(piece.decode('ascii'))
+            live = b''.join((b',', _encode(batches[-1]), b']')) if self._sealed else _encode(batches)
+            digest = self._prefix_hash.copy()
+            digest.update(live)
+            digest.update(self._suffix)
+            text = ''.join(('{"sha256":"', digest.hexdigest(), '","data":{"batches":',
+                            *self._sealed, live.decode('ascii'), self._suffix.decode('ascii'), '}\n'))
+        auto.write_text(self.path, text)
 
     def run(self, rpc, prompts, timeout, schema, *, stage=None):
         deadline = time.monotonic() + timeout
-        batches = self.data['batches']
+        batches = self._data['batches']
         number = self.index
         self.index += 1
-        signature = _digest([number, prompts, schema])
+        signature = _signature(number, prompts, schema)
         events = getattr(rpc, 'supports_dispatch_events', False) is True
         replay = number < len(batches)
         if replay:
@@ -210,7 +304,7 @@ class Checkpoint:
                 raise PeerRPCError(reason, completed_replies=replies(), failed_turns={root: reason})
 
         def dispatch_event(root, stage, value):
-            if rpc.dispatch_event is not dispatch_event:
+            if rpc.dispatch_event is not callback():
                 return  # A late callback cannot rewrite a closed batch.
             if root not in pending:
                 raise PeerRPCError('Unexpected dispatch participant')
@@ -237,6 +331,10 @@ class Checkpoint:
             self._save()
             if previous_event:
                 previous_event(root, stage, value)
+
+        # A callback must not pin the whole checkpoint and previous prompts
+        # through a self-referential closure until cyclic GC runs.
+        callback = weakref.ref(dispatch_event)
 
         def merge_answers(result, *, complete):
             changed = False
@@ -358,7 +456,10 @@ class Checkpoint:
                 self._save()
 
         if pending:
-            outgoing = {root: markers[root][-1] + '\n' + prompts[root] for root in pending}
+            if isinstance(prompts, _PackedPrompts):
+                outgoing = prompts.marked(pending, markers)
+            else:
+                outgoing = {root: markers[root][-1] + '\n' + prompts[root] for root in pending}
             try:
                 if events:
                     rpc.dispatch_event = dispatch_event

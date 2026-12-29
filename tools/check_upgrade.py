@@ -24,7 +24,7 @@ PROGRESS_INTERVAL = 30
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.30", V1),
+    ("codex-team", "v1.6.31", V1),
     ("dsh-codex-task", "v2.2.33", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
@@ -433,6 +433,35 @@ def verify_routing_change(home, before, guidance, *, retain):
     return expected
 
 
+def check_dispatch_replay(home, folder, step):
+    """Read and extend a synthetic checkpoint with each installed V1 edition."""
+    invoke(home, "-I", "-c", r"""
+from pathlib import Path
+from types import SimpleNamespace
+import sys
+sys.path.insert(0, sys.argv[1])
+import develop_checkpoint as cp
+folder, step = Path(sys.argv[2]), int(sys.argv[3])
+folder.mkdir(exist_ok=True)
+text = "branch-\U0001f34e\r\n" * 10000
+checkpoint = cp.Checkpoint(folder, {"goal": text}, resume=step > 0)
+calls = []
+def answer(prompts, timeout, schema):
+    calls.append(list(prompts))
+    return {key: key for key in prompts}
+for index in range(min(step + 1, 2)):
+    prompts = {key: text + key + str(index) for key in ("z", "a")}
+    if hasattr(cp, "pack_prompts"):
+        prompts = cp.pack_prompts(prompts.items())
+    result = checkpoint.run(SimpleNamespace(run_turns=answer), prompts, 30, {},
+                            stage="review" if index else "author")
+    if result != {"z": "z", "a": "a"}:
+        raise AssertionError("lost installed reply")
+if calls != ([["z", "a"]] if step < 2 else []):
+    raise AssertionError("unexpected installed replay")
+""", home / SKILL / "scripts", folder, str(step))
+
+
 def test_edition(root, name, previous, current, dist, *, bundled=False):
     dsh = name == "dsh-codex-task"
     old, old_payload = release(dist / previous / (name + ".zip"), root / "旧版本 解压", False)
@@ -444,12 +473,17 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
         profile = home / ("profiles/desktop/cordis.patch.yml" if dsh else "AGENTS.md")
         profile.parent.mkdir(parents=True)
         profile.write_bytes(NOTES + (b"---\r\n- id: existing\r\n  disabled: true\r\n...\r\n" if dsh else b""))
+        replay = root / "dispatch-replay"
         if upgrade:
             install(home, old, dsh)
+            if not dsh:
+                check_dispatch_replay(home, replay, 0)
             verify(home, old_payload, dsh)
             preserve_edit(home, new, dsh, "scripts/peer_rpc.py" if dsh else "scripts/auto.py", upgrading=True)
         install(home, new, dsh)
         count = verify(home, payload, dsh)
+        if upgrade and not dsh:
+            check_dispatch_replay(home, replay, 1)
         before = files(home)
         install(home, new, dsh)
         check(before == files(home), "release reinstall changed bytes")
@@ -489,12 +523,17 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
             elif not dsh and previous == "v1.6.29":
                 desktop = {HOST_PROBE: payload[HOST_PROBE]}
             verify(home, old_payload, dsh, retained_sidebar=retained, retained_desktop=desktop)
+            if not dsh:
+                check_dispatch_replay(home, replay, 2)
             if retained:
                 print("  v2.2.32 retained one byte-identical untracked Windows sidebar helper")
             install(home, new, dsh)
             verify(home, payload, dsh)
             check(files(home / SKILL) == {k[len(SKILL) + 1:]: v for k, v in before.items()
                                           if k.startswith(SKILL + "/")}, "round-trip payload changed")
+            if not dsh:
+                check_dispatch_replay(home, replay, 3)
+                print("  Installed checkpoint upgrade and rollback replay passed")
             print(f"  {previous} rollback, edit protection and re-upgrade passed")
         print(f"  {home.name}: {count} installed hashes, routing, reinstall and edit protection passed")
 
