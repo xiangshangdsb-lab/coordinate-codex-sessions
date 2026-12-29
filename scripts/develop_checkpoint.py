@@ -115,8 +115,11 @@ class Checkpoint:
         return self.index < len(self.data['batches'])
 
     def _save(self):
-        auto.write_json(self.path, {'sha256': _digest(self.data), 'data': self.data},
-                        ensure_ascii=True)
+        # Embed the exact JSON we hashed. Replay order comes from the prompts,
+        # workers and batch list, never the order of keys in a saved mapping.
+        payload = _encode(self.data)
+        checksum = hashlib.sha256(payload).hexdigest()
+        auto.write_text(self.path, '{"sha256":"%s","data":%s}\n' % (checksum, payload.decode('ascii')))
 
     def run(self, rpc, prompts, timeout, schema, *, stage=None):
         deadline = time.monotonic() + timeout
