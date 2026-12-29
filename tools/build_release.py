@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from install_codex import FILES
 from install_dsh import runtime_files
 
-V1, V2 = "v1.6.26", "v2.2.34"
+V1, V2 = "v1.6.27", "v2.2.34"
 DSH_README = f"""# DSH-Codex Task {V2}
 
 在解压目录运行 `python -X utf8 scripts/install_dsh.py` 安装或升级。重新打开 DSH，在项目聊天中给出目标。
@@ -53,6 +53,13 @@ DSH_TESTS = (
 
 def dsh_files():
     payload = runtime_files(ROOT)
+    if V2 == "v2.2.34":
+        # Preserve the published DSH replay module across the V1-only cleanup.
+        prior = (ROOT / "dist/v2.2.33/dsh-codex-task.zip").read_bytes()
+        if hashlib.sha256(prior).hexdigest() != "87e5f4d0732687c2cdf9de3fbaa61146119ecf2fd3cb069e1b185cda2147236d":
+            raise ValueError("SHA256 mismatch for dist/v2.2.33/dsh-codex-task.zip")
+        with zipfile.ZipFile(BytesIO(prior)) as source:
+            payload["scripts/desktop_replay.py"] = source.read("dsh-codex-task/scripts/desktop_replay.py")
     payload.update({rel: (ROOT / rel).read_bytes() for rel in DSH_TESTS})
     payload["README.md"] = DSH_README.encode("utf-8")
     return payload

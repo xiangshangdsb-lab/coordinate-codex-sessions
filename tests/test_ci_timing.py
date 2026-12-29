@@ -180,12 +180,23 @@ class BundleTiming(unittest.TestCase):
             return process
 
         self.assertEqual(check_upgrade.BUNDLE_SECONDS, 240)
-        with patch.object(check_upgrade, "BUNDLE_SECONDS", 2), \
+        # The install probe and four fresh interpreters share this synthetic
+        # deadline. On Windows their cold starts alone can exceed two seconds.
+        # Keep the actual sleeping processes, timeout and reaping assertions.
+        limit = 10 if os.name == "nt" else 4
+        with patch.object(check_upgrade, "BUNDLE_SECONDS", limit), \
                 patch.object(subprocess, "Popen", side_effect=observe), \
+                patch.object(subprocess, "run", wraps=subprocess.run) as launches, \
                 patch.object(check_upgrade, "PROGRESS_INTERVAL", .2):
             with self.assertRaisesRegex(AssertionError, "timed out"):
                 self.check_bundle(parallel=True)
         self.assertEqual(len(processes), 5)
+        budgets = [call.kwargs["timeout"] for call in launches.call_args_list]
+        self.assertEqual(len(budgets), 5)
+        self.assertLessEqual(budgets[0], limit)
+        for remaining in budgets[1:]:
+            self.assertGreater(remaining, 0)
+            self.assertLess(remaining, budgets[0], "worker restarted the probe's budget")
         self.assertEqual(processes[0].returncode, 0)
         self.assertIn("shell", processes[0].args)
         self.assertEqual({p.args[-1] for p in processes[1:]}, {"main", "receipts", "schedule", "research"})

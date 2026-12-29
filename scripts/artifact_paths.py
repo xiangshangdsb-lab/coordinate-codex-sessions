@@ -4,6 +4,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 
@@ -49,6 +50,7 @@ def _names(directory, limit):
 def _entries(store, exports):
     # One budget across both trees, including the cost of long paths.
     records = {}
+    previews = {}
     remaining = 4_000_000
 
     def visit(directory, key):
@@ -65,10 +67,15 @@ def _entries(store, exports):
                 info = path.lstat()
                 folder = stat.S_ISDIR(info.st_mode)
                 _require(not files.linked(info) and
-                         (folder or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1)))
+                         (folder or (stat.S_ISREG(info.st_mode) and info.st_nlink in (1, 2))))
                 child = key + (item.name,)
                 _require(child not in records)
                 identity = files.identity(info)
+                if not folder and info.st_nlink == 2:
+                    _require(key[:-1] in (('exports',), ('exports', 'latest')) and
+                             re.fullmatch(r'[0-9a-f]{64}', key[-1]) and
+                             re.fullmatch(r'presentation-export-slide-[1-9][0-9]*\.png', item.name))
+                    previews.setdefault(tuple(identity), []).append((len(key), item.name))
                 records[child] = (identity, info.st_mode, info.st_size, info.st_mtime_ns,
                                   info.st_ctime_ns, info.st_nlink, getattr(info, 'st_file_attributes', 0))
                 if folder:
@@ -81,6 +88,8 @@ def _entries(store, exports):
     visit(store, ('store',))
     _require(records)
     visit(exports, ('exports',))
+    for names in previews.values():
+        _require(len(names) == 2 and names[0][0] != names[1][0] and names[0][1] == names[1][1])
     return records
 
 
