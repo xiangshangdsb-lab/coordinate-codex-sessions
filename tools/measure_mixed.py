@@ -1,235 +1,270 @@
-"""Stress mixed route scheduling with SQLite and synthetic peers.
+"""Offline V1 coordinator fixture. No model, host, user data or inferred tokens.
 
-Run this same script with --root pointing at each checkout. Each sample builds
-a new board, completes it, and replays it once. Timing includes SQL tracing and
-the independent safety checks. No models, token counters or paid APIs are used.
+Run python -I -B tools/measure_mixed.py --repeat 5 in the source checkout.
+Each mode uses the same proposals, independent review oracle and file transaction.
+Serial limits each checkpoint batch to one participant. Full keeps the dependency
+scheduler but inlines every assignment. Batch uses the normal graph projection.
 """
 import argparse
-from contextlib import closing
+from collections import Counter
+from contextlib import ExitStack, nullcontext
+import hashlib
 import json
 from pathlib import Path
-import sqlite3
-from statistics import median
+import statistics
 import sys
-from uuid import UUID
+import tempfile
+import time
+import tracemalloc
+from types import SimpleNamespace
+from unittest.mock import patch
 
-import measure_efficiency as baseline
-from measure_efficiency import require
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import develop as dev
 
-
-ALIASES = "abcdefgh"
-
-
-def route_id(index):
-    return f"route{index:03d}"
-
-
-def evidence(name):
-    return "data observations 证据\n" * 220 + name + " END-EVIDENCE"
-
-
-def route_spec(index, count):
-    # Start with independent tasks, then combine chains, forks, and joins.
-    # The last route always needs the complete evidence of 16 predecessors.
-    name = route_id(index)
-    if index < 16:
-        dependencies = []
-    elif index == count - 1:
-        dependencies = list(range(index - 16, index))
-    else:
-        dependencies = [index - 16]
-        if index % 3:
-            dependencies.append(index - 13)
-        if index >= 32 and index % 2:
-            dependencies.append(index - 29)
-        if index >= 48 and index % 5 == 0:
-            dependencies.append(index - 43)
-    resources = []
-    if index % 5:
-        prefix = "Shared" if index % 2 else "shared"
-        resources.append(f"{prefix}-{index % 7}")
-    if index % 4 == 0:
-        resources.append(f"core-{(index // 4) % 3}")
-    route = {
-        "id": name,
-        "question": "Preserve every condition 约束\n" * 96 + name + " END-QUESTION",
-        "deliverable": "Test all paths\n" * 24 + name + " END-DELIVERABLE",
-        "acceptance": "Check evidence 约束\n" * 36 + name + " END-ACCEPT",
-        "depends": [route_id(i) for i in sorted(dependencies)],
-        "resource": resources,
-    }
-    if index % 3:
-        route["assignee"] = ALIASES[(index * 5 + 1) % len(ALIASES)]
-    return route
+PARENTS = ((), (), (), (), (0,), (1,), (2, 3), (4, 5), (6,), (7, 8))
+CASES = ("low", "mixed", "long", "extend", "recover", "scan")
+MODES = ("serial", "full", "batch")
+RULE = "Keep the order, zero and Unicode.  \r\n".encode()
+GLOBAL = dict(goal="Build a catalog from ordered branch receipts", deliverables=["One file per branch"],
+              acceptance=["UTF-8, exact evidence", "Never edit rules", "Use only declared parents"])
 
 
-def project(count):
-    return {
-        "goal": "Keep constraints across all routes 约束\n" * 600 + "END-GOAL",
-        "acceptance": "Check each merge 复核\n" * 120 + "END-PROJECT-ACCEPTANCE",
-        "routes": [route_spec(i, count) for i in reversed(range(count))],
-        "peers": [{"alias": alias} for alias in ALIASES],
-    }
+def require(ok, message):
+    if not ok:
+        raise AssertionError(message)
 
 
-def check_resources(path):
-    # This read-only snapshot is deliberately separate from traced board SQL.
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        collision = db.execute(
-            "SELECT r.name FROM resources r JOIN tasks t ON r.task_id=t.id "
-            "WHERE t.state='active' GROUP BY r.name HAVING count(*)>1"
-        ).fetchone()
-        require(collision is None, f"Concurrent active claims on {collision}")
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def mixed(folder, traffic, raw):
-    routes = {route["id"]: route for route in raw["routes"]}
-    count = len(routes)
-    metrics = traffic.counts
-    metrics["input_plan_sha256"] = baseline.digest(raw)
-    metrics.update(
-        tasks=count,
-        edges=sum(len(route["depends"]) for route in routes.values()),
-        assigned=sum("assignee" in route for route in routes.values()),
-        resource_tasks=sum(bool(route["resource"]) for route in routes.values()),
-        distinct_resources=len({name.casefold() for route in routes.values() for name in route["resource"]}),
-    )
-    plan = auto.normalize(raw, folder)
-    database = folder / "board.sqlite3"
-    accepted, authors, markers = set(), {}, set()
-    # The fixture Host creates UUIDs sequentially, in participant order.
-    actors = {str(UUID(int=i)): alias for i, alias in enumerate(ALIASES, start=1)}
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
 
-    def answer(data):
-        context = data["context"]
-        name = data["route"]["id"]
-        route = routes[name]
-        require(data["goal"] == raw["goal"] and data["acceptance"] == raw["acceptance"]
-                and data["route"] == route, f"Project or route constraints changed for {name}")
-        metrics["project_and_route_context_checked"] += 1
-        incoming = context["cross_route_context"]
-        require(sorted(row["from_route"] for row in incoming) == sorted(route["depends"]),
-                f"Dependency set changed for {name}")
-        for row in incoming:
-            source = row["from_route"]
-            expected = evidence(source)
-            require(source in accepted and row["review_state"] == "accepted",
-                    f"Unaccepted dependency {source} for {name}")
-            require(row["findings"] == expected and row["evidence"] == [
-                {"reference": "fixture", "observation": expected}
-            ], f"Dependency evidence changed from {source} to {name}")
-            metrics["dependency_evidence_checked"] += 1
-        if "submission" in context:
-            require(context["worker"] == authors[name] and name not in accepted,
-                    f"Invalid or repeated review of {name}")
-            require(context["submission"] == work(context, findings=evidence(name)),
-                    f"Submission changed before review of {name}")
-            metrics["review_submission_checked"] += 1
-            accepted.add(name)
-            return review(context, note="Independent review " + name + " END-REVIEW")
-        require(set(data["known_routes"]) == routes.keys(), f"Incomplete handoff targets for {name}")
-        return work(context, findings=evidence(name))
 
-    class Peer(Host):
-        team_members = True
-        supports_dispatch_events = True
-        dispatch_event = None
+def parents(key):
+    return ["t" + str(i) for i in PARENTS[int(key[1:])]]
 
-        def run_turns(self, prompts, **options):
-            traffic.record(prompts, options["output_schema"])
-            metrics["max_batch"] = max(metrics["max_batch"], len(prompts))
-            check_resources(database)
-            metrics["resource_snapshot_checks"] += 1
-            resources = set()
-            for thread, prompt in prompts.items():
-                marker, _, body = prompt.partition("\n")
-                require(marker not in markers, f"Repeated dispatch {marker}")
-                markers.add(marker)
-                actor = actors[thread]
-                require(body.startswith(f"You are peer {actor} "), f"Prompt addressed to wrong peer {actor}")
-                data = json.loads(prompt.partition("Project task: ")[2])
-                route = data["route"]
-                name = route["id"]
-                require(accepted.issuperset(route["depends"]), f"Premature dispatch of {name}")
-                if "submission" in data["context"]:
-                    require(authors[name] != actor, f"Worker reviewed own submission for {name}")
-                else:
-                    require(name not in authors and route.get("assignee", actor) == actor,
-                            f"Duplicate or misassigned work for {name}")
-                    authors[name] = actor
-                    for resource in route["resource"]:
-                        key = resource.strip().casefold()
-                        require(key not in resources, f"Concurrent dispatches on {key}")
-                        resources.add(key)
-                if self.dispatch_event:
-                    self.dispatch_event(thread, "sending", None)
-                    self.dispatch_event(thread, "started", "T" + marker.rsplit("-", 1)[-1])
-            replies = super().run_turns(prompts, **options)
-            if self.dispatch_event:
-                for thread, output in replies.items():
-                    self.dispatch_event(thread, "verified", output)
-            return replies
 
-        def find_turn(self, *args, **kwargs):
-            metrics["history_lookups"] += 1
-            raise ValueError("Unexpected history lookup in completed replay or healthy dispatch")
+def assignment(key, wave, case):
+    count = 1 if case == "low" else 40 if case == "mixed" else 1800
+    source = ("\t分支/" + key + " 🐈0\r\n") * count
+    return dict(id=key, goal="  " + source + " END " + key + "  ", files=[key],
+                read_files=["rules", *parents(key)], depends_on=[k for k in parents(key) if k in wave],
+                acceptance=["Keep the tail " + key, "Retain embedded CRLF and spaces  "])
 
-    def run():
-        return auto_run.run(plan, folder, Peer(answer), timeout_seconds=180, poll_interval=0)
 
-    with baseline.board_metrics(metrics):
-        result = run()
-        require(result["status"] == "completed", result["message"])
-        require(accepted == authors.keys() == routes.keys() and len(result["routes"]) == count
-                and len(result["discussion"]) == count, "Missing work or independent reviews")
-        for item in result["routes"]:
-            name = item["id"]
-            require(item["result"] == evidence(name) and item["owner"] == authors[name]
-                    and item["reviewer"] != item["owner"], f"Incorrect or unreviewed result for {name}")
-            require(item["state"] == "accepted" and item["attempt"] == 1, f"Unexpected retry of {name}")
-        replay = run()
-        require(replay["status"] == "completed" and replay["routes"] == result["routes"]
-                and replay["discussion"] == result["discussion"], "Completed replay changed the results")
-        require(len(markers) == len(traffic.calls) == 2 * count and metrics["history_lookups"] == 0,
-                "Unexpected host traffic")
-    metrics["db_bytes"] = database.stat().st_size
-    metrics["max_prompt_chars"] = max(len(prompt) for prompt, _ in traffic.calls)
-    return result["routes"], result["discussion"]
+def value(task, inputs):
+    return digest(task["goal"] + "|" + "|".join(inputs))
+
+
+class Pause(Exception):
+    pass
+
+
+class Fixture:
+    supports_dispatch_events = True
+    dispatch_event = None
+
+    def __init__(self, plan, root, case, totals):
+        self.rows = {t["id"]: t for t in plan["tasks"]}
+        self.slots = iter(self.rows)
+        self.root, self.case, self.counts = root, case, totals
+        self.latest = {}
+        self.authored = Counter()
+        self.reviewed = Counter()
+
+    def start_root(self, **kwargs):
+        return next(self.slots)
+
+    def resume_root(self, root, **kwargs):
+        return root
+
+    def prepare_wave(self, tasks):
+        require(tasks == list(self.rows.values()), "plan fidelity")
+
+    def check_neighbor(self, data, k, item):
+        offset = item["offset"]
+        pieces = []
+        while offset is not None:
+            request = dict(sha256=data["index_sha256"], offset=offset)
+            reply = self.review_batch.read(request)
+            self.counts["fetch_bytes"] += len(encode(request).encode()) + len(reply.encode())
+            self.counts["pages"] += 1
+            part = json.loads(reply)
+            require(part["offset"] == offset and part["sha256"] == data["index_sha256"], "wrong page")
+            pieces.append(part["text"])
+            offset = part["next_offset"]
+        raw = "".join(pieces)
+        require(digest(raw) == part["item_sha256"] and
+                json.loads(raw) == dict(assignment=self.rows[k], proposal=self.latest[k]), "page fidelity")
+        self.counts["neighbors_read"] += 1
+
+    def answer(self, slot, data, reviewing):
+        task = data["review_assignment" if reviewing else "your_assignment"]
+        key = task["id"]
+        team = data["team_plan"]
+        require(all(team[k] == v for k, v in GLOBAL.items()) and task == self.rows[key], "lost constraint")
+        require((key != slot) == reviewing, "invalid assignment")
+        related = set(task["depends_on"]) | {k for k, row in self.rows.items() if key in row["depends_on"]}
+        rows = {row["id"]: row for row in team["tasks"]}
+        require(rows.keys() == self.rows.keys() - {key}, "incomplete roster")
+        for k in related:
+            require(rows[k] == self.rows[k], "missing contract")
+        if reviewing:
+            self.reviewed[key] += 1
+            require(data["proposal"] == self.latest[key], "stale review")
+            for k in related:
+                require(data["neighbors"][k] == self.latest[k], "missing evidence")
+            if self.case == "scan":
+                for k, item in data["neighbors"].items():
+                    if "offset" in item:
+                        self.check_neighbor(data, k, item)
+            inputs = [data["neighbors"][k]["edits"][0]["after"] if k in self.rows
+                      else (self.root / k).read_bytes().decode() for k in parents(key)]
+            expected = digest(task["goal"] + "|" + "|".join(inputs))
+            approved = data["proposal"] == dict(
+                outcome="edit", summary="Evidence " + key + " " + digest(task["goal"]),
+                edits=[dict(path=key, before="", after=expected)])
+            return dict(approved=approved, reason="Checked " + key if approved else "Recompute source digest")
+
+        self.authored[key] += 1
+        require(data.get("upstream", {}) == {k: self.latest[k] for k in task["depends_on"]}, "wrong parent")
+        inputs = []
+        for k in parents(key):
+            if k in self.rows:
+                inputs.append(data["upstream"][k]["edits"][0]["after"])
+            else:
+                # A later wave must consume the committed file, not an archived prompt.
+                inputs.append((self.root / k).read_bytes().decode())
+        require(data["baseline_sha256"]["rules"] == dev.sha(RULE), "wrong shared input")
+        after = value(task, inputs)
+        if self.case == "recover" and key == "t0" and self.authored[key] == 1:
+            after = "stale"
+        return dict(outcome="edit", summary="Evidence " + key + " " + digest(task["goal"]),
+                    edits=[dict(path=key, before="", after=after)])
+
+    def run_turns(self, prompts, timeout, schema):
+        reviewing = schema is dev.REVIEW
+        total = self.counts
+        total["batches"] += 1
+        replies = {}
+        for slot, prompt in prompts.items():
+            if not reviewing:
+                require(not set(parents(slot)).intersection(prompts), "concurrent dependency")
+            total["review_bytes" if reviewing else "author_bytes"] += len(prompt.encode())
+            total["schema_bytes"] += len(encode(schema).encode())
+            self.dispatch_event(slot, "sending", None)
+            total["acks"] += 1
+            turn = f"turn-{total['acks']}"
+            self.dispatch_event(slot, "started", turn)
+            if self.case == "recover":
+                self.dispatch_event(slot, "started", turn)
+                total["duplicate_acks"] += 1
+            data = json.loads(prompt[prompt.index('{"team_plan":'):])
+            result = self.answer(slot, data, reviewing)
+            if not reviewing:
+                self.latest[slot] = result
+            replies[slot] = encode(result)
+            total["reply_bytes"] += len(replies[slot].encode())
+            self.dispatch_event(slot, "verified", replies[slot])
+            total["verified"] += 1
+            if self.case == "recover" and total["verified"] == 22:
+                raise Pause
+        return replies
+
+
+def controls(stack, mode):
+    run, brief, batch = dev.Checkpoint.run, dev.brief, dev.review_batch
+
+    def serial(cp, rpc, prompts, timeout, schema, **kwargs):
+        replies = {}
+        for key, prompt in prompts.items():
+            replies.update(run(cp, rpc, {key: prompt}, timeout, schema, **kwargs))
+        return replies
+
+    def full(*args, **kwargs):
+        kwargs["review"] = True
+        return brief(*args, **kwargs)
+
+    def inline(*args):
+        bundle = batch(*args)
+        if isinstance(bundle, dev.IndexedReview):
+            bundle.bundles.clear()
+        return bundle
+
+    if mode == "serial":
+        stack.enter_context(patch.object(dev.Checkpoint, "run", serial))
+    if mode == "full":
+        stack.enter_context(patch.object(dev, "brief", full))
+        stack.enter_context(patch.object(dev, "review_batch", inline))
+
+
+def exercise(case, mode):
+    require(case in CASES and mode in MODES, "unknown fixture")
+    totals = Counter(fetch_bytes=0, pages=0, neighbors_read=0, restarts=0)
+    keys = [f"t{i}" for i in range(2 if case == "low" else 10)]
+    waves = [keys[:8], keys[8:]] if case == "extend" else [keys]
+    expected = {"rules": RULE}
+    elapsed = 0
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        controls(stack, mode)
+        base = Path(tmp).resolve()
+        root = base / "project"
+        root.mkdir()
+        (root / "rules").write_bytes(RULE)
+        for index, wave in enumerate(waves):
+            folder = base / f"run{index}"
+            folder.mkdir()
+            plan = dict(GLOBAL, tasks=[assignment(k, wave, case) for k in reversed(wave)])
+            args = SimpleNamespace(plan=base / "input.json", resume=False, codex="unused", timeout=120)
+            dev.write_json(args.plan, plan)
+            fixture = Fixture(plan, root, case, totals)
+            with patch.object(dev, "PeerRPC", lambda *a, **kw: nullcontext(fixture)):
+                start = time.perf_counter_ns()
+                result = dict(run_dir=str(folder))
+                try:
+                    dev.run(args, root, folder, result)
+                except Pause:
+                    totals["restarts"] += 1
+                    args.resume = True
+                    result = dict(run_dir=str(folder))
+                    dev.run(args, root, folder, result)
+                elapsed += time.perf_counter_ns() - start
+            require(result["status"] == "applied" and result["evidence"].keys() == set(wave), "receipt")
+            for k in wave:
+                again = case == "recover" and k in ("t0", "t4", "t7", "t9")
+                require(fixture.authored[k] == 1 + again and
+                        fixture.reviewed[k] == 1 + (case == "recover"), "redundant or missing dispatch")
+                task = assignment(k, wave, case)
+                expected[k] = value(task, [expected[p].decode() for p in parents(k)]).encode()
+                totals["edges"] += len(parents(k))
+            require({p.name: p.read_bytes() for p in root.iterdir()} == expected, "incorrect committed output")
+    size = sum(v for k, v in totals.items() if k.endswith("_bytes"))
+    return dict(totals, outputs=len(keys), wire_bytes=size, ms=elapsed / 1e6,
+                candidate=digest("".join(expected[k].decode() for k in keys)), tokens=None)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
-    parser.add_argument("--routes", type=int, default=128)
     parser.add_argument("--repeat", type=int, default=3)
     args = parser.parse_args()
-    if not 32 <= args.routes <= 128 or args.repeat < 1:
-        parser.error("Use 32–128 routes and a positive repeat count")
-    root = args.root.resolve()
-    modules = ("auto", "auto_run", "board", "peer_rpc")
-    if (not all((root / "scripts" / f"{module}.py").is_file() for module in modules)
-            or not (root / "tests" / "test_research_reliability.py").is_file()):
-        parser.error(f"Expected a complete source checkout at {root}")
-    sys.path[:0] = [str(root / subdir) for subdir in ("scripts", "tests")]
-    global auto, auto_run, Host, review, work
-    import auto
-    import auto_run
-    import board
-    from test_research_reliability import Host, review, work
-
-    # Both the probe and its instrumentation must see the selected checkout.
-    baseline.auto, baseline.board = auto, board
-    raw = project(args.routes)
-    rows = [baseline.measure(lambda folder, traffic: mixed(folder, traffic, raw), None)
-            for _ in range(args.repeat)]
-    metrics = rows[0][0]
-    require(all(row == metrics for row, _ in rows), "Nonrepeatable counts or evidence for mixed scheduling")
-    medians = {}
-    for key in rows[0][1]:
-        samples = [sample[key] for _, sample in rows]
-        medians[key] = None if None in samples else round(median(samples), 3)
-    print(json.dumps(dict(scenario=f"mixed_{args.routes}", repeat=args.repeat, **metrics, medians=medians),
-                     sort_keys=True))
+    if args.repeat < 1:
+        parser.error("positive repeat required")
+    for case in CASES:
+        times = {mode: [] for mode in MODES}
+        for i in range(args.repeat):
+            for mode in MODES[i % 3:] + MODES[:i % 3]:
+                times[mode].append(exercise(case, mode)["ms"])
+        for mode in MODES:
+            tracemalloc.start()
+            row = exercise(case, mode)
+            peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+            row.pop("ms")
+            print(encode(dict(case=case, mode=mode, median_ms=round(statistics.median(times[mode]), 3),
+                              python_peak_bytes=peak, **row)), flush=True)
 
 
 if __name__ == "__main__":

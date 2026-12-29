@@ -14,9 +14,10 @@ REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Validate both archives, but publish only the selected tags. The last is latest.
 PUBLISH_TAGS = (V1,)
 RELEASES = [
-    (V1, "公开宿主探测与派工回执校验",
-     "新增 --probe-host，区分协议声明、授权本机目录和有效权限。受限工作环境在创建根之前停止。"
-     "部分启动保留确认范围，拒绝跨批次复用回合、带错误的完成回执和已报告模型改派的复核。"
+    (V1, "混合依赖派工与按需复核",
+     "通过 depends_on 声明直接依赖。按就绪批次派工，直接传递完整上游候选，退回后重做受影响分支并整批互审。"
+     "旧计划保留原流程。回退前完成版本 7 的在途任务，不用旧版重派依赖计划。"
+     "离线十项长原文的上下文与答复等载荷比同图全量发送减少约 71%，补读全部索引后减少约 30%。"
      "当前环境未运行真实多根对照，实际耗时、质量、约束保持率及 token 未知。"
      "DSH-Codex Task v2.2.34 保持不变。"),
     (V2, "DSH 桌面单目标派工与首轮工具就绪",
@@ -49,7 +50,7 @@ def packages():
         base = f"https://github.com/{REPO}"
         other = ("DSH-Codex Task", V2) if v1 else ("Codex Team", V1)
         restart = "新开 Codex 聊天" if v1 else "空闲时重新打开 DSH，进入新的项目聊天"
-        section = "公开宿主探测与派工回执校验" if v1 else "多层工具与桌面验收"
+        section = "混合依赖派工与按需复核" if v1 else "多层工具与桌面验收"
         notes = (f"[下载 {path.name}]({base}/releases/download/{tag}/{path.name}) · "
                  f"[另一版 {other[0]} {other[1]}]({base}/releases/tag/{other[1]})\n\n"
                  f"{summary}\n\n"

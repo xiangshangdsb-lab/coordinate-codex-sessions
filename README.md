@@ -10,7 +10,7 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.30](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.30/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| Codex | [Codex Team v1.6.31](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.31/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
 | DeepSeek Harness | [DSH-Codex Task v2.2.34](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.34/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
@@ -29,7 +29,9 @@
 
 ## 本次更新
 
-**Codex Team v1.6.30 增加宿主预检。** 在解压目录运行 `python -B scripts/develop.py --workspace . --probe-host`，默认不启动服务或业务回合。可切换到本机协议导出，或在获授权的本机查询模型及权限配置目录。探测不授予派工权限。[入口、阻塞原因与恢复](references/development.md#宿主预检) · [两任务小批次验收](references/verification.md#探测与小批次验收)
+**Codex Team v1.6.31 支持混合依赖派工。** 一批十项中，互不依赖的任务一起发，依赖新接口的任务收到上游完整提案后再开始。上游被退回时，只重做受影响的分支，整批重新互审。共享只读资料无需反复转发各分支原文。[示例和兼容范围](references/development.md#混合依赖与交接)
+
+**宿主预检。** 在解压目录运行 `python -B scripts/develop.py --workspace . --probe-host`，默认不启动服务或业务回合。可切换到本机协议导出，或在获授权的本机查询模型及权限配置目录。探测不授予派工权限。[入口、阻塞原因与恢复](references/development.md#宿主预检) · [两任务小批次验收](references/verification.md#探测与小批次验收)
 
 每批可分配十项独立任务。创建根时中断，状态里能看到已确认数量和未确认任务。模型改派、完成回执带错误或回合编号跨批复用时，相关答复不再计入批准。
 
@@ -41,7 +43,7 @@
 
 十项是计划上限。宿主决定能同时运行多少个根。当前工作模式没有可核实的同权根派工接口，真实并发、用量和任务质量未测。DSH-Codex Task 仍为 v2.2.34，安装包不变。
 
-[桌面专员用法](references/desktop-tools.md) · [本版验收](references/verification.md#本版验收) · [版本与校验值](CHANGELOG.md#公开宿主探测与派工回执校验) · [组员提醒](references/development.md#组员完成提醒) · [用量记录](references/development.md#可选用量统计)
+[桌面专员用法](references/desktop-tools.md) · [本版验收](references/verification.md#本版验收) · [版本与校验值](CHANGELOG.md#混合依赖派工与按需复核) · [组员提醒](references/development.md#组员完成提醒) · [用量记录](references/development.md#可选用量统计)
 
 ### 大任务板和旧版回退
 

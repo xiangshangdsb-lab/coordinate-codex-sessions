@@ -37,25 +37,70 @@ PROPOSAL = obj({"outcome": {"type": "string", "enum": ["edit", "satisfied", "blo
 REVIEW = obj({"approved": {"type": "boolean"}, "reason": TEXT})
 
 
-def outcomes(record, scope):
+def plan_text(value, label, exact):
+    trimmed = nonempty(value, label)
+    return value if exact else trimmed
+
+
+def outcomes(record, scope, exact=False):
     result = {}
     for key in ("deliverables", "acceptance"):
         if key in record:
             items = record[key]
             if not isinstance(items, list) or not items:
                 raise ValueError(f"{scope}.{key} must be a non-empty list")
-            result[key] = [nonempty(item, f"{scope}.{key}") for item in items]
+            result[key] = [plan_text(item, f"{scope}.{key}", exact) for item in items]
     return result
+
+
+def has_graph(tasks):
+    return any(isinstance(task, dict) and "depends_on" in task for task in tasks)
+
+
+def ready_tasks(tasks, complete):
+    return [t["id"] for t in tasks if t["id"] not in complete
+            and all(parent in complete for parent in t.get("depends_on", ()))]
+
+
+def validate_graph(tasks):
+    owners = {rel: t["id"] for t in tasks for rel in t["files"]}
+    names = {t["id"] for t in tasks}
+    paths = {}
+    for task in tasks:
+        label = task["id"]
+        parents = task.get("depends_on", [])
+        if (not isinstance(parents, list) or len(parents) >= len(tasks)
+                or any(not isinstance(k, str) or k not in names or k == label for k in parents)
+                or len(set(parents)) != len(parents)):
+            raise ValueError(f"{label}.depends_on must list distinct other task IDs")
+        for rel in (*task["files"], *task.get("read_files", ())):
+            key = rel.casefold()
+            if paths.setdefault(key, rel) != rel:
+                raise ValueError(f"Conflicting path spelling: {rel}")
+            writer = owners.get(rel)
+            if writer and writer != label and writer not in parents:
+                raise ValueError(f"{label} must include {writer} in depends_on to read {rel}")
+    for path in paths:
+        parts = path.split("/")
+        if any("/".join(parts[:i]) in paths for i in range(1, len(parts))):
+            raise ValueError(f"Overlapping file and directory: {paths[path]}")
+    complete = set()
+    while len(complete) < len(tasks):
+        ready = ready_tasks(tasks, complete)
+        if not ready:
+            raise ValueError("Cyclic depends_on graph")
+        complete.update(ready)
 
 
 def parse_plan(data):
     if not isinstance(data, dict):
         raise ValueError("Expected a plan JSON object")
     reject_misplaced_profile(data, "plan")
-    goal = nonempty(data.get("goal"), "goal")
     tasks = data.get("tasks")
     if not isinstance(tasks, list) or not 2 <= len(tasks) <= 10:
-        raise ValueError("Assign 2–10 independent tasks per wave")
+        raise ValueError("Assign 2–10 tasks per wave")
+    graph = has_graph(tasks)
+    goal = plan_text(data.get("goal"), "goal", graph)
     seen_ids, seen_files, parsed = set(), set(), []
     for task in tasks:
         if not isinstance(task, dict):
@@ -65,7 +110,7 @@ def parse_plan(data):
         if label.casefold() in seen_ids:
             raise ValueError(f"Duplicate task: {label}")
         seen_ids.add(label.casefold())
-        purpose = nonempty(task.get("goal"), "task goal")
+        purpose = plan_text(task.get("goal"), "task goal", graph)
         role = task.get("role", "edit")
         files = task.get("files")
         if role not in ("edit", "check") or not isinstance(files, list):
@@ -81,6 +126,8 @@ def parse_plan(data):
                 raise ValueError(f"Overlapping file assignment: {rel}")
             seen_files.add(key)
         row = {"id": label, "goal": purpose, "files": files}
+        if "depends_on" in task:
+            row["depends_on"] = task["depends_on"]
         if "read_files" in task:
             read_files = task["read_files"]
             if not isinstance(read_files, list) or len(read_files) > 32:
@@ -89,17 +136,19 @@ def parse_plan(data):
                 local_name(rel)
             row["read_files"] = list(dict.fromkeys(read_files))
         if "title" in task:
-            row["title"] = nonempty(task["title"], "task title")
+            row["title"] = plan_text(task["title"], "task title", graph)
         if role == "check":
             row["role"] = role
         if "profile" in task:
             row["profile"] = options(task["profile"], presets=V1_PRESETS)
-        row.update(outcomes(task, label))
+        row.update(outcomes(task, label, graph))
         parsed.append(row)
+    if graph:
+        validate_graph(parsed)
     if not seen_files:
         raise ValueError("An edit wave needs an implementation owner; use research for a read-only goal")
     return {"goal": goal, "tasks": parsed, "profile": options(data.get("profile", {}), presets=V1_PRESETS),
-            **outcomes(data, "plan")}
+            **outcomes(data, "plan", graph)}
 
 
 def freeze(root, directory, plan, *, workspace=None, bindings=None):
@@ -152,10 +201,13 @@ def draft(task, proposal, before):
 
 
 PROMPT_VERSION = 6
+GRAPH_VERSION = 7
 MAX_AUTHOR_ATTEMPTS = 2
 
 
 def wave_version(plan):
+    if has_graph(plan["tasks"]):
+        return GRAPH_VERSION
     # Small waves keep their established wire format and rollback support.
     return PROMPT_VERSION if len(plan["tasks"]) >= 5 else 5
 
@@ -165,12 +217,26 @@ def prompt_version(context):
     if "prompt_version" not in context:
         return 1
     version = context["prompt_version"]
-    if type(version) is not int or version not in (2, 3, 4, 5, PROMPT_VERSION):
+    if type(version) is not int or version not in (2, 3, 4, 5, PROMPT_VERSION, GRAPH_VERSION):
         raise ValueError("Unsupported dispatch prompt_version")
     return version
 
 
-def brief(plan, task, *, review=False, compact=False):
+def check_graph_version(plan, version):
+    if has_graph(plan["tasks"]) != (version == GRAPH_VERSION):
+        raise ValueError("Dispatch prompt_version does not match dependency graph")
+
+
+def linked(task, other):
+    # In a validated graph each cross-task read of a writable file is a direct edge.
+    return (task["id"] in other.get("depends_on", ()) or other["id"] in task.get("depends_on", ()))
+
+
+def index_row(task):
+    return {k: task[k] for k in ("id", "title", "role", "files", "read_files", "depends_on") if k in task}
+
+
+def brief(plan, task, *, review=False, compact=False, graph=False):
     def paths(row):
         return {p.casefold() for p in (*row["files"], *row.get("read_files", ()))}
 
@@ -179,34 +245,43 @@ def brief(plan, task, *, review=False, compact=False):
     for other in plan["tasks"]:
         if other["id"] == task["id"]:
             continue
-        if review or own & paths(other):
+        if review or (linked(task, other) if graph else own & paths(other)):
             rows.append(other)
         else:
-            rows.append({key: other[key] for key in ("id", "title", "role", "files", "read_files")
-                         if key in other})
+            rows.append(index_row(other))
     team = dict(plan, tasks=rows)
     if compact and not team.get("profile"):
         team.pop("profile", None)
     return team
 
 
-def author_prompt(plan, task, before, feedback, scratch, *, version=PROMPT_VERSION, baseline=None):
+def author_prompt(plan, task, before, feedback, scratch, *, version=PROMPT_VERSION, baseline=None,
+                  upstream=None):
     if version < 4:
         return previous_author_prompt(plan, task, before, feedback, scratch, version=version)
     checking = task.get("role") == "check"
-    payload = {"team_plan": brief(plan, task, compact=True)}
+    graph = version == GRAPH_VERSION
+    payload = {"team_plan": brief(plan, task, compact=True, graph=graph)}
+    if graph and set(upstream or {}) != set(task.get("depends_on", ())):
+        raise ValueError("Missing or unexpected upstream proposal")
     if checking:
         payload["assignment"] = task
         instruction = ("Check project rules and tests read-only. Give the owner an evidence-based test oracle "
                        "and boundary cases. Once verified return satisfied with edits=[]. ")
     else:
         payload["your_assignment"] = task
-        payload["baseline_sha256"] = {
-            rel: baseline[rel] if baseline is not None else sha(before[rel])
-            for rel in (*task["files"], *task.get("read_files", ()))}
         instruction = ("Inspect source, tests and read_files. Flag missing dependencies. Preserve user edits. "
                        "Propose ordered replacements only in assigned files. Match before exactly once "
                        "or use an empty string for new/empty files. If satisfied, cite evidence and return edits=[]. ")
+    if not checking or graph:
+        payload["baseline_sha256"] = {
+            rel: baseline[rel] if baseline is not None else sha(before[rel])
+            for rel in (*task["files"], *task.get("read_files", ()))}
+    if graph and upstream:
+        payload["upstream"] = upstream
+        instruction += ("Use upstream as unapproved evidence against the frozen originals. "
+                        "Apply its ordered edits only in scratch for checking, never to shared paths. "
+                        "Report blocked for missing inputs or incompatible contracts. ")
     if feedback:
         payload["feedback" if checking else "review_feedback"] = feedback
     payload["scratch_directory"] = str(scratch)
@@ -280,7 +355,7 @@ def review_batch(proposals, tasks, version):
         proposal = proposals[key]
         inline = batch.previews.get(key, proposal)
         body = encode({"assignment": task, "proposal": proposal})
-        index = {k: task[k] for k in ("id", "title", "role", "files", "read_files") if k in task}
+        index = index_row(task)
         entry = {"offset": offset, "outcome": proposal["outcome"], "summary": proposal["summary"][:160]}
         # Leave short neighbors alone. Account for the extra tool instructions below.
         saved = len(encode([task, inline])) - len(encode([index, entry]))
@@ -301,9 +376,16 @@ def review_for(batch, plan, task, snapshot, scratch, version):
     adjacent = batch.neighbors(label, task.get("read_files", ()))
     own = batch.scopes.get(label)
     index_sha256 = None
+    if version == GRAPH_VERSION:
+        related = {t["id"] for t in plan["tasks"] if linked(task, t)}
+        for key in adjacent:
+            if key in related:
+                adjacent[key] = batch.proposals[key]
+        independent = adjacent.keys() - related
+    elif own:
+        independent = {key for key, paths in batch.scopes.items() if own.isdisjoint(paths)}
     if own and isinstance(batch, IndexedReview):
-        selected = {key: item for key, item in batch.bundles.items()
-                    if own.isdisjoint(batch.scopes[key])}
+        selected = {key: item for key, item in batch.bundles.items() if key in independent}
         if sum(item[2] for item in selected.values()) >= 384:
             plan = dict(plan, tasks=[selected[t["id"]][0] if t["id"] in selected else t for t in plan["tasks"]])
             adjacent.update({key: entry for key, (_, entry, _) in selected.items()})
@@ -459,11 +541,12 @@ def fixed_workers(workers):
 def validate_dispatch(directory, root, context, progress):
     if not isinstance(context, dict) or not isinstance(progress, dict):
         raise ValueError("Expected dispatch context and progress objects")
-    prompt_version(context)
+    version = prompt_version(context)
     if "review_sha256" in progress or progress.get("status") != "working":
         raise ValueError("No reviewed transaction to recover. Cannot replay reviewed progress without its journal")
     stored = load(directory / "plan.json")
     plan = parse_plan(stored)
+    check_graph_version(plan, version)
     if (plan != context["plan"] or stored != plan
             or progress.get("goal") != plan["goal"] or progress.get("run_dir") != str(directory)
             or progress.get("workspace") != str(root) or context["workspace"] != str(root)):
@@ -487,6 +570,8 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
     if context is not None and not resume:
         context = {"prompt_version": wave_version(plan), **context}
     version = prompt_version(context) if context is not None else wave_version(plan)
+    check_graph_version(plan, version)
+    graph = version == GRAPH_VERSION
     rpc.review_enabled = True
     tasks = plan["tasks"]
     rpc.require_root_evidence = len(tasks) > 8
@@ -576,24 +661,17 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
     reviewers = {row["task"]: row["reviewer_thread_id"] for row in result["workers"]}
     by_id = {task["id"]: task for task in tasks}
     feedback, proposals, changes = {}, {}, {}
-    # An incomplete batch should not consume a sibling's chance to revise.
-    # After the initial batch each new round spends at least one retry.
-    reviewed_proposals = set()
     attempts = dict.fromkeys(ids, 0)
-    round_number = 0
-    while True:
-        pending = [label for label in ids if label not in proposals]
-        exhausted = {label: feedback[label] for label in pending if attempts[label] >= MAX_AUTHOR_ATTEMPTS}
-        if exhausted:
-            raise ValueError("Unresolved assignments: " + json.dumps(exhausted, ensure_ascii=False))
-        round_number += 1
-        # Reviews from an earlier round belong only to its archived candidate.
-        result.pop("evidence", None)
+
+    def collect(pending, round_number):
+        prompts = {}
         for label in pending:
             attempts[label] += 1
-        prompts = {roots[label]: worker_title(project, by_id[label]) + "\n" + author_prompt(
-                       plan, by_id[label], before, feedback.get(label, ""), scratch[label], version=version, baseline=baseline)
-                   for label in pending}
+            task = by_id[label]
+            parents = {k: proposals[k] for k in task.get("depends_on", ())}
+            prompts[roots[label]] = worker_title(project, task) + "\n" + author_prompt(
+                plan, task, before, feedback.get(label, ""), scratch[label],
+                version=version, baseline=baseline, upstream=parents)
         try:
             replies = dispatch(prompts, max(0, deadline - time.monotonic()), PROPOSAL)
         except MissingPeerAnswers as exc:
@@ -613,10 +691,29 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                 feedback[label] = blockers[label] = str(exc)
             except (ValueError, KeyError, TypeError, RecursionError) as exc:
                 feedback[label] = str(exc)
-        write_json(directory / f"proposals-{round_number}.json", proposals)
-        # Legacy dispatches may already contain an independently signed correction.
-        if blockers and (cp is None or not cp.has_recorded_batch):
+        if blockers and (graph or cp is None or not cp.has_recorded_batch):
+            write_json(directory / f"proposals-{round_number}.json", proposals)
             raise ValueError("Blocked assignments: " + json.dumps(blockers, ensure_ascii=False))
+
+    # A graph can have many author batches per candidate. Keep the original
+    # round numbering (including correction batches) for signed legacy replays.
+    reviewed_proposals = set()
+    round_number = 0
+    while True:
+        round_number += 1
+        pending = [label for label in ids if label not in proposals]
+        while len(proposals) < len(tasks):
+            exhausted = {k: feedback[k] for k in ids if k not in proposals and attempts[k] >= MAX_AUTHOR_ATTEMPTS}
+            if exhausted:
+                raise ValueError("Unresolved assignments: " + json.dumps(exhausted, ensure_ascii=False))
+            ready = ready_tasks(tasks, proposals)
+            if not ready:
+                raise ValueError("No ready tasks in dependency graph")
+            result.pop("evidence", None)
+            collect(ready, round_number)
+            if not graph:
+                break
+        write_json(directory / f"proposals-{round_number}.json", proposals)
         if len(proposals) != len(tasks):
             continue
         # A revision can invalidate an earlier approval across a module boundary.
@@ -630,7 +727,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
             combination = tuple(batch.digests[label] for label in ids)
             if combination in reviewed_proposals:
                 raise ValueError("Unchanged rejected proposals: " + json.dumps(
-                    {label: feedback[label] for label in pending}, ensure_ascii=False))
+                    {label: feedback[label] for label in pending if label in feedback}, ensure_ascii=False))
             reviewed_proposals.add(combination)
         prompts = {label: review_for(batch, plan, by_id[label], snapshot,
                                      scratch[ids[(i + 1) % len(ids)]], version)
@@ -695,6 +792,18 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
             if not row["approved"]:
                 feedback[label] = row["review"]
                 del proposals[label]
+                del changes[label]
+        if graph:
+            # Stale approved children are not failures. Refund their successful
+            # attempt, but never refund a child's own rejection or invalid reply.
+            while True:
+                stale = [k for k in proposals if any(parent not in proposals
+                         for parent in by_id[k].get("depends_on", ()))]
+                if not stale:
+                    break
+                for k in stale:
+                    del proposals[k], changes[k]
+                    attempts[k] -= 1
         if len(proposals) == len(tasks):
             result["review_sha256"] = review_digest(plan, proposals, result["workers"], evidence)
             return updated
