@@ -277,6 +277,7 @@ class PeerRPC:
         self.inherit_permissions = inherit_permissions or host_mode is not None
         self.host_mode = host_mode
         self.managed_v1 = self.register_v1_roots and self.inherit_permissions
+        self.launch_gate = None
         self.supports_mixed_schemas = self.managed_v1
         self.host_permissions = None
         self.rollout_paths = {}
@@ -368,6 +369,9 @@ class PeerRPC:
                 timeout=_STARTUP_TIMEOUT,
             )
             self._send({"method": "initialized", "params": {}})
+            if self.managed_v1:
+                from launch_pressure import gate_for_process
+                self.launch_gate = gate_for_process(self.process)
             if not self.team_members:
                 self._verify_no_mcp()
         except BaseException as exc:
@@ -860,10 +864,20 @@ class PeerRPC:
             raise PeerRPCError(f"{method}: no RPC result")
         return response["result"]
 
+    def _wait_launch(self, method, deadline, pump):
+        try:
+            self.launch_gate.wait(method, deadline, pump)
+        except TimeoutError as exc:
+            raise PeerRPCError(f"{method}: launch timed out: {exc}") from exc
+        self._remaining(deadline - time.monotonic())
+
     def _request(self, method, params, timeout=_REQUEST_TIMEOUT, resumed_root=None):
         deadline = time.monotonic() + self._remaining(timeout)
         workspace = self.workspace.directory(()) if method in ("thread/start", "thread/resume") else nullcontext()
         with workspace:
+            if self.launch_gate is not None and method in ("thread/start", "thread/resume"):
+                self._wait_launch(method, deadline, lambda wake_at: self._receive(
+                    deadline, method, poll=True, wake_at=wake_at))
             request_id = self._submit(method, params, deadline=deadline)
             return self._result(request_id, method, deadline, resumed_root)
 
@@ -1444,12 +1458,53 @@ class PeerRPC:
                     texts[thread_id] = output
             return texts, unverified, failed_turns, missing
 
+        def drain():
+            ready = {}
+            while events:
+                event = events.popleft()
+                if event in requests:
+                    bind_started((event,))
+                elif event in waiting:
+                    waiting.remove(event)
+                    ready[event] = None
+                elif event in pending_checks:
+                    # A conflicting terminal frame or reroute arrived while
+                    # waiting for rollout evidence. Do not wait for the lookup.
+                    ready[event] = None
+                elif event in lookups:
+                    key = lookups.pop(event)
+                    if key in pending_checks:
+                        ready[key] = None
+                    else:
+                        self.responses.pop(event, None)  # Retired by a conflict or timeout.
+            # A path reply can retire its timeout early. Discard stale timers
+            # lazily instead of searching the queue on every completion.
+            while wakeups:
+                wake_at, key = wakeups[0]
+                check = pending_checks.get(key)
+                if check is not None and check.wake_at == wake_at:
+                    if wake_at > time.monotonic():
+                        break
+                    ready[key] = None
+                heapq.heappop(wakeups)
+            check_finished(ready)
+
+        def pump(wake_at):
+            drain()
+            if wakeups:
+                wake_at = min(wake_at, wakeups[0][0])
+            self._receive(deadline, "turn/start", poll=True, wake_at=wake_at)
+            drain()
+
         launched = False
         try:
             self._wait_for_mcp(prompts, deadline)
+            self._turn_events = events
             for thread_id, prompt in prompts.items():
                 if thread_id not in self.roots:
                     raise PeerRPCError("Load each peer root before starting a turn")
+                if self.launch_gate is not None:
+                    self._wait_launch("turn/start", deadline, pump)
                 self.working_roots.add(thread_id)
                 params = {
                     "threadId": thread_id,
@@ -1489,38 +1544,9 @@ class PeerRPC:
                         requests[self.request_id] = thread_id
                     raise
 
-            self._turn_events = events
             bind_started(tuple(requests))  # Include responses already buffered during launch.
             while True:
-                ready = {}
-                while events:
-                    event = events.popleft()
-                    if event in requests:
-                        bind_started((event,))
-                    elif event in waiting:
-                        waiting.remove(event)
-                        ready[event] = None
-                    elif event in pending_checks:
-                        # A conflicting terminal frame or reroute arrived while
-                        # waiting for rollout evidence. Do not wait for the lookup.
-                        ready[event] = None
-                    elif event in lookups:
-                        key = lookups.pop(event)
-                        if key in pending_checks:
-                            ready[key] = None
-                        else:
-                            self.responses.pop(event, None)  # Retired by a conflict or timeout.
-                # A path reply can retire its timeout early. Discard stale timers
-                # lazily instead of searching the queue on every completion.
-                while wakeups:
-                    wake_at, key = wakeups[0]
-                    check = pending_checks.get(key)
-                    if check is not None and check.wake_at == wake_at:
-                        if wake_at > time.monotonic():
-                            break
-                        ready[key] = None
-                    heapq.heappop(wakeups)
-                check_finished(ready)
+                drain()
                 if not requests and not pending_checks and not waiting:
                     break
                 operation = "turn/start" if requests else "turn/completed"
