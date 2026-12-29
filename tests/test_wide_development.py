@@ -7,6 +7,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import develop
@@ -29,10 +30,10 @@ class WideDevelopment(unittest.TestCase):
         self.assertLess(new["review_bytes"], old["review_bytes"] * .70)
         self.assertLess(new["initial_prompt_bytes"], old["initial_prompt_bytes"] * .80)
 
-    def test_ten_and_overflow_and_overlap_are_checked_before_dispatch(self):
-        for n in (2, 8, 9, 10):
+    def test_large_waves_and_underflow_and_overlap_are_checked_before_dispatch(self):
+        for n in (2, 8, 9, 10, 11, 128):
             self.assertEqual(len(develop.parse_plan(assignments(n))["tasks"]), n)
-        for n in (1, 11):
+        for n in (0, 1):
             with self.assertRaises(ValueError):
                 develop.parse_plan(assignments(n))
         plan = assignments(10)
@@ -40,7 +41,8 @@ class WideDevelopment(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Overlapping"):
             develop.parse_plan(plan)
 
-    def test_one_ten_task_wave_reviews_all_without_self_review_or_unrelated_full_text(self):
+    @patch.object(develop, "wave_version", return_value=6)
+    def test_legacy_ten_task_wave_reviews_all_without_self_review_or_unrelated_full_text(self, version):
         plan = develop.parse_plan(assignments(10))
         tasks = {t["id"]: t for t in plan["tasks"]}
         before = {t["files"][0]: b"old" for t in tasks.values()}

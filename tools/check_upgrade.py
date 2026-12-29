@@ -24,7 +24,7 @@ PROGRESS_INTERVAL = 30
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.37", V1),
+    ("codex-team", "v1.6.38", V1),
     ("dsh-codex-task", "v2.2.33", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
@@ -568,7 +568,7 @@ with patch.object(dev, "PeerRPC") as client:
 
 def test_edition(root, name, previous, current, dist, *, bundled=False):
     dsh = name == "dsh-codex-task"
-    scoped_replay = not dsh and previous in ("v1.6.36", "v1.6.37")
+    scoped_replay = not dsh and previous in ("v1.6.36", "v1.6.37", "v1.6.38")
     old, old_payload = release(dist / previous / (name + ".zip"), root / "旧版本 解压", False)
     new, payload = release(dist / current / (name + ".zip"), root / "新版本 解压", True)
     if bundled and dsh:

@@ -25,11 +25,11 @@ description: Codex Team 在 Codex 中用中文关键词「子主会话」调用�
 
 宿主能力不明时先做[公开接口预检](references/development.md#宿主预检)。协议声明、配置目录与实际授权分开核实。受限宿主拒绝时停止派工，不更换授权或自动转往其他服务。未确认的根不补建，跨批复用的回合、带错误的完成回执和已报告模型改派的答复不计入批准。
 
-可分别验收多项实现时，按实际需要拆成 2–10 项。每项一个独立根，另一个根负责复核。9–10 项先用小批次确认宿主能提供所需能力、额度和并发，再扩大规模。首次改源码前运行 `python -X utf8 <技能目录>/scripts/develop.py --workspace . --plan -`。从标准输入传 UTF-8 JSON，含 `goal` 和 `tasks`。每项必填 `id`、`goal` 和 `files`。用唯一的短 ASCII 标识作为 `id`，用 `title` 命名职责，`read_files` 登记关键依赖。每个写入目标只分给一人。按[开发分工说明](references/development.md)补充团队和单项的交付物与验收条件。
+可分别验收多项实现时，按实际需要拆成至少两项，不预设根数上限。每项一个独立根，另一个根负责复核。九项起先用小批次确认宿主能提供所需能力、额度和并发，再扩大规模。首次改源码前运行 `python -X utf8 <技能目录>/scripts/develop.py --workspace . --plan -`。从标准输入传 UTF-8 JSON，含 `goal` 和 `tasks`。每项必填 `id`、`goal` 和 `files`。用唯一的短 ASCII 标识作为 `id`，用 `title` 命名职责，`read_files` 登记关键依赖。每个写入目标只分给一人。按[开发分工说明](references/development.md)补充团队和单项的交付物与验收条件。
 
 新开发计划为每项列出直接前置任务的 `depends_on`，无前置写 `[]`。需要另一项的新接口、文件或验证证据时，必须连边。共享只读资料只登记在 `read_files`，共同硬约束放到顶层 `acceptance`，分路原文和局部验收条件留在对应任务。按就绪批次派工，直接使用上游未落盘候选核查，不能把 ACK 当成产出。追加目标另起计划，只引用已验收的必要文件。最后按任务核对交付、证据、复核与未决项。
 
-主聊天先按可验收产物拆分。把同一改动的细碎步骤放在同一职责，复用已有结论。能各自交付的不同目标并行，消费新产物的任务等上游。新草案含同类小改时给上述命令加 [`--auto-plan`](references/development.md#自动任务拆解)，让协调器配对重复工作。长短混合时为每项估算相对工作量 `work_units`，检查批次峰值。高风险标 `risk: high`，需独立判断或易退回标 `keep_separate: true`。仅在复核明确给出 KEEP 和 FAIL 且输入不变时局部重做，默认完整互审。能明确列出依赖和联合验收时，按[选择性复核](references/development.md#选择性复核)声明 `review_scope`，逐条核对独立证据和来源。范围不清就全审。用户已指定分组或根数时沿用固定计划。逐个原始 ID 核对证据。
+主聊天先按可验收产物拆分。把同一改动的细碎步骤放在同一职责，复用已有结论。能各自交付的不同目标并行，消费新产物的任务等上游。新草案含同类小改时给上述命令加 [`--auto-plan`](references/development.md#自动任务拆解)，让协调器配对重复工作。长短混合时为每项估算相对工作量 `work_units`，检查批次峰值。高风险标 `risk: high`，需独立判断或易退回标 `keep_separate: true`。仅在复核明确给出 KEEP 和 FAIL 且输入不变时局部重做，默认完整互审。能明确列出依赖和联合验收时，按[选择性复核](references/development.md#选择性复核)声明 `review_scope`，逐条核对独立证据和来源。范围不清就全审。用户已指定分组或根数时沿用固定计划。逐个原始 ID 核对证据。九个根起按[任务目录](references/development.md#任务目录)补读相关或不确定的分工与证据，缺证据就退回。
 
 混合依赖或外部模板可用 [`--check-plan`](references/development.md#离线计划预检) 离线核对就绪批次和互审关系。核清未识别字段、缺失输入和读取旧基线的提示后再派工。
 
@@ -45,6 +45,6 @@ description: Codex Team 在 Codex 中用中文关键词「子主会话」调用�
 
 ## 调查或沿用已有聊天
 
-只读调查用 `python -X utf8 <技能目录>/scripts/auto.py --workspace . --goal "调查目标及验收条件"`，默认两人。需要监看时用同一脚本的 `--status <运行目录> --wait 30` 等待输入或结果。报告完成后核对证据、结论和限制。见[自动运行说明](references/automatic.md)。
+只读调查用 `python -X utf8 <技能目录>/scripts/auto.py --workspace . --goal "调查目标及验收条件"`，默认两人，可用 `--peers` 指定更多。需要监看时用同一脚本的 `--status <运行目录> --wait 30` 等待输入或结果。报告完成后核对证据、结论和限制。见[自动运行说明](references/automatic.md)。
 
 指定[已有聊天](references/workflow.md)时先核对状态、归属和可达性，沿用证据并等待在途工作。确需且获准更换时记录交接双方 ID。
