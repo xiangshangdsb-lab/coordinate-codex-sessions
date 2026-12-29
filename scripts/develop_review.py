@@ -170,7 +170,7 @@ class ReviewMap:
             reason += " " + " ".join(c["evidence"] for c in checks if c["status"] == "FAIL")
         return dict(approved=not veto, reason=reason), detail
 
-    def verify(self, directory, workers, baseline, proposals, rows):
+    def verify(self, directory, workers, baseline, proposals, rows, *, read=load):
         """Revalidate the chain at transaction recovery, including partial writes."""
         reviewers = {w["task"]: w["reviewer_thread_id"] for w in workers}
         roots = [w["thread_id"] for w in workers]
@@ -198,8 +198,8 @@ class ReviewMap:
                     or not 1 <= number < row["round"]):
                 raise ValueError("Invalid review origin")
             if number not in prior:
-                prior[number] = (load(directory / f"reviews-{number}.json"),
-                                 signatures(load(directory / f"proposals-{number}.json")))
+                prior[number] = (read(directory / f"reviews-{number}.json"),
+                                 signatures(read(directory / f"proposals-{number}.json")))
             originals, hashes = prior[number]
             original = originals.get(key)
             copy = dict(row, round=number, candidate_sha256=source["candidate_sha256"])
