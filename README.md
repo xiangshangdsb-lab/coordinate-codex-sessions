@@ -10,7 +10,7 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.32](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.32/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| Codex | [Codex Team v1.6.33](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.33/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
 | DeepSeek Harness | [DSH-Codex Task v2.2.34](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.34/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
@@ -29,7 +29,7 @@
 
 ## 本次更新
 
-**Codex Team v1.6.32 减少长任务的重复编码。** 协调器在同一次派工中复用冻结上下文和已完成批次的编码，按接收者展开长提示。先八项再追加两项的离线测试中，分批协调耗时中位数比 v1.6.31 降低约 29%，Python 分配峰值降低约 50%。断点和权限校验保持原样。[对照结果与复测](references/verification.md#本版验收)
+**Codex Team v1.6.33 支持[派工前离线预检](references/development.md#离线计划预检)。** 用 `--check-plan` 查看任务顺序、复核分工和可能漏掉的依赖。十项合成任务共用和分路读取 21 MiB 资料时，派工准备的 Python 分配峰值下降约 91%。已明确失败的批次续跑时保留原回执，跳过无效重连。[对照结果与复测](references/verification.md#本版验收)
 
 **混合依赖派工。** 一批十项中，互不依赖的任务一起发，依赖新接口的任务收到上游完整提案后再开始。上游被退回时，只重做受影响的分支，整批重新互审。共享只读资料无需反复转发各分支原文。[示例和兼容范围](references/development.md#混合依赖与交接)
 
@@ -45,7 +45,7 @@
 
 十项是计划上限。宿主决定能同时运行多少个根。当前工作模式没有可核实的同权根派工接口，真实并发、用量和任务质量未测。DSH-Codex Task 仍为 v2.2.34，安装包不变。
 
-[桌面专员用法](references/desktop-tools.md) · [本版验收](references/verification.md#本版验收) · [版本与校验值](CHANGELOG.md#长任务上下文复用与增量恢复) · [组员提醒](references/development.md#组员完成提醒) · [用量记录](references/development.md#可选用量统计)
+[桌面专员用法](references/desktop-tools.md) · [本版验收](references/verification.md#本版验收) · [版本与校验值](CHANGELOG.md#派工预检与只读输入内存优化) · [组员提醒](references/development.md#组员完成提醒) · [用量记录](references/development.md#可选用量统计)
 
 ### 大任务板和旧版回退
 

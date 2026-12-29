@@ -24,7 +24,7 @@ PROGRESS_INTERVAL = 30
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.31", V1),
+    ("codex-team", "v1.6.32", V1),
     ("dsh-codex-task", "v2.2.33", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
@@ -376,17 +376,19 @@ def help_checks(home, dsh):
         report = json.loads(reply.stdout)
         check(report["reason"] == "no_managed_root_endpoint" and report["can_dispatch"] is False
               and report["tokens"] is None, "installed capability refusal failed")
-        probe = invoke(home, "-I", "-c", """
-import sys
-sys.path.insert(0, sys.argv[1])
-import develop as d
-p = d.parse_plan(dict(goal="mixed", tasks=[
-    dict(id="report", goal="combine", files=["out"], read_files=["base"], depends_on=["builder"]),
-    dict(id="builder", goal="build", files=["base"])]))
-print(d.wave_version(p), *d.ready_tasks(p["tasks"], {}), *d.ready_tasks(p["tasks"], {"builder"}))
-""", scripts)
-        check(probe.stdout.strip() == "7 builder report", "installed dependency plan failed")
-        print("  Installed dependency plan passed")
+        with TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            plan = workspace / "plan.json"
+            plan.write_text(json.dumps(dict(goal="mixed", tasks=[
+                dict(id="report", goal="combine", files=["out"], read_files=["base"], depends_on=["builder"]),
+                dict(id="builder", goal="build", files=["base"])])), encoding="utf-8")
+            probe = invoke(home, scripts / "develop.py", "--workspace", workspace, "--check-plan", plan)
+            checked = json.loads(probe.stdout)
+            check(checked["prompt_version"] == 7 and checked["author_batches"] == [["builder"], ["report"]]
+                  and checked["reviewers"] == {"builder": "report", "report": "builder"}
+                  and checked["host_checked"] is False and checked["can_dispatch"] is False
+                  and list(workspace.iterdir()) == [plan], "installed dependency plan failed")
+        print("  Installed dependency plan passed (offline preflight)")
     print(f"  {len(commands)} CLI usage checks passed" + (" (dsh_check expected exit 2)" if dsh else ""))
 
 

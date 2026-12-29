@@ -88,8 +88,18 @@ def _read(directory):
     return data
 
 
-def load_context(directory):
-    return _read(directory)['context']
+def load_context(directory, *, for_resume=False):
+    data = _read(directory)
+    if for_resume:
+        # Match Checkpoint.run's terminal state before reconnecting any root.
+        # Lost acknowledgements and transport errors alone still need recovery.
+        for batch in data['batches']:
+            if not isinstance(batch, dict) or not isinstance(batch.get('failed'), dict):
+                raise ValueError('Invalid dispatch failure record')
+            if batch['failed']:
+                raise ValueError('Cannot resume a dispatch with failed turns. Check --status and reconcile '
+                                 'any partial work before starting a new plan.')
+    return data['context']
 
 
 def dispatch_status(directory, workspace, workers):

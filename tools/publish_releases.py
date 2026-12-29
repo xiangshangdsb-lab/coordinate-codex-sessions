@@ -14,11 +14,11 @@ REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Validate both archives, but publish only the selected tags. The last is latest.
 PUBLISH_TAGS = (V1,)
 RELEASES = [
-    (V1, "长任务上下文复用与增量恢复",
-     "大批提示按接收者展开，检查点复用已冻结上下文和已完成批次编码。每次 ACK 仍独立持久化。"
-     "同一离线八加二用例的分批协调中位耗时下降约 29%，Python 峰值分配下降约 50%。"
-     "保留原提示、权限与断点格式。支持与 v1.6.31 双向重放，恢复前仍须核实工作区和原授权。"
-     "当前环境未运行真实多根对照，实际耗时、质量、约束保持率及 token 未知。"
+    (V1, "派工预检与只读输入内存优化",
+     "新增 --check-plan，离线核对依赖批次、交叉复核、共享输入和可能遗漏的字段。"
+     "十项合成任务带 21 MiB 只读输入时，派工准备的 Python 分配峰值降低约 91%。"
+     "已记录终态失败的批次在重连前停止，保留原回执。缺失 ACK 仍按原流程核实。"
+     "兼容 v1.6.32 断点。未测真实多根耗时、模型质量或 token。"
      "DSH-Codex Task v2.2.34 保持不变。"),
     (V2, "DSH 桌面单目标派工与首轮工具就绪",
      "首轮等待宿主明确报告正在启动的 MCP，保留现有模型、审批和独立复核。"
@@ -50,7 +50,7 @@ def packages():
         base = f"https://github.com/{REPO}"
         other = ("DSH-Codex Task", V2) if v1 else ("Codex Team", V1)
         restart = "新开 Codex 聊天" if v1 else "空闲时重新打开 DSH，进入新的项目聊天"
-        section = "长任务上下文复用与增量恢复" if v1 else "多层工具与桌面验收"
+        section = "派工预检与只读输入内存优化" if v1 else "多层工具与桌面验收"
         notes = (f"[下载 {path.name}]({base}/releases/download/{tag}/{path.name}) · "
                  f"[另一版 {other[0]} {other[1]}]({base}/releases/tag/{other[1]})\n\n"
                  f"{summary}\n\n"
