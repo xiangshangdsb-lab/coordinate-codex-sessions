@@ -195,6 +195,45 @@ def paired_task(left, right):
     return dict(common, id=left["id"], files=left["files"] + right["files"], parts=parts)
 
 
+def draft_units(raw):
+    if not any("work_units" in t for t in raw["tasks"]):
+        return {}
+    units = {}
+    for task in raw["tasks"]:
+        value = task.get("work_units")
+        if type(value) is not int or not 1 <= value <= 10000:
+            raise PlanIssue("invalid_work_units", "Supply 1–10000 work units on every task or omit throughout")
+        units[task["id"]] = value
+    return units
+
+
+def pair_candidates(batch, keys, units):
+    if len(batch) <= 2:
+        return
+    if units:
+        # Every author batch is a barrier. Pair the heaviest compatible job
+        # with the lightest one that fits under the original barrier.
+        limit = max(units[k] for k in batch)
+        ranked = sorted((k for k in batch if keys.get(k) is not None), key=units.get, reverse=True)
+        while ranked:
+            large = ranked.pop(0)
+            small = next((k for k in reversed(ranked) if keys[k] == keys[large]), None)
+            if small is not None and units[large] + units[small] <= limit:
+                ranked.remove(small)
+                yield tuple(sorted((large, small), key=batch.index))
+        return
+    pending = []
+    for key in batch:
+        if keys.get(key) is None:
+            continue
+        left = next((k for k in pending if keys[k] == keys[key]), None)
+        if left is None:
+            pending.append(key)
+        else:
+            pending.remove(left)
+            yield left, key
+
+
 def plan_draft(raw, plan=None):
     """Pair terminal edits in source order before assigning any real owners."""
     if plan is None:
@@ -203,35 +242,26 @@ def plan_draft(raw, plan=None):
     if raw.keys() - plan.keys():
         raise PlanIssue("unknown_fields", "Unexpected planning fields")
     producers = {p for t in tasks for p in t.get("depends_on", ())}
+    units = draft_units(raw)
     keys = {}
     for src, task in zip(raw["tasks"], tasks):
         if "depends_on" not in task:
             raise PlanIssue("explicit_graph_required", "Declare depends_on on every draft task")
-        if src.keys() - task.keys() - {"role", "keep_separate"}:
+        if src.keys() - task.keys() - {"role", "keep_separate", "risk", "work_units"}:
             raise PlanIssue("unknown_fields", "Unexpected draft task fields", task=task["id"])
         separate = src.get("keep_separate", False)
         if not isinstance(separate, bool):
             raise PlanIssue("invalid_keep_separate", "keep_separate must be boolean", task=task["id"])
-        if not separate:
+        risk = src.get("risk", "normal")
+        if risk not in ("normal", "high"):
+            raise PlanIssue("invalid_risk", "risk must be normal or high", task=task["id"])
+        if not separate and risk != "high":
             keys[task["id"]] = pair_key(task, producers)
 
     # Preserve simultaneous alternatives and the existing five-root review index.
     slots = len(tasks) - (5 if len(tasks) >= 5 else 2)
     owners = {t["id"]: t for t in tasks}
-    candidates = []
-    for batch in author_batches(tasks):
-        if len(batch) <= 2:
-            continue
-        pending = []
-        for key in batch:
-            if keys.get(key) is None:
-                continue
-            left = next((k for k in pending if keys[k] == keys[key]), None)
-            if left is None:
-                pending.append(key)
-            else:
-                pending.remove(left)
-                candidates.append((left, key))
+    candidates = [pair for batch in author_batches(tasks) for pair in pair_candidates(batch, keys, units)]
     if not candidates or not slots:
         return plan
     if len(candidates) > slots:
@@ -277,12 +307,20 @@ def restore_plan(stored):
     return plan
 
 
-def planning_report(plan):
+def planning_report(plan, raw=None):
     tasks = plan["tasks"]
     ids = [task["id"] for task in tasks]
     groups = {t["id"]: [p["id"] for p in t["parts"]] for t in tasks if "parts" in t}
-    return dict(groups=groups, author_batches=author_batches(tasks), reviewers=reviewer_tasks(ids),
-                roots=len(tasks), turns=2 * len(tasks))
+    batches = author_batches(tasks)
+    report = dict(groups=groups, author_batches=batches, reviewers=reviewer_tasks(ids),
+                  roots=len(tasks), turns=2 * len(tasks), prompt_version=wave_version(plan))
+    units = draft_units(raw) if raw is not None else {}
+    if units:
+        def cost(key):
+            return sum(units[k] for k in groups.get(key, [key]))
+        report["work_units"] = dict(original=sum(max(units[k] for k in b) for b in author_batches(raw["tasks"])),
+                                    planned=sum(max(cost(k) for k in b) for b in batches))
+    return report
 
 
 def part_evidence(task, text):
@@ -296,6 +334,85 @@ def part_evidence(task, text):
     if len(lines) != len(task["parts"]) or len(evidence) != len(lines):
         raise ValueError("Missing per-part evidence. Use one '[id] evidence' line per part in order.")
     return evidence
+
+
+def explicit_failure(task, reason):
+    if not isinstance(reason, str):
+        return False
+    labels = {"[" + p["id"] + "]" for p in task["parts"]}
+    for line in reason.splitlines():
+        words = line.split(None, 2)
+        if len(words) >= 2 and words[0] in labels and words[1].rstrip(":").upper() == "FAIL":
+            return True
+    return False
+
+
+def part_verdicts(task, reason):
+    statuses = {}
+    for key, line in part_evidence(task, reason).items():
+        status, _, proof = line.partition(" ")
+        if status not in ("PASS", "KEEP", "FAIL") or not proof.strip():
+            raise ValueError("Expected PASS, KEEP or FAIL with evidence for each part")
+        statuses[key] = status
+    return statuses
+
+
+def local_repair(task, proposal, review, changes, parents):
+    """Derive only from verified replies, never from a mutable progress file."""
+    try:
+        verdicts = part_verdicts(task, review["review"])
+    except ValueError:
+        return None
+    if set(verdicts.values()) != {"KEEP", "FAIL"}:
+        return None
+    kept = next(p for p in task["parts"] if verdicts[p["id"]] == "KEEP")
+    retry = next(p for p in task["parts"] if verdicts[p["id"]] == "FAIL")
+    # Bind the narrowed attempt to the exact inputs, including evidence-only changes.
+    source = [proposal, review, parents]
+    binding = sha(json.dumps(source, sort_keys=True, separators=(",", ":")).encode())
+    receipt = dict(id=kept["id"], round=review["round"], source_sha256=binding,
+                   candidate_sha256=review["candidate_sha256"],
+                   review=part_evidence(task, review["review"])[kept["id"]])
+    return dict(task=dict(task, files=retry["files"], parts=[retry], retained_sha256=binding),
+                receipt=receipt, changed=kept["files"][0] in changes,
+                edits=[edit for edit in proposal["edits"] if edit["path"] in kept["files"]],
+                line=proposal["summary"].strip().splitlines()[task["parts"].index(kept)])
+
+
+def finish_repair(task, repair, answer, before):
+    # Validate even when the retained edits alone would produce a valid result.
+    changed = draft(repair["task"], answer, before)
+    kept = repair["receipt"]["id"]
+    lines, edits = [], []
+    for part in task["parts"]:
+        retain = part["id"] == kept
+        lines.append(repair["line"] if retain else answer["summary"].strip())
+        edits.extend(repair["edits"] if retain else answer["edits"])
+    dirty = bool(changed or repair["changed"])
+    return dict(outcome="edit" if dirty else "satisfied",
+                edits=edits if dirty else [], summary="\n".join(lines))
+
+
+def verify_repair_inputs(context, by_id, pending):
+    """Recheck the pair and its transitive input closure before narrowing the writer."""
+    if not pending:
+        return
+    workspace = bind_workspace(context["workspace"])
+    paths, seen = set(), set()
+    while pending:
+        key = pending.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        task = by_id[key]
+        pending.extend(task.get("depends_on", ()))
+        paths.update(task["files"])
+        paths.update(task.get("read_files", ()))
+    for rel in sorted(paths):
+        data, binding = snapshot(workspace, rel)
+        if context["bindings"][rel] != binding or context["baseline"][rel] != sha(data):
+            raise ValueError("Input changed before local repair. Check the original workspace.")
+        del data
 
 
 def scan_inputs(workspace, directory, plan, visit):
@@ -365,12 +482,13 @@ def draft(task, proposal, before):
 
 PROMPT_VERSION = 6
 GRAPH_VERSION = 7
+PART_VERSION = 8
 MAX_AUTHOR_ATTEMPTS = 2
 
 
 def wave_version(plan):
     if has_graph(plan["tasks"]):
-        return GRAPH_VERSION
+        return PART_VERSION if any("parts" in t for t in plan["tasks"]) else GRAPH_VERSION
     # Small waves keep their established wire format and rollback support.
     return PROMPT_VERSION if len(plan["tasks"]) >= 5 else 5
 
@@ -380,13 +498,15 @@ def prompt_version(context):
     if "prompt_version" not in context:
         return 1
     version = context["prompt_version"]
-    if type(version) is not int or version not in (2, 3, 4, 5, PROMPT_VERSION, GRAPH_VERSION):
+    if type(version) is not int or version not in (2, 3, 4, 5, PROMPT_VERSION, GRAPH_VERSION, PART_VERSION):
         raise ValueError("Unsupported dispatch prompt_version")
     return version
 
 
 def check_graph_version(plan, version):
-    if has_graph(plan["tasks"]) != (version == GRAPH_VERSION):
+    if version == PART_VERSION and not any("parts" in t for t in plan["tasks"]):
+        raise ValueError("Grouped prompt_version requires task parts")
+    if has_graph(plan["tasks"]) != (version >= GRAPH_VERSION):
         raise ValueError("Dispatch prompt_version does not match dependency graph")
 
 
@@ -423,7 +543,7 @@ def author_prompt(plan, task, before, feedback, scratch, *, version=PROMPT_VERSI
     if version < 4:
         return previous_author_prompt(plan, task, before, feedback, scratch, version=version)
     checking = task.get("role") == "check"
-    graph = version == GRAPH_VERSION
+    graph = version >= GRAPH_VERSION
     payload = {"team_plan": brief(plan, task, compact=True, graph=graph)}
     if graph and set(upstream or {}) != set(task.get("depends_on", ())):
         raise ValueError("Missing or unexpected upstream proposal")
@@ -436,7 +556,11 @@ def author_prompt(plan, task, before, feedback, scratch, *, version=PROMPT_VERSI
         instruction = ("Inspect source, tests and read_files. Flag missing dependencies. Preserve user edits. "
                        "Propose ordered replacements only in assigned files. Match before exactly once "
                        "or use an empty string for new/empty files. If satisfied, cite evidence and return edits=[]. ")
-    if "parts" in task:
+    if "retained_sha256" in task:
+        instruction += ("Repair only the listed part. The group id still identifies its owner. "
+                        "Use just its files and return a single '[part-id] evidence' line in summary. "
+                        "The coordinator restores the other part before full independent review. ")
+    elif "parts" in task:
         instruction += ("Share setup for both parts. Apply the common goal to each part's own files and criteria. "
                         "For edit or satisfied, summary must contain exactly one '[id] evidence' line per part "
                         "in listed order. Explain any unchanged file. ")
@@ -543,7 +667,7 @@ def review_for(batch, plan, task, snapshot, scratch, version):
     adjacent = batch.neighbors(label, task.get("read_files", ()))
     own = batch.scopes.get(label)
     index_sha256 = None
-    if version == GRAPH_VERSION:
+    if version >= GRAPH_VERSION:
         related = {t["id"] for t in plan["tasks"] if linked(task, t)}
         for key in adjacent:
             if key in related:
@@ -579,7 +703,11 @@ def review_prompt(plan, task, proposal, adjacent, snapshot, scratch, *, version=
     if version >= 4:
         specific = ("Compare edits to originals. " if proposal["outcome"] == "edit"
                     else "Require project evidence for no edits. ")
-        if "parts" in task:
+        if "parts" in task and version == PART_VERSION:
+            specific += ("Check each part separately. In reason give exactly one '[id] PASS evidence' or "
+                         "'[id] FAIL reason' line per part in order. Use KEEP instead of PASS only if "
+                         "the part remains valid independently of any sibling repair. Approve iff neither fails. ")
+        elif "parts" in task:
             specific += ("Check each part's files and criteria separately. Approve only if both pass. "
                          "Give exactly one '[id] evidence' line per part in listed order in reason. ")
         if task.get("role") == "check":
@@ -743,7 +871,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
         context = {"prompt_version": wave_version(plan), **context}
     version = prompt_version(context) if context is not None else wave_version(plan)
     check_graph_version(plan, version)
-    graph = version == GRAPH_VERSION
+    graph = version >= GRAPH_VERSION
     rpc.review_enabled = True
     tasks = plan["tasks"]
     rpc.require_root_evidence = workload_size(tasks) > 8
@@ -836,12 +964,16 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
     reviewers = {row["task"]: row["reviewer_thread_id"] for row in result["workers"]}
     by_id = {task["id"]: task for task in tasks}
     feedback, proposals, changes = {}, {}, {}
+    repairs = {}
     attempts = dict.fromkeys(ids, 0)
 
     def collect(pending, round_number):
+        if repairs:
+            verify_repair_inputs(context, by_id, [k for k in pending if k in repairs])
+
         def assignment(label):
             attempts[label] += 1
-            task = by_id[label]
+            task = repairs[label]["task"] if label in repairs else by_id[label]
             parents = {k: proposals[k] for k in task.get("depends_on", ())}
             return worker_title(project, task) + "\n" + author_prompt(
                 plan, task, before, feedback.get(label, ""), scratch[label],
@@ -861,6 +993,8 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                 if roots[label] not in replies:
                     raise ValueError("Author completed without a final response")
                 answer = peer_reply(replies[roots[label]], "Worker")
+                if label in repairs:
+                    answer = finish_repair(by_id[label], repairs[label], answer, before)
                 changes[label] = draft(by_id[label], answer, before)
                 proposals[label] = answer
             except BlockedAssignment as exc:
@@ -933,14 +1067,26 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                     if reviewer not in verdicts:
                         raise ValueError("Missing reviewer response")
                     verdict = peer_reply(verdicts[reviewer], "Review")
-                    if verdict.keys() - REVIEW["properties"].keys():
-                        raise ValueError("Review contains unexpected fields")
-                    if not isinstance(verdict.get("approved"), bool):
-                        raise ValueError("Review approval must be a JSON boolean")
-                    reason = nonempty(verdict.get("reason"), "review reason")
-                    # One explicit veto is enough. Never retry it as a formatting error.
-                    if verdict["approved"] and "parts" in by_id[label]:
-                        part_evidence(by_id[label], reason)
+                    paired = version == PART_VERSION and "parts" in by_id[label]
+                    # A partial or out-of-order veto must never become a format retry.
+                    reason = verdict.get("reason")
+                    if paired and (verdict.get("approved") is False or explicit_failure(by_id[label], reason)):
+                        valid = (verdict.get("approved") is False and isinstance(reason, str) and reason.strip()
+                                 and not verdict.keys() - REVIEW["properties"].keys())
+                        reason = reason.strip() if valid else "Inconsistent or incomplete veto. Recheck both parts."
+                        if not valid and isinstance(verdict.get("reason"), str):
+                            reason += " " + verdict["reason"]
+                        verdict = dict(approved=False, reason=reason)
+                    else:
+                        if verdict.keys() - REVIEW["properties"].keys():
+                            raise ValueError("Review contains unexpected fields")
+                        if not isinstance(verdict.get("approved"), bool):
+                            raise ValueError("Review approval must be a JSON boolean")
+                        reason = nonempty(reason, "review reason")
+                        if paired:
+                            part_verdicts(by_id[label], reason)
+                        elif verdict["approved"] and "parts" in by_id[label]:
+                            part_evidence(by_id[label], reason)
                 except (ValueError, TypeError, RecursionError) as exc:
                     malformed[label] = str(exc)
                     continue
@@ -951,6 +1097,8 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                                    "candidate_sha256": snapshot["candidate_sha256"]}
                 if "parts" in by_id[label]:
                     evidence[label]["parts"] = [p["id"] for p in by_id[label]["parts"]]
+                    if label in repairs:
+                        evidence[label]["retained"] = repairs[label]["receipt"]
             # Persist before asking any other reviewer to correct a missing answer.
             evidence = {label: evidence[label] for label in ids if label in evidence}
             result["evidence"] = evidence
@@ -965,9 +1113,21 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                 if exhausted:
                     raise ValueError("Unresolved assignments: " + json.dumps(exhausted, ensure_ascii=False))
             pending_reviews = list(malformed)
+        proposal_digests = batch.digests
         del prompts, batch
         if malformed:
             raise ValueError("Malformed review responses after retry: " + json.dumps(malformed, ensure_ascii=False))
+        # Keep only independent local work. Every fresh candidate still requires
+        # a complete review, bound to its own digest and exact proposal set.
+        if version == PART_VERSION and context is not None:
+            for label, row in evidence.items():
+                if row["approved"] or "parts" not in row:
+                    continue
+                task = by_id[label]
+                parents = {k: proposal_digests[k] for k in task["depends_on"]}
+                repair = local_repair(task, proposals[label], row, changes[label], parents)
+                if repair is not None:
+                    repairs[label] = repair
         for label, row in evidence.items():
             if not row["approved"]:
                 feedback[label] = row["review"]
@@ -984,6 +1144,10 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                 for k in stale:
                     del proposals[k], changes[k]
                     attempts[k] -= 1
+            # Even a parent revision with identical file bytes may change its evidence.
+            for k in list(repairs):
+                if any(parent not in proposals for parent in by_id[k]["depends_on"]):
+                    del repairs[k]
         if len(proposals) == len(tasks):
             result["review_sha256"] = review_digest(plan, proposals, result["workers"], evidence)
             return updated
@@ -1136,7 +1300,7 @@ def check_plan(args):
         plan_profile(plan, args)
         reason = "workspace_input"
         if args.auto_plan:
-            report["planning"] = planning_report(plan_draft(raw, plan))
+            report["planning"] = planning_report(plan_draft(raw, plan), raw)
         report.update(plan_report(raw, plan, root, automatic=args.auto_plan))
     except PlanIssue as exc:
         report.update(status="invalid", reason=exc.code, **exc.public_ids)

@@ -24,7 +24,7 @@ PROGRESS_INTERVAL = 30
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.33", V1),
+    ("codex-team", "v1.6.34", V1),
     ("dsh-codex-task", "v2.2.33", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
@@ -396,6 +396,14 @@ def help_checks(home, dsh):
             check(schedule["groups"] == {"a": ["a", "b"], "c": ["c", "d"]}
                   and schedule["reviewers"] == {"a": "c", "c": "a"} and schedule["turns"] == 4
                   and list(workspace.iterdir()) == [plan], "installed automatic planning failed")
+            weighted = json.loads(plan.read_text(encoding="utf-8"))
+            for row, cost in zip(weighted["tasks"], [2, 7, 1, 8]):
+                row["work_units"] = cost
+            plan.write_text(json.dumps(weighted), encoding="utf-8")
+            preview = invoke(home, scripts / "develop.py", "--workspace", workspace, "--check-plan", plan, "--auto-plan")
+            schedule = json.loads(preview.stdout)["planning"]
+            check(schedule["groups"] == {"b": ["b", "c"]} and schedule["prompt_version"] == 8
+                  and schedule["work_units"] == {"original": 8, "planned": 8}, "installed weighted plan failed")
         print("  Installed automatic planning passed")
         print("  Installed dependency plan passed (offline preflight)")
     print(f"  {len(commands)} CLI usage checks passed" + (" (dsh_check expected exit 2)" if dsh else ""))
@@ -473,6 +481,65 @@ if calls != ([["z", "a"]] if step < 2 else []):
 """, home / SKILL / "scripts", folder, str(step))
 
 
+def check_group_replay(home, folder, *, resume):
+    """Interrupt a v7 grouped review, then finish it with the upgraded installation."""
+    invoke(home, "-I", "-c", r"""
+import json, sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import develop as dev
+folder, resume = Path(sys.argv[2]), bool(int(sys.argv[3]))
+root, run, draft = folder / "project", folder / "run", folder / "draft.json"
+if not resume:
+    root.mkdir(parents=True)
+    run.mkdir()
+    (root / "rules").write_bytes(b"shared")
+    dev.write_json(draft, dict(goal="Export", tasks=[
+        dict(id=k, goal="same", files=[k], read_files=["rules"], acceptance=[k], depends_on=[]) for k in "abcd"]))
+sent = []
+def answer(prompts, timeout, schema):
+    review = schema is dev.REVIEW
+    replies = {}
+    for key, prompt in prompts.items():
+        body = json.loads(prompt.splitlines()[-1])
+        task = body["review_assignment" if review else "your_assignment"]
+        sent.append((task["id"], review))
+        note = "\n".join(f"[{p['id']}] checked" for p in task["parts"])
+        edits = [dict(path=k, before="", after="done " + k) for k in task["files"]]
+        reply = dict(approved=True, reason=note) if review else dict(outcome="edit", edits=edits, summary=note)
+        rpc.dispatch_event(key, "sending", None)
+        rpc.dispatch_event(key, "started", "review" if review else "author")
+        replies[key] = json.dumps(reply)
+        rpc.dispatch_event(key, "verified", replies[key])
+        if review and not resume:
+            raise KeyboardInterrupt
+    return replies
+with patch.object(dev, "PeerRPC") as client:
+    rpc = client.return_value.__enter__.return_value
+    rpc.profiles = rpc.permissions = {}
+    rpc.supports_dispatch_events = True
+    rpc.dispatch_event = None
+    rpc.start_root.side_effect = [] if resume else list("ac")
+    rpc.resume_root.side_effect = lambda root, profile: root
+    rpc.run_turns.side_effect = answer
+    args = SimpleNamespace(plan=draft, resume=resume, auto_plan=not resume, timeout=60, codex="unused")
+    result = dict(run_dir=str(run))
+    try:
+        dev.run(args, root, run, result)
+    except KeyboardInterrupt:
+        if resume or sent != [("a", False), ("c", False), ("a", True)] or dev.load_context(run)["prompt_version"] != 7:
+            raise
+        draft.unlink()
+    else:
+        if not resume or sent != [("c", True)] or result["status"] != "applied":
+            raise AssertionError("unexpected installed grouped replay")
+        if any((root / k).read_bytes() != ("done " + k).encode() for k in "abcd"):
+            raise AssertionError("lost grouped edits")
+""", home / SKILL / "scripts", folder, str(int(resume)))
+
+
 def test_edition(root, name, previous, current, dist, *, bundled=False):
     dsh = name == "dsh-codex-task"
     old, old_payload = release(dist / previous / (name + ".zip"), root / "旧版本 解压", False)
@@ -489,12 +556,16 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
             install(home, old, dsh)
             if not dsh:
                 check_dispatch_replay(home, replay, 0)
+                if previous == "v1.6.34":
+                    check_group_replay(home, root / "group-replay", resume=False)
             verify(home, old_payload, dsh)
             preserve_edit(home, new, dsh, "scripts/peer_rpc.py" if dsh else "scripts/auto.py", upgrading=True)
         install(home, new, dsh)
         count = verify(home, payload, dsh)
         if upgrade and not dsh:
             check_dispatch_replay(home, replay, 1)
+            if previous == "v1.6.34":
+                check_group_replay(home, root / "group-replay", resume=True)
         before = files(home)
         install(home, new, dsh)
         check(before == files(home), "release reinstall changed bytes")
