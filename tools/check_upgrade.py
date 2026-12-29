@@ -24,7 +24,7 @@ PROGRESS_INTERVAL = 30
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.34", V1),
+    ("codex-team", "v1.6.35", V1),
     ("dsh-codex-task", "v2.2.33", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
@@ -33,6 +33,7 @@ ARTIFACT_PATHS = "scripts/artifact_paths.py"
 DESKTOP_RECEIPTS = "scripts/desktop_receipts.py"
 DEVELOP_ROOTS = "scripts/develop_roots.py"
 HOST_PROBE = "scripts/host_probe.py"
+SCOPED_REVIEW = "scripts/develop_review.py"
 NOTES = "\ufeff# 自定义说明  \r\n".encode()
 COMMON = {"auto", "board", "notify", "peer_interaction", "test_cleanup"}
 
@@ -328,7 +329,9 @@ def verify(home, payload, dsh, *, retained_sidebar=None, retained_desktop=None):
         check(digest(block) == manifest["routing"], "wrong routing hash")
     if retained_desktop is not None:
         markers = (DESKTOP_FILES | {ARTIFACT_PATHS, DESKTOP_RECEIPTS, DEVELOP_ROOTS, HOST_PROBE}).intersection(payload)
-        if markers == DESKTOP_FILES | {ARTIFACT_PATHS, DESKTOP_RECEIPTS, DEVELOP_ROOTS}:
+        if markers == DESKTOP_FILES | {ARTIFACT_PATHS, DESKTOP_RECEIPTS, DEVELOP_ROOTS, HOST_PROBE}:
+            allowed = {SCOPED_REVIEW}
+        elif markers == DESKTOP_FILES | {ARTIFACT_PATHS, DESKTOP_RECEIPTS, DEVELOP_ROOTS}:
             allowed = {HOST_PROBE}
         elif markers == DESKTOP_FILES | {ARTIFACT_PATHS, DESKTOP_RECEIPTS}:
             allowed = {DEVELOP_ROOTS}
@@ -404,6 +407,15 @@ def help_checks(home, dsh):
             schedule = json.loads(preview.stdout)["planning"]
             check(schedule["groups"] == {"b": ["b", "c"]} and schedule["prompt_version"] == 8
                   and schedule["work_units"] == {"original": 8, "planned": 8}, "installed weighted plan failed")
+            weighted["review_scope"] = dict(reuse=True, complete=True, joints=[
+                dict(id="total", members=["a","b"], acceptance="Check both files together")])
+            plan.write_text(json.dumps(weighted), encoding="utf-8")
+            preview = invoke(home, scripts / "develop.py", "--workspace", workspace, "--check-plan", plan, "--auto-plan")
+            report = json.loads(preview.stdout)
+            check(report["planning"]["prompt_version"] == 9 and report["review_scope"]["reuse"]
+                  and report["review_scope"]["witnesses"] == {"total":"c"}
+                  and report["review_scope"]["checks"]["b"] == ["b/1","+total"], "installed joint review failed")
+        print("  Installed scoped review preflight passed")
         print("  Installed automatic planning passed")
         print("  Installed dependency plan passed (offline preflight)")
     print(f"  {len(commands)} CLI usage checks passed" + (" (dsh_check expected exit 2)" if dsh else ""))
@@ -482,7 +494,7 @@ if calls != ([["z", "a"]] if step < 2 else []):
 
 
 def check_group_replay(home, folder, *, resume):
-    """Interrupt a v7 grouped review, then finish it with the upgraded installation."""
+    """Interrupt a v8 grouped review, then finish it with the upgraded installation."""
     invoke(home, "-I", "-c", r"""
 import json, sys
 from pathlib import Path
@@ -507,6 +519,8 @@ def answer(prompts, timeout, schema):
         task = body["review_assignment" if review else "your_assignment"]
         sent.append((task["id"], review))
         note = "\n".join(f"[{p['id']}] checked" for p in task["parts"])
+        if review:
+            note = note.replace("] checked", "] PASS checked")
         edits = [dict(path=k, before="", after="done " + k) for k in task["files"]]
         reply = dict(approved=True, reason=note) if review else dict(outcome="edit", edits=edits, summary=note)
         rpc.dispatch_event(key, "sending", None)
@@ -529,7 +543,7 @@ with patch.object(dev, "PeerRPC") as client:
     try:
         dev.run(args, root, run, result)
     except KeyboardInterrupt:
-        if resume or sent != [("a", False), ("c", False), ("a", True)] or dev.load_context(run)["prompt_version"] != 7:
+        if resume or sent != [("a", False), ("c", False), ("a", True)] or dev.load_context(run)["prompt_version"] != 8:
             raise
         draft.unlink()
     else:
@@ -556,7 +570,7 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
             install(home, old, dsh)
             if not dsh:
                 check_dispatch_replay(home, replay, 0)
-                if previous == "v1.6.34":
+                if previous == "v1.6.35":
                     check_group_replay(home, root / "group-replay", resume=False)
             verify(home, old_payload, dsh)
             preserve_edit(home, new, dsh, "scripts/peer_rpc.py" if dsh else "scripts/auto.py", upgrading=True)
@@ -564,7 +578,7 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
         count = verify(home, payload, dsh)
         if upgrade and not dsh:
             check_dispatch_replay(home, replay, 1)
-            if previous == "v1.6.34":
+            if previous == "v1.6.35":
                 check_group_replay(home, root / "group-replay", resume=True)
         before = files(home)
         install(home, new, dsh)
@@ -604,6 +618,8 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
                 desktop = {DEVELOP_ROOTS: payload[DEVELOP_ROOTS]}
             elif not dsh and previous == "v1.6.29":
                 desktop = {HOST_PROBE: payload[HOST_PROBE]}
+            elif not dsh and previous == "v1.6.35":
+                desktop = {SCOPED_REVIEW: payload[SCOPED_REVIEW]}
             verify(home, old_payload, dsh, retained_sidebar=retained, retained_desktop=desktop)
             if not dsh:
                 check_dispatch_replay(home, replay, 2)
