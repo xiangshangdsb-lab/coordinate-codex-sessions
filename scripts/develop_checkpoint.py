@@ -55,14 +55,17 @@ def dispatch_status(directory, workspace, workers):
     if (not active <= roots.keys() or not isinstance(answers, dict) or not isinstance(failed, dict)
             or not answers.keys() <= active or not failed.keys() <= active):
         raise ValueError('Invalid dispatch participants')
+    # A late failure supersedes the earlier answer for progress only. The
+    # checkpoint keeps the original evidence even for a contradictory turn.
+    usable = answers.keys() - failed.keys()
     summary = {'stage': stage, 'total': len(active),
-               'received': sum(bool(text) for text in answers.values()),
+               'received': sum(bool(answers[root]) for root in usable),
                'waiting_for': [task for root, task in roots.items()
                                if root in active and root not in answers and root not in failed]}
     if failed:
         summary['failed'] = len(failed)
-    if len(answers) > summary['received']:
-        summary['empty'] = len(answers) - summary['received']
+    if len(usable) > summary['received']:
+        summary['empty'] = len(usable) - summary['received']
     return summary
 
 
@@ -130,6 +133,7 @@ class Checkpoint:
     def __init__(self, directory, context, *, resume=False):
         self.path = Path(directory) / 'dispatch.json'
         self.index = 0
+        self._bound_turns = set()
         self.resume = resume
         if not isinstance(context, dict):
             raise ValueError('Dispatch context must be an object')
@@ -188,11 +192,30 @@ class Checkpoint:
         sent = batch['sent']
         previous_event = getattr(rpc, 'dispatch_event', None) if events else None
 
+        # The transport's in-memory turn registry does not survive a restart.
+        # Rebuild ownership in replay order, scoped to each independent root.
+        if number:
+            self._bound_turns.update((root, turn) for root, turn in batches[number - 1]['sent'].items()
+                                     if turn is not None)
+        if self._bound_turns.intersection(sent.items()):
+            raise ValueError('Saved turn ID reused across dispatch batches')
+
+        def check_binding(root, turn_id):
+            if (root, turn_id) in self._bound_turns:
+                # During a disconnect the transport may preserve the original
+                # exception instead of propagating a secondary ACK failure.
+                reason = 'Turn ID reused across dispatch batches'
+                failed[root] = reason
+                self._save()
+                raise PeerRPCError(reason, completed_replies=replies(), failed_turns={root: reason})
+
         def dispatch_event(root, stage, value):
             if rpc.dispatch_event is not dispatch_event:
                 return  # A late callback cannot rewrite a closed batch.
             if root not in pending:
                 raise PeerRPCError('Unexpected dispatch participant')
+            if stage == 'verified' and root in failed:
+                return  # A late result cannot repair a conflicting binding.
             # Absence means no write has been attempted. Null is the ambiguous
             # send/ack window and always requires a marker lookup.
             if stage == 'sending':
@@ -200,6 +223,8 @@ class Checkpoint:
                     return
                 sent[root] = None
             elif stage in ('started', 'verified') and isinstance(value, str) and value.strip():
+                if stage == 'started':
+                    check_binding(root, value)
                 table = answers if stage == 'verified' else sent
                 if table.get(root) == value:
                     return
@@ -216,6 +241,8 @@ class Checkpoint:
         def merge_answers(result, *, complete):
             changed = False
             for root in pending:
+                if root in failed:
+                    continue
                 if root in answers:
                     # A partial batch result may omit an already verified reply.
                     if result.get(root) is not None and result[root] != answers[root]:
@@ -226,7 +253,7 @@ class Checkpoint:
             return changed
 
         def replies():
-            return {root: answers[root] for root in prompts if answers.get(root) is not None}
+            return {root: answers[root] for root in prompts if root not in failed and answers.get(root) is not None}
 
         def remaining():
             left = deadline - time.monotonic()
@@ -242,6 +269,8 @@ class Checkpoint:
                 failed.setdefault(root, 'Peer permissions were not verified')
             batch['errors'].append(str(exc))
             self._save()
+            for root in failed:
+                exc.completed_replies.pop(root, None)
             exc.completed_replies.update(replies())
 
         if failed:
@@ -284,6 +313,7 @@ class Checkpoint:
                 if sent[root] is None:
                     # History can be the first acknowledgement after a lost RPC.
                     # Bind this marker to one turn even if it is still running.
+                    check_binding(root, turn_id)
                     sent[root] = turn_id
                     if status != 'failed' and (status != 'completed' or not isinstance(turn.get('output', ''), str)):
                         self._save()

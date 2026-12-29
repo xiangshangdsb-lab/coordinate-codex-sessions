@@ -12,6 +12,61 @@
 
 ### 本版验收
 
+Codex Team v1.6.30 以 `f211b9b` 为基线。只更新 V1，DSH v2.2.34 归档保持不变。
+
+#### 宿主能力与本次证据
+
+本次在受限工作模式只检查公开工具清单和上轮导出的 CLI 协议。18 个相关请求或事件都在本机导出中声明。没有再次启动访问被拒的服务，没有打开用户数据库、历史或凭据。公开工具清单中没有可创建、核对和调度同权根的专用入口。本轮不执行任何真实业务回合，未测得两组的完成质量、约束保持率、并发重叠、协调时间或 token。离线故障用例只验证控制逻辑。
+
+| 环节 | 可用的公开接口 | 验收边界 |
+| --- | --- | --- |
+| 新建与恢复 | [App Server](https://developers.openai.com/codex/app-server/) 的 `thread/start`、`thread/resume`，或 [SDK](https://developers.openai.com/codex/sdk/) 的新线程和恢复操作 | 检查持久性、根 ID、会话树、工作区与父子来源。SDK 不能替代本项目的授权核对 |
+| 能力 | `model/list`、`permissionProfile/list`、`mcpServerStatus/list` | 目录只声明能力。探测器不请求 MCP、配置或账号信息。必须另外核对当轮策略、审批、禁用插件和逐根实调，缺证即停 |
+| 消息和 ACK | `turn/start` 返回回合 ID，`turn/steer` 仅对指定活动回合追加输入，`turn/completed` 提供终态 | 启动回执不能证明对方已读。用带唯一任务号的结构化答复与复核意见闭环。任意根之间直接双向发信仍需宿主工具 |
+| 复核与恢复 | 轮换复核人、候选摘要、原派工检查点 | 拒绝同一根跨批复用回合、带错误的完成帧及本批观测到的 `model/rerouted`。没有改派通知不能证明实际模型 |
+| 工作区 | [桌面 worktree](https://developers.openai.com/codex/app/worktrees/) 可分开工作副本，[Cloud](https://developers.openai.com/codex/cloud/) 为任务分配工作区 | 当前开发器共用项目并分开草稿，未证明有进程级隔离。云任务和桌面窗口数量都不计作已验证的根 |
+
+#### 探测与小批次验收
+
+在仓库根目录执行。使用 Python 3.11+，`EXPORT` 为允许访问的已有导出。没有授权时只执行离线检查。完整的[入口和返回值](development.md#宿主预检)也随 ZIP 提供。
+
+```text
+python -B scripts/develop.py --workspace . --probe-host
+python -B scripts/develop.py --workspace . --probe-host --host schema --schema-dir EXPORT
+python -B -m unittest discover -s tests -p test_host_probe.py
+python -B -m unittest discover -s tests -p test_partial_roots.py
+python -B -m unittest discover -s tests -p test_dispatch_resilience.py
+python -B -m unittest discover -s tests -p test_wave_faults.py
+python -B -m unittest discover -s tests -p test_ten_task_fixture.py
+```
+
+在独立且已获授权的本机 Codex 协调者中，先确定订阅额度和已有授权足以验证根及本次回合。不得为实验增加授权或启用新的计费通道。只允许本机 CLI 正常初始化时，才执行以下第一条命令。将 `PILOT` 替换为专用空工作区，`RUN` 替换为工作区外尚不存在的私有目录。若指定了模型和强度，探测与派工使用相同的 `--model` 和 `--effort`。目录查询成功也不能证明有开根授权。
+
+```text
+python -B scripts/develop.py --workspace PILOT --probe-host --host stdio --allow-local-init
+python -I -B tools/ten_task_fixture.py plan --pilot
+```
+
+确认可以合法创建两根并验证权限后，才在仓库外保存两项输入，启动以下小批次。把 `PLAN` 换成尚不存在的私有文件路径。答案、工具和运行目录都放在工作区外。以下派工会使用订阅额度，通常有两个作者回合和两个复核回合。
+
+```text
+python -I -B -c "import sys,subprocess; open('PLAN','xb').write(subprocess.check_output([sys.executable,'-I','-B','tools/ten_task_fixture.py','plan','--pilot']))"
+python -B scripts/develop.py --workspace PILOT --run-dir RUN --host stdio --plan PLAN
+python -B scripts/develop.py --workspace PILOT --run-dir RUN --status --compact
+python -I -B tools/ten_task_fixture.py verify PILOT --pilot
+```
+
+1. 检查两根分别完成两项并互审，检查七条条件。核对 `root_evidence`、`workers`、实际模型与审批策略，使用同一份无敏感输入逐根实调所需工具。遇到根身份、原有授权、必要工具或工作区边界不明时立即停止。两项正确仍不能证明真实并发。
+2. 将请求标识、根、回合 ID、发送时间、ACK、完成时间、复核人绑定在一起。区分传输确认、处理完成和业务批准。检查两根的实际执行区间是否相交。若要求自由双向通信，再用宿主公开的消息工具互发一次性标识并各自回显，未取得回显时标未知。不要为核实重发未决任务。
+3. 断开时先查原目录的 `--status`。只有原执行者已经退出且检查点完整、当前授权仍允许恢复时，才用同一目录运行 `--resume`。检查既有回合未被重复派发。根的创建仍未确认时保留现场，不把该运行算作成功。
+4. 只有上述验证通过，才用下方十项原计划分别运行串行与并行。移除两处 `--pilot`，使用新工作区与同一份输入。按根记录作者和复核耗时、实际通过的文件与条件、补问次数、等待区间和宿主用量来源。核对每份答复的回合 ID 和宿主时间戳。记录无法直接观测的阶段为未知。统计完整端到端时间，协调开销分列初始化、等待与写回，重叠区间只计一次。只汇总唯一归属、同一口径的实测 token，用量缺失保持未知，不用字节折算。
+
+#### 故障注入结果
+
+离线注入第一根、中间根和最后一根启动失败，启动结果未知时没有发业务回合。十项中六项已经发起时中断，恢复只发送未发起的四项。乱序回执中最慢成员仍在等待时，其他九份可先保存。收到迟到错误后保留原始证据，但进度只计九份有效答复和一份失败。更改派工原文、恢复授权或候选会导致停止或重新互审。上述检查不测量服务端调度公平性或模型质量。
+
+### v1.6.29 十任务基线
+
 Codex Team v1.6.29 的工程基线为 `ce56274`。发布仅更新 V1。DSH v2.2.34 的归档及校验值不变。
 
 #### 实际宿主边界

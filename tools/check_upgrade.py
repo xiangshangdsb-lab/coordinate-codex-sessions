@@ -24,7 +24,7 @@ PROGRESS_INTERVAL = 30
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.28", V1),
+    ("codex-team", "v1.6.29", V1),
     ("dsh-codex-task", "v2.2.33", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
@@ -32,6 +32,7 @@ DESKTOP_FILES = {"scripts/desktop_member.py", "references/desktop-tools.md"}
 ARTIFACT_PATHS = "scripts/artifact_paths.py"
 DESKTOP_RECEIPTS = "scripts/desktop_receipts.py"
 DEVELOP_ROOTS = "scripts/develop_roots.py"
+HOST_PROBE = "scripts/host_probe.py"
 NOTES = "\ufeff# 自定义说明  \r\n".encode()
 COMMON = {"auto", "board", "notify", "peer_interaction", "test_cleanup"}
 
@@ -326,8 +327,10 @@ def verify(home, payload, dsh, *, retained_sidebar=None, retained_desktop=None):
         check(block.count(b"<!-- BEGIN") == block.count(b"<!-- END") == 1, "duplicate routing")
         check(digest(block) == manifest["routing"], "wrong routing hash")
     if retained_desktop is not None:
-        markers = (DESKTOP_FILES | {ARTIFACT_PATHS, DESKTOP_RECEIPTS, DEVELOP_ROOTS}).intersection(payload)
-        if markers == DESKTOP_FILES | {ARTIFACT_PATHS, DESKTOP_RECEIPTS}:
+        markers = (DESKTOP_FILES | {ARTIFACT_PATHS, DESKTOP_RECEIPTS, DEVELOP_ROOTS, HOST_PROBE}).intersection(payload)
+        if markers == DESKTOP_FILES | {ARTIFACT_PATHS, DESKTOP_RECEIPTS, DEVELOP_ROOTS}:
+            allowed = {HOST_PROBE}
+        elif markers == DESKTOP_FILES | {ARTIFACT_PATHS, DESKTOP_RECEIPTS}:
             allowed = {DEVELOP_ROOTS}
         elif markers == DESKTOP_FILES | {ARTIFACT_PATHS}:
             allowed = {DESKTOP_RECEIPTS}
@@ -368,6 +371,11 @@ def help_checks(home, dsh):
             check("dsh_check.py -- EXECUTABLE" in proc.stderr, proc.stderr)
         else:
             check("usage:" in invoke(home, script, "--help").stdout.lower(), f"missing help for {script}")
+    if not dsh:
+        reply = invoke(home, scripts / "develop.py", "--workspace", home, "--probe-host", "--host", "cloud", code=2)
+        report = json.loads(reply.stdout)
+        check(report["reason"] == "no_managed_root_endpoint" and report["can_dispatch"] is False
+              and report["tokens"] is None, "installed capability refusal failed")
     print(f"  {len(commands)} CLI usage checks passed" + (" (dsh_check expected exit 2)" if dsh else ""))
 
 
@@ -467,6 +475,8 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
                 desktop = {DESKTOP_RECEIPTS: payload[DESKTOP_RECEIPTS]}
             elif not dsh and previous == "v1.6.28":
                 desktop = {DEVELOP_ROOTS: payload[DEVELOP_ROOTS]}
+            elif not dsh and previous == "v1.6.29":
+                desktop = {HOST_PROBE: payload[HOST_PROBE]}
             verify(home, old_payload, dsh, retained_sidebar=retained, retained_desktop=desktop)
             if retained:
                 print("  v2.2.32 retained one byte-identical untracked Windows sidebar helper")

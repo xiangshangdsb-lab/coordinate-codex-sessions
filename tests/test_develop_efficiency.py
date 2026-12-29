@@ -33,6 +33,9 @@ class DevelopmentEfficiency(unittest.TestCase):
             self.proposals[key] = json.dumps({"outcome": "edit", "summary": "Updated " + key,
                 "edits": [{"path": path, "before": "old-" + key, "after": "new-" + key}]})
         self.verdicts = dict.fromkeys("abc", json.dumps({"approved": True, "reason": "Checked"}))
+        gate = patch.object(develop.host_probe, "require_transport")
+        gate.start()
+        self.addCleanup(gate.stop)
         transport = patch.object(develop, "PeerRPC")
         self.rpc = transport.start().return_value.__enter__.return_value
         self.addCleanup(transport.stop)

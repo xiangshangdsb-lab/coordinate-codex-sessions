@@ -52,6 +52,19 @@ class TenTaskFixture(unittest.TestCase):
         self.assertEqual((report["passed"], report["total"]), (10, 10))
         self.assertEqual((report["constraints_passed"], report["constraints_total"]), (31, 31))
 
+    def test_two_task_pilot_uses_same_constraints_and_cannot_pass_the_full_benchmark(self):
+        full, pilot = self.cli("plan"), self.cli("plan", "--pilot")
+        self.assertEqual(pilot["tasks"], full["tasks"][:2])
+        self.assertEqual(pilot["acceptance"], full["acceptance"])
+        self.assertNotEqual(pilot["goal"], full["goal"])
+        self.assertFalse(self.cli("verify", str(self.workspace), "--pilot", status=1)["only_expected_paths"])
+        for item in self.workspace.iterdir():
+            if item.name not in ("t01.json", "t02.json"):
+                item.unlink()
+        report = self.cli("verify", str(self.workspace), "--pilot")
+        self.assertEqual((report["passed"], report["constraints_passed"], report["constraints_total"]), (2, 7, 7))
+        self.assertEqual(self.cli("verify", str(self.workspace), status=1)["constraints_total"], 31)
+
     def test_wrong_type_order_or_value_costs_one_answer(self):
         for name, result in (("t04", [0, 1, 0, 1]), ("t07", [0, 4, 14, 19]), ("t08", 225.0),
                              ("t03", ["c", "b", "a"]), ("t10", [[False, 3], [None, 4], [2, None]])):

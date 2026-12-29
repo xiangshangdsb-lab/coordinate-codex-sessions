@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from install_codex import FILES
 from install_dsh import runtime_files
 
-V1, V2 = "v1.6.29", "v2.2.34"
+V1, V2 = "v1.6.30", "v2.2.34"
 DSH_README = f"""# DSH-Codex Task {V2}
 
 在解压目录运行 `python -X utf8 scripts/install_dsh.py` 安装或升级。重新打开 DSH，在项目聊天中给出目标。
@@ -60,12 +60,13 @@ def dsh_files():
             raise ValueError("SHA256 mismatch for dist/v2.2.33/dsh-codex-task.zip")
         with zipfile.ZipFile(BytesIO(prior)) as source:
             payload["scripts/desktop_replay.py"] = source.read("dsh-codex-task/scripts/desktop_replay.py")
-        # V1 and DSH used the same guide before the V1-only ten-task protocol.
+        # V1 and DSH shared this guide and RPC before the V1-only changes.
         guide = (ROOT / "dist/v1.6.28/codex-team.zip").read_bytes()
         if hashlib.sha256(guide).hexdigest() != "f7d5f6a2a65f5a13be650b37a6143887dc3b4bf1901dc43939ee894da0da764a":
             raise ValueError("SHA256 mismatch for dist/v1.6.28/codex-team.zip")
         with zipfile.ZipFile(BytesIO(guide)) as source:
-            payload["references/development.md"] = source.read("codex-team/references/development.md")
+            for rel in ("references/development.md", "scripts/peer_rpc.py"):
+                payload[rel] = source.read("codex-team/" + rel)
     payload.update({rel: (ROOT / rel).read_bytes() for rel in DSH_TESTS})
     payload["README.md"] = DSH_README.encode("utf-8")
     return payload

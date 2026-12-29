@@ -37,10 +37,10 @@ _CASES = (
 )
 
 
-def plan():
+def plan(*, pilot=False):
     """Return a fresh V1 plan without the answer key or host-specific fields."""
     return {
-        "goal": "分别计算十项独立输入，每人只完成所分配的任务。",
+        "goal": "分别计算两项独立输入，每人只完成所分配的任务。" if pilot else "分别计算十项独立输入，每人只完成所分配的任务。",
         "acceptance": [
             "空工作区根目录只交付指定文件，不创建其他条目。每份为独立普通文件，无链接，不超过 1024 字节。",
             '每份为无 BOM 的 UTF-8 JSON，格式为 {"result":答案}，禁止重复键、额外字段或说明文字。',
@@ -48,7 +48,7 @@ def plan():
         ],
         "tasks": [
             {"id": f"t{i:02}", "goal": goal, "files": [f"t{i:02}.json"], "acceptance": [criterion]}
-            for i, (goal, criterion, _) in enumerate(_CASES, 1)
+            for i, (goal, criterion, _) in enumerate(_CASES[:2] if pilot else _CASES, 1)
         ],
     }
 
@@ -103,10 +103,10 @@ def _check(path, expected):
     return checks
 
 
-def verify(workspace):
+def verify(workspace, *, pilot=False):
     """Score three checks per task plus one workspace-wide output restriction."""
     root = Path(workspace)
-    expected = {f"t{i:02}.json": answer for i, (_, _, answer) in enumerate(_CASES, 1)}
+    expected = {f"t{i:02}.json": answer for i, (_, _, answer) in enumerate(_CASES[:2] if pilot else _CASES, 1)}
     names = set()
     clean = False
     try:
@@ -135,10 +135,12 @@ def verify(workspace):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("plan")
-    commands.add_parser("verify").add_argument("workspace", type=Path)
+    emit, score = commands.add_parser("plan"), commands.add_parser("verify")
+    score.add_argument("workspace", type=Path)
+    for command in (emit, score):
+        command.add_argument("--pilot", action="store_true", help="Use only the first two tasks and seven checks")
     args = parser.parse_args()
-    result = plan() if args.action == "plan" else verify(args.workspace)
+    result = plan(pilot=args.pilot) if args.action == "plan" else verify(args.workspace, pilot=args.pilot)
     sys.stdout.buffer.write((json.dumps(result, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
     return int(args.action == "verify" and not result["ok"])
 
