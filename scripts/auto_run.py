@@ -96,7 +96,6 @@ BEGIN SELECT RAISE(ABORT, 'Resolve the failed dispatch binding before rollback')
 MAX_STAGE_TRIES = 2
 MAX_SENDS = 2
 MAX_ROOT_REPLACEMENTS = 2
-MAX_ROUTES = 128
 MAX_BATCH_SECONDS = 210
 RECOVERY_RESERVE_THRESHOLD = 120
 UNKNOWN_TURN_GRACE_SECONDS = 20
@@ -301,9 +300,11 @@ def validate(value, schema, path="response"):
         for key, definition in schema["properties"].items():
             validate(value[key], definition, f"{path}.{key}")
     elif kind == "array":
-        limit = MAX_ROUTES - 1 if schema is INPUT_USAGE else 20
-        if not isinstance(value, list) or len(value) > limit:
-            raise ValueError(f"{path} must be a list of at most {limit} entries")
+        if not isinstance(value, list):
+            raise ValueError(f"{path} must be a list")
+        # decode_output checks inputs_used against exactly the saved sources.
+        if schema is not INPUT_USAGE and len(value) > 20:
+            raise ValueError(f"{path} must be a list of at most 20 entries")
         for item in value:
             validate(item, schema["items"], path)
     elif not isinstance(value, str) or not value.strip() or len(value) > 12_000:
@@ -980,6 +981,14 @@ class Run:
         # original reviewer. A recheck may have a different independent actor.
         if not accepted:
             return {}
+        # Keep all pages in this transaction. Older Python lacks getlimit and
+        # traditionally ships with SQLite's 999-variable statement limit.
+        window = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) if hasattr(conn, "getlimit") else 999
+        if 0 < window < len(accepted):
+            keys, merged = tuple(accepted), {}
+            for start in range(0, len(keys), window):
+                merged.update(self.current_reviews(conn, keys[start:start + window]))
+            return merged
         placeholders = ",".join("?" for _ in accepted)
         rows = conn.execute(
             "SELECT r.task_id, r.id, r.stage, r.inputs, r.output, current.work_id, t.review_note FROM ("
@@ -1110,9 +1119,13 @@ class Run:
             late_targets = unsettled - {item["target_route"] for item in issues
                                         if item.get("reason") == "current_candidate_not_approved"}
             unsettled.update(task["id"] for task in tasks if task["state"] != "accepted")
-            for task in tasks:
-                if task["state"] != "review" or unsettled.intersection(task["depends"]):
-                    continue
+            reviews = [task for task in tasks if task["state"] == "review"
+                       and unsettled.isdisjoint(task["depends"])]
+            # Greedy matching can leave only the author for the last review.
+            # Rotate a full roster only. Stored dispatches already returned above.
+            rotate = (len(reviews) == len(idle) and len(idle) > 1
+                      and {task["owner"] for task in reviews} == idle)
+            for position, task in enumerate(reviews):
                 candidate = self.work_candidate(conn, task)
                 history = self.dispatch_history(conn, task, "review")
                 if not candidate:
@@ -1121,7 +1134,10 @@ class Run:
                 failures = self.review_failures(history, candidate, context)
                 if len(failures) >= MAX_STAGE_TRIES:
                     continue
-                reviewer = next((alias for alias in self.aliases if alias in idle and alias != task["owner"]), None)
+                if rotate:
+                    reviewer = reviews[(position + 1) % len(reviews)]["owner"]
+                else:
+                    reviewer = next((alias for alias in self.aliases if alias in idle and alias != task["owner"]), None)
                 if reviewer is not None:
                     self.new_dispatch(conn, task, "review", reviewer, {
                         "worker": task["owner"], "attempt": task["attempt"],
@@ -1618,7 +1634,7 @@ class Run:
             # decision. A failed commit leaves the original receipts for replay.
             with self.write_transaction() as conn:
                 ordering = {}
-                for _ in range(8 if self.has_proof else 1):  # No more than one full team.
+                for _ in range(8 if self.has_proof else 1):  # Bound each write transaction, not the team.
                     if conn.execute("SELECT state FROM project WHERE id=1").fetchone()[0] != "active":
                         return
                     jobs = self.buffered_jobs(conn)

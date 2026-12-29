@@ -19,10 +19,10 @@ def workload_size(tasks):
 
 def _indexed_tool():
     tool = deepcopy(REVIEW_TOOL)
-    tool["description"] = "Read a neighboring proposal or indexed assignment and proposal as JSON text."
+    tool["description"] = "Read the task directory, an assignment or a review proposal as JSON text."
     fields = tool["inputSchema"]["properties"]
-    fields["sha256"]["description"] = "Use index_sha256 for an indexed neighbor, otherwise its own sha256."
-    fields["offset"]["description"] = "Use the neighbor's offset (default 0), then next_offset until null."
+    fields["sha256"]["description"] = "Use catalog_sha256, index_sha256 or the proposal sha256 as directed."
+    fields["offset"]["description"] = "Use 0 for the directory or a neighbor offset for an item, then next_offset until null."
     return tool
 
 
@@ -108,7 +108,7 @@ class DevelopmentRPC(DispatchHistoryMixin, PeerRPC):
                     key = root, turn
                     self._rerouted.add(key)
                     if key in self.finished_turns:
-                        self.finished_turns[key] = {"id": turn, "status": "conflict"}
+                        self._store_finished(key, {"id": turn, "status": "conflict"})
             return True
         return super()._stream_event(message)
 

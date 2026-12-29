@@ -85,21 +85,24 @@ class Fixture:
     def prepare_wave(self, tasks):
         require(tasks == list(self.rows.values()), "plan fidelity")
 
-    def check_neighbor(self, data, k, item):
-        offset = item["offset"]
+    def fetch(self, index, offset):
         pieces = []
         while offset is not None:
-            request = dict(sha256=data["index_sha256"], offset=offset)
+            request = dict(sha256=index, offset=offset)
             reply = self.review_batch.read(request)
             self.counts["fetch_bytes"] += len(encode(request).encode()) + len(reply.encode())
             self.counts["pages"] += 1
             part = json.loads(reply)
-            require(part["offset"] == offset and part["sha256"] == data["index_sha256"], "wrong page")
+            require(part["offset"] == offset and part["sha256"] == index, "wrong page")
             pieces.append(part["text"])
             offset = part["next_offset"]
         raw = "".join(pieces)
-        require(digest(raw) == part["item_sha256"] and
-                json.loads(raw) == dict(assignment=self.rows[k], proposal=self.latest[k]), "page fidelity")
+        require(digest(raw) == part["item_sha256"], "item digest")
+        return json.loads(raw)
+
+    def check_neighbor(self, index, k, item):
+        require(self.fetch(index, item["offset"]) == dict(assignment=self.rows[k], proposal=self.latest[k]),
+                "page fidelity")
         self.counts["neighbors_read"] += 1
 
     def answer(self, slot, data, reviewing):
@@ -110,7 +113,11 @@ class Fixture:
         require((key != slot) == reviewing, "invalid assignment")
         related = set(task["depends_on"]) | {k for k, row in self.rows.items() if key in row["depends_on"]}
         rows = {row["id"]: row for row in team["tasks"]}
-        require(rows.keys() == self.rows.keys() - {key}, "incomplete roster")
+        catalog = team.get("catalog_sha256")
+        if catalog:
+            require(team["task_count"] == len(self.rows) and rows.keys() == related, "incomplete local roster")
+        else:
+            require(rows.keys() == self.rows.keys() - {key}, "incomplete roster")
         for k in related:
             require(rows[k] == self.rows[k], "missing contract")
         if reviewing:
@@ -119,9 +126,17 @@ class Fixture:
             for k in related:
                 require(data["neighbors"][k] == self.latest[k], "missing evidence")
             if self.case == "scan":
-                for k, item in data["neighbors"].items():
-                    if "offset" in item:
-                        self.check_neighbor(data, k, item)
+                if catalog:
+                    directory = self.fetch(catalog, 0)
+                    require([item["id"] for item in directory] == list(self.rows), "incomplete directory")
+                    for item in directory:
+                        k = item["id"]
+                        if k != key and k not in related:
+                            self.check_neighbor(catalog, k, item)
+                else:
+                    for k, item in data["neighbors"].items():
+                        if "offset" in item:
+                            self.check_neighbor(data["index_sha256"], k, item)
             inputs = [data["neighbors"][k]["edits"][0]["after"] if k in self.rows
                       else (self.root / k).read_bytes().decode() for k in parents(key)]
             expected = digest(task["goal"] + "|" + "|".join(inputs))
@@ -199,6 +214,7 @@ def controls(stack, mode):
     if mode == "serial":
         stack.enter_context(patch.object(dev.Checkpoint, "run", serial))
     if mode == "full":
+        stack.enter_context(patch.object(dev.TeamCatalog, "project", lambda self, plan, *args: plan))
         stack.enter_context(patch.object(dev, "brief", full))
         stack.enter_context(patch.object(dev, "review_batch", inline))
 

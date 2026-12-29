@@ -1,7 +1,8 @@
 """Dispatch a development plan to independent Codex roots and install cross-reviewed edits."""
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -89,13 +90,33 @@ def reviewer_tasks(ids):
 
 
 def author_batches(tasks):
-    complete, batches = set(), []
-    while len(complete) < len(tasks):
-        ready = ready_tasks(tasks, complete)
-        if not ready:
-            raise PlanIssue("cycle", "Cyclic depends_on graph")
-        batches.append(ready)
-        complete.update(ready)
+    # Kahn levels, emitted in plan order even when parents occur later.
+    children = defaultdict(list)
+    remaining, level = {}, {}
+    for t in tasks:
+        key = t["id"]
+        parents = t.get("depends_on", ())
+        remaining[key] = len(parents)
+        for parent in parents:
+            children[parent].append(key)
+    ready = [k for k in remaining if not remaining[k]]
+    depth = 0
+    while ready:
+        following = []
+        for key in ready:
+            level[key] = depth
+            for child in children[key]:
+                remaining[child] -= 1
+                if not remaining[child]:
+                    following.append(child)
+        ready = following
+        depth += 1
+    if len(level) != len(tasks):
+        raise PlanIssue("cycle", "Cyclic depends_on graph")
+    batches = [[] for _ in range(depth)]
+    for task in tasks:
+        key = task["id"]
+        batches[level[key]].append(key)
     return batches
 
 
@@ -131,11 +152,11 @@ def parse_plan(data, *, restoring=False):
         raise ValueError("Expected a plan JSON object")
     reject_misplaced_profile(data, "plan")
     tasks = data.get("tasks")
-    if not isinstance(tasks, list) or not 2 <= len(tasks) <= 10:
-        raise ValueError("Assign 2–10 tasks per wave")
+    if not isinstance(tasks, list) or len(tasks) < 2:
+        raise ValueError("Assign at least two tasks per wave")
     graph = has_graph(tasks)
     goal = plan_text(data.get("goal"), "goal", graph)
-    seen_ids, seen_files, parsed = set(), set(), []
+    seen_ids, seen_files, directories, parsed = set(), set(), set(), []
     for task in tasks:
         if not isinstance(task, dict):
             raise ValueError("Each task must be a JSON object")
@@ -160,10 +181,11 @@ def parse_plan(data, *, restoring=False):
             raise ValueError(f"{label} must declare 1–32 writable files")
         for rel in files:
             key = local_name(rel).casefold()
-            if any(key == old or key.startswith(old + "/") or old.startswith(key + "/")
-                   for old in seen_files):
+            parents = {key[:i] for i, ch in enumerate(key) if ch == "/"}
+            if key in seen_files or key in directories or not seen_files.isdisjoint(parents):
                 raise PlanIssue("overlapping_writes", f"Overlapping file assignment: {rel}")
             seen_files.add(key)
+            directories.update(parents)
         row = {"id": label, "goal": purpose, "files": files}
         if "depends_on" in task:
             row["depends_on"] = task["depends_on"]
@@ -507,10 +529,15 @@ PROMPT_VERSION = 6
 GRAPH_VERSION = 7
 PART_VERSION = 8
 SCOPE_VERSION = 9
+CATALOG_VERSION = 10
 MAX_AUTHOR_ATTEMPTS = 2
 
 
 def wave_version(plan):
+    return CATALOG_VERSION if len(plan["tasks"]) >= 9 else template_version(plan)
+
+
+def template_version(plan):
     if "review_scope" in plan:
         return SCOPE_VERSION
     if has_graph(plan["tasks"]):
@@ -524,12 +551,19 @@ def prompt_version(context):
     if "prompt_version" not in context:
         return 1
     version = context["prompt_version"]
-    if type(version) is not int or version not in (2, 3, 4, 5, PROMPT_VERSION, GRAPH_VERSION, PART_VERSION, SCOPE_VERSION):
+    supported = (2, 3, 4, 5, PROMPT_VERSION, GRAPH_VERSION, PART_VERSION, SCOPE_VERSION, CATALOG_VERSION)
+    if type(version) is not int or version not in supported:
         raise ValueError("Unsupported dispatch prompt_version")
     return version
 
 
 def check_graph_version(plan, version):
+    if version == CATALOG_VERSION:
+        if len(plan["tasks"]) < 9:
+            raise ValueError("Catalog prompt_version requires a wide wave")
+        return
+    if len(plan["tasks"]) > 10:
+        raise ValueError("Legacy prompt_version cannot represent this wave")
     if (version == SCOPE_VERSION) != ("review_scope" in plan):
         raise ValueError("Review scope does not match dispatch version")
     if version == PART_VERSION and not any("parts" in t for t in plan["tasks"]):
@@ -567,12 +601,14 @@ def brief(plan, task, *, review=False, compact=False, graph=False):
 
 
 def author_prompt(plan, task, before, feedback, scratch, *, version=PROMPT_VERSION, baseline=None,
-                  upstream=None):
+                  upstream=None, catalog=None):
     if version < 4:
         return previous_author_prompt(plan, task, before, feedback, scratch, version=version)
     checking = task.get("role") == "check"
     graph = version >= GRAPH_VERSION
-    payload = {"team_plan": brief(plan, task, compact=True, graph=graph)}
+    if catalog is not None:
+        plan = catalog.project(plan, task["id"])
+    payload = {"team_plan": brief(plan, task, review=catalog is not None, compact=True, graph=graph)}
     if graph and set(upstream or {}) != set(task.get("depends_on", ())):
         raise ValueError("Missing or unexpected upstream proposal")
     if checking:
@@ -584,6 +620,8 @@ def author_prompt(plan, task, before, feedback, scratch, *, version=PROMPT_VERSI
         instruction = ("Inspect source, tests and read_files. Flag missing dependencies. Preserve user edits. "
                        "Propose ordered replacements only in assigned files. Match before exactly once "
                        "or use an empty string for new/empty files. If satisfied, cite evidence and return edits=[]. ")
+    if "catalog_sha256" in plan:
+        instruction += CATALOG_READ
     if "retained_sha256" in task:
         instruction += ("Repair only the listed part. The group id still identifies its owner. "
                         "Use just its files and return a single '[part-id] evidence' line in summary. "
@@ -655,6 +693,116 @@ class IndexedReview(ReviewBatch):
                           ensure_ascii=False)
 
 
+CATALOG_READ = (
+    "Other tasks: review_read(sha256=team_plan.catalog_sha256, offset=0) lists item offsets. "
+    "Read relevant or uncertain items with that digest and their offset. Follow next_offset to null. "
+    "Missing evidence blocks approval. "
+)
+
+
+class TeamCatalog(IndexedReview):
+    """One immutable, stage-local directory. Only declared neighbors travel inline."""
+
+    def __init__(self, plan, proposals=None):
+        # Retain a single copy of the full record, even for paged neighbors.
+        super().__init__({})
+        if proposals is not None:
+            self.proposals = proposals
+        tasks = plan["tasks"]
+        self.rows = {t["id"]: t for t in tasks}
+        self.order = {k: i for i, k in enumerate(self.rows)}
+        self.checks = {k for k, t in self.rows.items() if t.get("role") == "check"}
+        self.edges = defaultdict(set)
+        self.paths = defaultdict(set)
+        self.graph = has_graph(tasks)
+        for key, task in self.rows.items():
+            for other in task.get("depends_on", ()):
+                self.edges[key].add(other)
+                self.edges[other].add(key)
+            if not self.graph:
+                for path in (*task["files"], *task.get("read_files", ())):
+                    self.paths[path.casefold()].add(key)
+        for joint in plan.get("review_scope", {}).get("joints", ()):
+            for key in joint["members"]:
+                self.edges[key].update(joint["members"])
+
+        self.pages = {}
+        index = hashlib.sha256()
+        directory = []
+
+        def store(offset, record):
+            text = json.dumps(record, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            body = text.encode("utf-8")
+            index.update(body)
+            index.update(b"\n")
+            digest = sha(body)
+            for start in range(0, len(text), 16000):
+                self.pages[offset] = (text, start, digest)
+                offset += 16000
+            return offset
+
+        # Directory pages begin at 0 mod 16000, item pages at 1 mod 16000.
+        offset = 1
+        for key, task in self.rows.items():
+            row = dict(index_row(task), offset=offset)
+            record = {"assignment": task}
+            if proposals is not None:
+                record["proposal"] = proposal = proposals[key]
+                raw = json.dumps(proposal, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                self.digests[key] = sha(raw.encode())
+                row.update(outcome=proposal["outcome"], summary=proposal["summary"][:160])
+                if len(raw) > max(512, 16000 // (len(tasks) - 1)):
+                    self.previews[key] = dict(offset=offset, outcome=row["outcome"], summary=row["summary"])
+            directory.append(row)
+            offset = store(offset, record)
+        store(0, directory)
+        self.index_sha256 = index.hexdigest()
+
+    def read(self, arguments):
+        if not isinstance(arguments, dict) or arguments.get("sha256") != self.index_sha256:
+            raise ValueError("Unknown task catalog")
+        return super().read(arguments)
+
+    def review_view(self, plan, task, contract):
+        label = task["id"]
+        view = self.project(plan, label, contract)
+        required = set(self.edges[label])
+        if contract:
+            required.update(contract["sources"])
+        inputs = {p.casefold() for p in task.get("read_files", ())}
+        adjacent = {}
+        for row in view["tasks"]:
+            key = row["id"]
+            if key == label:
+                continue
+            # A shared read-only manual or an audit role need not inline
+            # every long edit. Never page a producer or a required source.
+            if (key in self.previews and key not in required
+                    and not any(p.casefold() in inputs for p in row["files"])):
+                adjacent[key] = self.previews[key]
+                if "catalog_sha256" not in view:
+                    view = dict(view, task_count=len(self.rows), catalog_sha256=self.index_sha256)
+            else:
+                adjacent[key] = self.proposals[key]
+        return view, adjacent
+
+    def project(self, plan, label, contract=None):
+        if label in self.checks:
+            return plan
+        related = self.edges[label] | self.checks
+        if contract:
+            related.update(contract["sources"])
+        if not self.graph:
+            task = self.rows[label]
+            for path in (*task["files"], *task.get("read_files", ())):
+                related.update(self.paths[path.casefold()])
+        related.discard(label)
+        if len(related) == len(self.rows) - 1:
+            return plan
+        rows = [self.rows[k] for k in sorted(related, key=self.order.get)]
+        return dict(plan, tasks=rows, task_count=len(self.rows), catalog_sha256=self.index_sha256)
+
+
 def review_batch(proposals, tasks, version):
     """Prepare a single content-addressed copy of each independent review input."""
     if version < 6 or len(tasks) < 5:
@@ -692,6 +840,10 @@ def review_batch(proposals, tasks, version):
 
 def review_for(batch, plan, task, snapshot, scratch, version, contract=None):
     label = task["id"]
+    if isinstance(batch, TeamCatalog):
+        plan, adjacent = batch.review_view(plan, task, contract)
+        return review_prompt(plan, task, batch.proposals[label], adjacent, snapshot, scratch,
+                             version=version, contract=contract)
     adjacent = batch.neighbors(label, task.get("read_files", ()))
     own = batch.scopes.get(label)
     index_sha256 = None
@@ -729,6 +881,10 @@ def review_prompt(plan, task, proposal, adjacent, snapshot, scratch, *, version=
         for key in ("baseline_sha256", "changed_sha256"):
             view[key] = {rel: digest for rel, digest in snapshot[key].items() if rel.casefold() in scope}
     paging = REVIEW_INSTRUCTIONS if any(row.get("truncated") for row in adjacent.values()) else ""
+    if "catalog_sha256" in plan:
+        paging += CATALOG_READ
+        if any("offset" in row for row in adjacent.values()):
+            paging += "Neighbor offsets use that same catalog digest for the full assignment and proposal. "
     if index_sha256:
         paging += ("For relevant or uncertain neighbors with offset, use review_read with sha256=index_sha256 "
                    "and that offset, then next_offset until null for the full assignment and proposal. "
@@ -914,6 +1070,9 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
         context = {"prompt_version": wave_version(plan), **context}
     version = prompt_version(context) if context is not None else wave_version(plan)
     check_graph_version(plan, version)
+    wide = version == CATALOG_VERSION
+    if wide:
+        version = template_version(plan)
     graph = version >= GRAPH_VERSION
     rpc.review_enabled = True
     tasks = plan["tasks"]
@@ -922,7 +1081,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
     review_by = reviewer_tasks(ids)
     scopes = scoped.ReviewMap(plan, review_by) if version == SCOPE_VERSION else None
     review_schema = SCOPED_REVIEW if scopes else REVIEW
-    roots = {}
+    roots, used_roots = {}, set()
     scratch = {}
     # A resumed connection must never replace the original roster with a
     # partial one. The setup receipt is diagnostic, not a replay checkpoint.
@@ -950,8 +1109,9 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
                 raise ValueError("Resumed a different worker root")
         else:
             tid = rpc.start_root(profile=task.get("profile"), title=title)
-        if tid in roots.values():
+        if tid in used_roots:
             raise ValueError("Codex returned duplicate worker roots")
+        used_roots.add(tid)
         roots[task["id"]] = tid
         evidence = getattr(rpc, "root_evidence", None)
         if isinstance(evidence, dict) and tid in evidence:
@@ -1011,6 +1171,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
     feedback, proposals, changes = {}, {}, {}
     repairs = {}
     attempts = dict.fromkeys(ids, 0)
+    catalog = TeamCatalog(plan) if wide else None
 
     def collect(pending, round_number):
         if repairs:
@@ -1022,11 +1183,12 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
             parents = {k: proposals[k] for k in task.get("depends_on", ())}
             return worker_title(project, task) + "\n" + author_prompt(
                 plan, task, before, feedback.get(label, ""), scratch[label],
-                version=version, baseline=baseline, upstream=parents)
+                version=version, baseline=baseline, upstream=parents, catalog=catalog)
 
         prompts = pack_prompts((roots[k], assignment(k)) for k in pending)
         try:
-            replies = dispatch(prompts, max(0, deadline - time.monotonic()), PROPOSAL)
+            with catalog.expose(rpc) if catalog is not None else nullcontext():
+                replies = dispatch(prompts, max(0, deadline - time.monotonic()), PROPOSAL)
         except MissingPeerAnswers as exc:
             replies = exc.replies
         except PeerRPCError as exc:
@@ -1076,7 +1238,7 @@ def collaborate(rpc, plan, before, directory, deadline, result, *, project, cont
         # Review the entire new candidate set, including unchanged proposals.
         updated = {rel: data for label in ids for rel, data in changes[label].items()}
         snapshot = snapshot_fingerprints(baseline, {rel: sha(data) for rel, data in updated.items()})
-        batch = review_batch(proposals, tasks, version)
+        batch = TeamCatalog(plan, proposals) if wide else review_batch(proposals, tasks, version)
         if version >= 3:
             # Compare the full proposals, including evidence. Different edit context
             # or an updated explanation can justify a review of the same file bytes.

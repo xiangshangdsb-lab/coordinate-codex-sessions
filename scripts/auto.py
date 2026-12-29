@@ -10,16 +10,19 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from string import ascii_lowercase
 import sys
 import tempfile
 import time
-from auto_run import (AutoRunError, MAX_ROUTES, approved_disposition, decode_peer_json, diagnostic_text,
+from auto_run import (AutoRunError, approved_disposition, decode_peer_json, diagnostic_text,
                       encode, route_disposition)
 from peer_interaction import pending_requests
 from peer_rpc import IncompleteLegacyHistory, MissingPeerAnswers, PeerRPC, PeerRPCError, unbound_history_failure
 from worker_models import LEGACY_V1_PRESETS, PRESETS, V1_PRESETS, options, reject_misplaced_profile
 
 V1_PROFILE_VERSION = 2
+LEGACY_PEERS = 8
+LEGACY_ROUTES = 128
 
 
 def write_json(path, data, *, ensure_ascii=False):
@@ -99,20 +102,20 @@ def research_presets(request):
     return PRESETS
 
 
-def normalize(plan, base, *, presets=PRESETS):
+def normalize(plan, base, *, presets=PRESETS, legacy_limits=False):
     if not isinstance(plan, dict):
         raise ValueError("Plan must be a JSON object")
     cwd = (base / nonempty(plan.get("cwd", "."), "cwd")).resolve(strict=True)
     if not cwd.is_dir():
         raise ValueError("Workspace must be a directory")
     peers = plan.get("peers", [{"alias": "a"}, {"alias": "b"}])
-    if not isinstance(peers, list) or not 2 <= len(peers) <= 8:
-        raise ValueError("Specify 2–8 peers")
+    if not isinstance(peers, list) or len(peers) < 2 or (legacy_limits and len(peers) > LEGACY_PEERS):
+        raise ValueError("Specify 2–8 peers" if legacy_limits else "Specify at least 2 peers")
     aliases = unique([identifier(peer.get("alias") if isinstance(peer, dict) else None,
                                  "peer alias") for peer in peers], "peer alias")
     routes = plan.get("routes")
-    if not isinstance(routes, list) or not 1 <= len(routes) <= MAX_ROUTES:
-        raise ValueError(f"Specify 1–{MAX_ROUTES} routes")
+    if not isinstance(routes, list) or not routes or (legacy_limits and len(routes) > LEGACY_ROUTES):
+        raise ValueError("Specify 1–128 routes" if legacy_limits else "Specify at least 1 route")
     ordered, pending = [], {}
     for route in routes:
         if not isinstance(route, dict):
@@ -480,6 +483,10 @@ def structured_turn(rpc, root, marker, prompt, schema, validate, remaining, look
 def create_plan(rpc, request, directory, remaining, *, name_root=False):
     count = request.get("route_count")
     split = f"Use exactly {count} routes." if count else "Use the smallest useful set of routes, usually 2 to 5."
+    # Keep the signed planning prompt byte-for-byte for every older request.
+    if not count and len(request["peers"]) > LEGACY_PEERS:
+        split = (f"You have {len(request['peers'])} peers. Use their parallel capacity for independent "
+                 "routes without duplicating work or padding the plan.")
     capability = ("Each route must be concrete and answerable by a peer with the host's available tools. "
                   if request.get("team_members") is True else
                   "Each route must be concrete and answerable by a read-only peer in the given workspace. ")
@@ -492,7 +499,8 @@ def create_plan(rpc, request, directory, remaining, *, name_root=False):
               "\nUser goal (preserve its constraints):\n" + request["goal"])
     def validate(data):
         plan = normalize({**data, "goal": request["goal"], "cwd": request["cwd"],
-                          "peers": request["peers"]}, Path(request["cwd"]), presets=research_presets(request))
+                          "peers": request["peers"]}, Path(request["cwd"]), presets=research_presets(request),
+                         legacy_limits=request.get("v1_profiles") is not True)
         if count and len(plan["routes"]) != count:
             raise ValueError(f"Planner returned {len(plan['routes'])} routes, expected {count}")
         return plan
@@ -653,7 +661,7 @@ def report(result):
     return "\n".join(rows)
 
 
-def arguments(argv, *, presets=PRESETS):
+def arguments(argv, *, presets=PRESETS, legacy_limits=False):
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--goal", help="Natural-language goal; ask Codex to plan the routes")
@@ -664,7 +672,7 @@ def arguments(argv, *, presets=PRESETS):
     parser.add_argument("--retry-synthesis", action="store_true",
                         help="With --resume, allow one extra summary round after invalid answers")
     parser.add_argument("--workspace", type=Path, help="Workspace used for --goal")
-    parser.add_argument("--peers", type=int, default=None, choices=range(2, 9), help="Number of peers for --goal (default 2)")
+    parser.add_argument("--peers", type=int, help="Number of peers for --goal (at least 2, default 2)")
     parser.add_argument("--routes", type=int, help="Exact route count for --goal")
     parser.add_argument("--runs-root", type=Path, help="Parent directory for new run records")
     parser.add_argument("--timeout", type=int, default=1800, help="Time budget in seconds for this invocation")
@@ -675,8 +683,12 @@ def arguments(argv, *, presets=PRESETS):
     args = parser.parse_args(argv)
     if args.wait is not None and (not args.status or not 0 <= args.wait <= 300):
         parser.error("--wait requires --status and 0 to 300 seconds")
-    if args.timeout < 1 or (args.routes is not None and not 1 <= args.routes <= MAX_ROUTES):
-        parser.error(f"Timeout must be positive; routes must be in 1–{MAX_ROUTES}")
+    if args.peers is not None and (args.peers < 2 or (legacy_limits and args.peers > LEGACY_PEERS)):
+        parser.error("--peers must be in 2–8" if legacy_limits else "--peers must be at least 2")
+    if args.timeout < 1 or (args.routes is not None and args.routes < 1):
+        parser.error("--timeout and --routes must be positive")
+    if legacy_limits and args.routes is not None and args.routes > LEGACY_ROUTES:
+        parser.error("--routes must be in 1–128")
     if not args.goal and any(x is not None for x in (args.peers, args.routes, args.workspace)):
         parser.error("--workspace, --peers and --routes apply to --goal")
     if args.peer_profiles and not args.goal:
@@ -825,7 +837,7 @@ def execute(request, directory, paths, deadline, remaining, *, interaction_dir=N
 def main(argv=None, *, team_members=False, interaction_dir=None, host_mode=None):
     """Keep legacy imports isolated; V1 and the DSH native bridge pass the host grant."""
     presets = V1_PRESETS if team_members else PRESETS
-    args = arguments(argv, presets=presets)
+    args = arguments(argv, presets=presets, legacy_limits=not team_members)
     directory = None
     deadline = time.monotonic() + args.timeout
 
@@ -859,19 +871,21 @@ def main(argv=None, *, team_members=False, interaction_dir=None, host_mode=None)
                     if isinstance(raw, dict) and isinstance(raw.get("peers"), list):
                         for index, peer in enumerate(raw["peers"]):
                             reject_misplaced_profile(peer, f"plan.peers[{index}]")
-                plan = normalize(raw, base, presets=presets)
+                plan = normalize(raw, base, presets=presets, legacy_limits=not team_members)
                 profile = {**options(raw.get("profile", {}), presets=presets), **profile}
                 request = {"format": 1, "plan": plan, "cwd": plan["cwd"]}
             else:
                 cwd = (args.workspace or Path.cwd()).resolve(strict=True)
                 if not cwd.is_dir():
                     raise ValueError("Workspace must be a directory")
-                aliases = "abcdefgh"[:args.peers or 2]
+                count = args.peers or 2
                 request = {"format": 1, "goal": nonempty(args.goal, "goal"), "cwd": str(cwd),
-                           "route_count": args.routes, "peers": [{"alias": a} for a in aliases]}
+                           "route_count": args.routes, "peers": [
+                               {"alias": ascii_lowercase[i] if i < len(ascii_lowercase) else f"p{i + 1}"}
+                               for i in range(count)]}
                 if args.peer_profiles is not None:
                     profiles = decode_input_json(args.peer_profiles)
-                    if not isinstance(profiles, list) or len(profiles) != len(aliases):
+                    if not isinstance(profiles, list) or len(profiles) != count:
                         raise ValueError("Provide one profile per research peer")
                     for peer, value in zip(request["peers"], profiles):
                         peer["profile"] = options(value, presets=presets)

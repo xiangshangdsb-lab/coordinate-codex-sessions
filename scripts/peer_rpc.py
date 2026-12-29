@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import os
 from collections import deque
@@ -85,6 +86,10 @@ class _PendingCheck:
     cutoff: float
     lookup: int | None = None
     retry_at: float = 0.0
+
+    @property
+    def wake_at(self):
+        return self.cutoff if self.lookup is not None else min(self.retry_at, self.cutoff)
 
 
 _ROLLOUT_PATH_POLL = 0.15
@@ -299,6 +304,7 @@ class PeerRPC:
         self.responses = {}
         self.agent_outputs = {}
         self.finished_turns = {}
+        self._turn_events = None
         self._started_turns = set()
         self._mcp_starting = {}
         self._mcp_checked = set()
@@ -680,6 +686,8 @@ class PeerRPC:
             elif "method" not in message and type(message["id"]) is int and 0 < message["id"] <= self.request_id:
                 # Do not cache a reply for a request we have not issued.
                 self.responses[message["id"]] = message
+                if self._turn_events is not None:
+                    self._turn_events.append(message["id"])
             return
         params = message.get("params")
         if method == _MCP_STARTUP:
@@ -732,9 +740,14 @@ class PeerRPC:
                     self.notices.note_final(key, item)
             if self._conflicting_turn(key, params, turn, previous):
                 # Quarantine only this turn. A later duplicate must not restore it.
-                self.finished_turns[key] = {"id": key[1], "status": "conflict"}
+                self._store_finished(key, {"id": key[1], "status": "conflict"})
             elif previous is None:
-                self.finished_turns[key] = turn
+                self._store_finished(key, turn)
+
+    def _store_finished(self, key, turn):
+        self.finished_turns[key] = turn
+        if self._turn_events is not None:
+            self._turn_events.append(key)
 
     def _conflicting_turn(self, key, params, turn, previous):
         return (turn.get("threadId", key[0]) != key[0] or params.get("turnId", key[1]) != key[1]
@@ -1255,23 +1268,30 @@ class PeerRPC:
         # of the existing test budget for the host to persist terminal events.
         reserve = min(4.0, max(0, deadline - time.monotonic()) / 10) if disposable else 0
         deadline -= reserve
+        # A response wakes its own request, a completion its exact (root, turn).
+        # The normal receiver and the failure drain still validate the original frames.
+        events = deque()
         requests = {}
+        waiting = set()
         turns = {}
         unbound = set()
         permission_checks = {}
         interrupted = set()
         pending_checks = {}
+        lookups = {}
+        wakeups = []
         grant = self.host_permissions
 
-        def bind_started(*, recovery_error=None):
+        def bind_started(request_ids, *, recovery_error=None):
             recovering = recovery_error is not None
-            for thread_id, request_id in tuple(requests.items()):
+            for request_id in request_ids:
+                thread_id = requests[request_id]
                 response = self.responses.get(request_id)
                 if response is None or (recovering and ("error" in response or "result" not in response)):
                     continue
                 # Retire before validation. A rejected reply cannot be
                 # replaced by a duplicate while draining an unrelated fault.
-                del requests[thread_id]
+                del requests[request_id]
                 result = self._result(request_id, "turn/start", deadline)
                 turn = result.get("turn") if isinstance(result, dict) else None
                 turn_id = turn.get("id") if isinstance(turn, dict) else None
@@ -1289,7 +1309,11 @@ class PeerRPC:
                         continue
                     raise PeerRPCError("turn/start: reused turn ID")
                 self._started_turns.add((thread_id, turn_id))
-                turns[thread_id] = (thread_id, turn_id)
+                key = turns[thread_id] = (thread_id, turn_id)
+                if not recovering:
+                    waiting.add(key)
+                    if key in self.finished_turns:
+                        events.append(key)  # The terminal frame beat its ACK.
                 if self.usage is not None:
                     self.usage.bind(thread_id, turn_id)
                 if self.dispatch_event:
@@ -1307,11 +1331,15 @@ class PeerRPC:
                         if hasattr(recovery_error, "add_note"):
                             recovery_error.add_note(f"Failed to checkpoint the started turn for {thread_id}: {error}")
 
-        def check_finished(*, recovering=False):
+        def check_finished(keys, *, recovering=False):
             if grant is None:
                 return
-            for key in turns.values():
+            for key in keys:
                 if key in permission_checks or self.finished_turns.get(key, {}).get("status") != "completed":
+                    # A late conflict supersedes an in-flight permission check.
+                    check = pending_checks.pop(key, None)
+                    if check and check.lookup is not None:
+                        self.responses.pop(check.lookup, None)
                     continue
                 root, turn_id = key
                 check = pending_checks.setdefault(key, _PendingCheck(min(deadline, time.monotonic() + 3)))
@@ -1348,8 +1376,11 @@ class PeerRPC:
                     permission_checks[key] = str(error)
                 if key in permission_checks:
                     pending_checks.pop(key, None)
-                elif not path and check.lookup is None and time.monotonic() >= check.retry_at:
-                    check.lookup = self._submit("thread/read", {"threadId": root}, deadline=check.cutoff)
+                else:
+                    if not path and check.lookup is None and time.monotonic() >= check.retry_at:
+                        check.lookup = self._submit("thread/read", {"threadId": root}, deadline=check.cutoff)
+                        lookups[check.lookup] = key
+                    heapq.heappush(wakeups, (check.wake_at, key))
 
         def collect():
             texts, unverified, failed_turns, missing = {}, {}, {}, []
@@ -1422,23 +1453,51 @@ class PeerRPC:
                 launched = True
                 before = self.request_id
                 try:
-                    requests[thread_id] = self._submit("turn/start", params, deadline=deadline)
+                    requests[self._submit("turn/start", params, deadline=deadline)] = thread_id
                 except PeerRPCError:
                     # A host can answer while our flush is still blocked. The
                     # already allocated ID belongs to this start even on error.
                     if self.request_id == before + 1:
-                        requests[thread_id] = self.request_id
+                        requests[self.request_id] = thread_id
                     raise
 
+            self._turn_events = events
+            bind_started(tuple(requests))  # Include responses already buffered during launch.
             while True:
-                bind_started()
-                check_finished()
-                if not requests and not pending_checks and all(key in self.finished_turns for key in turns.values()):
+                ready = {}
+                while events:
+                    event = events.popleft()
+                    if event in requests:
+                        bind_started((event,))
+                    elif event in waiting:
+                        waiting.remove(event)
+                        ready[event] = None
+                    elif event in pending_checks:
+                        # A conflicting terminal frame or reroute arrived while
+                        # waiting for rollout evidence. Do not wait for the lookup.
+                        ready[event] = None
+                    elif event in lookups:
+                        key = lookups.pop(event)
+                        if key in pending_checks:
+                            ready[key] = None
+                        else:
+                            self.responses.pop(event, None)  # Retired by a conflict or timeout.
+                # A path reply can retire its timeout early. Discard stale timers
+                # lazily instead of searching the queue on every completion.
+                while wakeups:
+                    wake_at, key = wakeups[0]
+                    check = pending_checks.get(key)
+                    if check is not None and check.wake_at == wake_at:
+                        if wake_at > time.monotonic():
+                            break
+                        ready[key] = None
+                    heapq.heappop(wakeups)
+                check_finished(ready)
+                if not requests and not pending_checks and not waiting:
                     break
                 operation = "turn/start" if requests else "turn/completed"
                 if pending_checks:
-                    wake_at = min((c.retry_at for c in pending_checks.values() if c.lookup is None), default=None)
-                    self._receive(deadline, operation, poll=True, wake_at=wake_at)
+                    self._receive(deadline, operation, poll=True, wake_at=wakeups[0][0])
                 else:
                     self._receive(deadline, operation)
             for _ in range(2):
@@ -1452,11 +1511,11 @@ class PeerRPC:
                 # Consume only the messages already received. Do not send more
                 # interactions or turn starts after the original error.
                 self._drain_turn_evidence(
-                    (*requests.values(), *(c.lookup for c in pending_checks.values() if c.lookup is not None)),
-                    turns.keys() | requests.keys(),
+                    (*requests, *(c.lookup for c in pending_checks.values() if c.lookup is not None)),
+                    turns.keys() | set(requests.values()),
                 )
-                bind_started(recovery_error=exc)
-                check_finished(recovering=True)
+                bind_started(tuple(requests), recovery_error=exc)
+                check_finished(turns.values(), recovering=True)
                 texts, unverified, failed_turns, _ = collect()
                 exc.completed_replies.update(texts)
                 exc.unverified_replies.update(unverified)
@@ -1476,6 +1535,7 @@ class PeerRPC:
                 self.close(deadline, abort=not stopped)
             raise
         finally:
+            self._turn_events = None
             if self.usage is not None:
                 for root in prompts:
                     self.usage.cancel(root)

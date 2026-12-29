@@ -14,11 +14,11 @@ REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Validate both archives, but publish only the selected tags. The last is latest.
 PUBLISH_TAGS = (V1,)
 RELEASES = [
-    (V1, "同批长答复的断点保存",
-     "当多个子主会话交回长答复时，减少保存断点时的重复编码。每次确认都保留完整摘要和同步写入。"
-     "十项任务的长答复测试中，两次中断后仍保留全部 22 条验收证据和独立复核人。与 v1.6.37 交替运行 31 轮，离线全审总耗时中位数从 117.8 降至 96.3 毫秒，选择性复核从 90.7 降至 83.9 毫秒。"
-     "短答复没有稳定提速，部分尾延迟增加。真实模型耗时和 token 未测。"
-     "可用原工作区和原运行目录继续 v1.6.37 的在途任务。"
+    (V1, "按需读取任务与并行互审",
+     "V1 移除开发 10 个根、调研 8 人和 128 条路线的固定上限。实际并发取决于宿主、额度和任务依赖。"
+     "十个独立任务的初始提示与输出格式从 13,505 降到 10,731 个参考 token，减少 20.5%。全员补读目录可能抵消收益。"
+     "11 人独立调研的模拟派工从三批减到两批。128 项模拟开发在复核中断后仅补发剩余 64 项。"
+     "以上为离线计数和模拟结果，实际模型用量未测。可续接旧断点。回退前请用新版完成目录任务和超出旧版范围的调研。"
      "DSH-Codex Task v2.2.34 保持不变。"),
     (V2, "DSH 桌面单目标派工与首轮工具就绪",
      "首轮等待宿主明确报告正在启动的 MCP，保留现有模型、审批和独立复核。"
@@ -50,8 +50,8 @@ def packages():
         base = f"https://github.com/{REPO}"
         other = ("DSH-Codex Task", V2) if v1 else ("Codex Team", V1)
         restart = "新开 Codex 聊天" if v1 else "空闲时重新打开 DSH，进入新的项目聊天"
-        section = "同批长答复的断点保存" if v1 else "多层工具与桌面验收"
-        report = "batch-answers.md" if v1 else "verification.md#本版验收"
+        section = "按需读取任务与并行互审" if v1 else "多层工具与桌面验收"
+        report = "parallel-catalog.md" if v1 else "verification.md#本版验收"
         notes = (f"[下载 {path.name}]({base}/releases/download/{tag}/{path.name}) · "
                  f"[另一版 {other[0]} {other[1]}]({base}/releases/tag/{other[1]})\n\n"
                  f"{summary}\n\n"
