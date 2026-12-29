@@ -10,7 +10,7 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.27](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.27/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| Codex | [Codex Team v1.6.28](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.28/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
 | DeepSeek Harness | [DSH-Codex Task v2.2.34](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.34/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
@@ -29,18 +29,17 @@
 
 ## 本次更新
 
-**Codex Team v1.6.27 可以核验原生在线幻灯片的读写。** 把文档链接发给主聊天，并说明可修改的范围。
+**Codex Team v1.6.28 加快了多轮任务的进度查询。** 用原来的方式询问进度即可。
 
-> 子主会话。请在这份测试幻灯片上，让主聊天、独立组员和两级原生助手依次读出已有记录，各加一行并回读。最后重新打开核对全部四行。另请每个人各自检查 Stitch 连接。
+> 看看刚才的团队任务到了哪一步，哪些人已经回复了？先别重复派工。
 
-- **原生读写** 每个参与者在自己的聊天中连接同一文档。只读用 `space_slides`，授权写入用 `space_slides_edit`。写入者先读取，再提交和回读，确认内容后交接。主聊天还要核对最后保存的文档。
-- **实测范围** Windows 桌面原生 Slides 四层各提交一次，云端版本从 0 升到 4，主聊天重新连接并渲染后确认四项齐全。验收账号没有新建 Canvas 自由白板的入口，白板编辑尚未验证。
-- **可选 Stitch** 四层各实调两个只读接口，8 次全部成功。安装器不要求 Stitch 账号，不创建或分发密钥。
-- **恢复与清理** Windows 可用 `scripts/artifact_paths.py` 只读检查目录。队列的版本号与待处理消息分开识别，保留真实待办。一次隔离派工未返回，未计入成功结果。
+- **查看进度** 同一个桌面助手收到多轮追加任务时，每次查询只读一遍它的日志。约 2 MiB 的离线样本中，四回合带消息核验从 83 毫秒降至 29 毫秒。单回合耗时基本持平。
+- **断点恢复** 派工记录只编码一次，仍在每次保存时同步写入。中途升级可继续读取旧记录。遇到重复的交互编号会停止核验，避免把消息当成追加任务。
+- **在线幻灯片与 Stitch** 原生幻灯片重连后仍要确认同一文档和账号。内部报错或 Stitch 返回了错误类型的列表时，状态显示未核验。具体任务仍需主聊天核对最终内容。
 
-原有官网核验 `space_web` 继续可用。两版沿用现有模型策略。DSH-Codex Task 保持 v2.2.34，发布包不变。
+上述耗时只覆盖本地核验。两版沿用现有模型策略。DSH-Codex Task 保持 v2.2.34，发布包不变。
 
-[桌面专员用法](references/desktop-tools.md) · [本版验收](references/verification.md#本版验收) · [版本与校验值](CHANGELOG.md#原生在线幻灯片与-stitch) · [组员提醒](references/development.md#组员完成提醒) · [用量记录](references/development.md#可选用量统计)
+[桌面专员用法](references/desktop-tools.md) · [本版验收](references/verification.md#本版验收) · [版本与校验值](CHANGELOG.md#多回合核验与派工恢复) · [组员提醒](references/development.md#组员完成提醒) · [用量记录](references/development.md#可选用量统计)
 
 ### 大任务板和旧版回退
 

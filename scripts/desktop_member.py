@@ -223,7 +223,7 @@ def prepare(rpc, job, timeout):
                "thinking": chosen["effort"], "prompt": prompt}
     record.update(version=1, thread_id=root, bootstrap_turn_id=warm, tools=tools,
                   model=chosen["model"], effort=chosen["effort"], prompt_sha256=digest(prompt))
-    verify_grant(rpc, record, rpc.rollout_paths[root], root, warm)
+    verify_grants(rpc, record, rpc.rollout_paths[root], root, [(warm, ())])
     return request, record
 
 
@@ -273,50 +273,69 @@ def history(rpc, uid, parent, maximum):
         params["cursor"] = cursor
 
 
-class MessageReceipts:
-    """Match unique activity IDs only inside a complete turn of this rollout."""
+class TurnEvidence:
+    """Index only requested turns and interaction IDs during one verified log read."""
 
-    def __init__(self, turn_id, ids):
-        self.turn_id = turn_id
-        self.ids = ids
-        self.active = False
+    GRANT_FIELDS = ("model", "effort", "sandbox_policy", "approval_policy", "approvals_reviewer",
+                    "active_permission_profile", "disabled_plugin_ids")
+
+    def __init__(self, turns):
+        # read_turn_context returns the first requested context itself.
+        self.contexts = {key: None for key, _ in turns[1:]}
+        self.owners = {}
+        for turn_id, items in turns:
+            for item in items:
+                if (isinstance(item, dict) and item.get("type") == "subAgentActivity"
+                        and item.get("kind") == "interacted"):
+                    key = item.get("id")
+                    if isinstance(key, str) and key.strip():
+                        require(key not in self.owners, "Ambiguous Desktop interaction ID")
+                        self.owners[key] = turn_id
+        self.active = None
         self.seen = set()
         self.pending = set()
         self.confirmed = set()
 
     def read_line(self, line):
+        # Match the shared reader's context filter and last-match semantics.
+        context_line = bool(self.contexts) and '"turn_context"' in line
+        if not self.owners and not context_line:
+            return
         try:
             event = json.loads(line)
         except (ValueError, RecursionError):
-            self.active = False
+            self.active = None
             self.pending.clear()
             return
         payload = event.get("payload") if isinstance(event, dict) else None
         if not isinstance(payload, dict):
             return
         kind = payload.get("type")
-        if event.get("type") == "event_msg" and kind in ("task_started", "task_complete", "turn_aborted"):
-            same = payload.get("turn_id") == self.turn_id
-            if kind == "task_complete" and same and self.active:
+        turn_id = payload.get("turn_id")
+        if event.get("type") == "turn_context" and context_line:
+            if isinstance(turn_id, str) and turn_id in self.contexts:
+                # Do not retain full per-turn instructions or other unrelated content.
+                self.contexts[turn_id] = {field: payload.get(field) for field in self.GRANT_FIELDS}
+        elif event.get("type") == "event_msg" and kind in ("task_started", "task_complete", "turn_aborted"):
+            if kind == "task_complete" and self.active is not None and turn_id == self.active:
                 self.confirmed.update(self.pending)
             self.pending.clear()
-            self.active = kind == "task_started" and same
+            self.active = turn_id if kind == "task_started" and isinstance(turn_id, str) else None
         elif event.get("type") == "response_item" and kind == "function_call":
             key = payload.get("call_id")
-            if not isinstance(key, str) or self.ids[key] != 1:
+            if not isinstance(key, str) or key not in self.owners:
                 return
             if key in self.seen:
                 self.pending.discard(key)
                 self.confirmed.discard(key)
-            elif (self.active and payload.get("turn_id", self.turn_id) == self.turn_id
+            elif (self.active == self.owners[key] and payload.get("turn_id", self.active) == self.active
                   and payload.get("namespace") == "collaboration" and payload.get("name") == "send_message"):
                 self.pending.add(key)
             self.seen.add(key)
 
 
-def verify_grant(rpc, record, path, uid, turn_id, receipts=None):
-    def check():
-        context = read_turn_context(path, uid, turn_id, usage_records=receipts)
+def verify_grants(rpc, record, path, uid, turns):
+    def verify(context):
         require(context and context.get("model") == record["model"] and context.get("effort") == record["effort"],
                 "Unverified model or effort")
         grant = rpc.host_permissions
@@ -326,7 +345,28 @@ def verify_grant(rpc, record, path, uid, turn_id, receipts=None):
         plugins = context.get("disabled_plugin_ids")
         require(isinstance(plugins, list) and all(isinstance(p, str) for p in plugins)
                 and sorted(plugins) == sorted(grant.disabled_plugins), "Changed or unverified disabled plugins")
-    rpc._bounded_io(check, rpc.deadline, "Verifying Desktop grant", abort_on_timeout=False)
+
+    def check():
+        evidence = TurnEvidence(turns)
+        reader = evidence if evidence.owners or evidence.contexts else None
+        verify(read_turn_context(path, uid, turns[0][0], usage_records=reader))
+        for context in evidence.contexts.values():
+            verify(context)
+        return evidence.confirmed
+
+    return rpc._bounded_io(check, rpc.deadline, "Verifying Desktop grant", abort_on_timeout=False)
+
+
+def completed_prefix(data):
+    """Only completed turns preceding a live or failed turn need grants."""
+    turns = []
+    for turn in reversed(data):
+        if turn.get("status") != "completed" or turn.get("completedAt") is None or turn.get("error") is not None:
+            break
+        items = turn.get("items")
+        require(isinstance(items, list), "Missing Desktop items")
+        turns.append((turn["id"], items))
+    return turns
 
 
 SPACE_TAB = re.compile(r'Browser tab: ([0-9]+), Title: "(?:[^"\\]|\\.)*", URL: "([^"]*)"\.?[ \t]*')
@@ -495,7 +535,7 @@ def observe(rpc, record, expected=None):
                 return result
             first = data.pop()
             require(first["id"] == warm and first["status"] == "completed", "Missing verified preflight")
-            verify_grant(rpc, record, path, uid, warm)
+            verify_grants(rpc, record, path, uid, [(warm, ())])
         else:
             row = result["agents"][uid] = {"parent": parents[uid]}
         if not data:
@@ -503,6 +543,7 @@ def observe(rpc, record, expected=None):
         require(len(data) <= expected_turns[uid] and len(set(t["id"] for t in data)) == len(data),
                 "Unexpected extra Desktop turns")
         calls, failures = Counter(), Counter()
+        messages = None
         for turn in reversed(data):
             turn_id = row["turn_id"] = turn["id"]
             if uid == root:
@@ -521,15 +562,11 @@ def observe(rpc, record, expected=None):
                 return result
             require(state == "completed" and turn.get("error") is None, "Unverified Desktop terminal state")
             items = turn["items"]
-            require(isinstance(items, list), "Missing Desktop items")
-            ids = Counter(i["id"] for i in items if isinstance(i, dict) and i.get("type") == "subAgentActivity"
-                          and i.get("kind") == "interacted" and isinstance(i.get("id"), str) and i["id"].strip())
-            receipts = MessageReceipts(turn_id, ids) if ids else None
-            verify_grant(rpc, record, path, uid, turn_id, receipts)
+            if messages is None:
+                messages = verify_grants(rpc, record, path, uid, completed_prefix(data))
             observed, failed, answer = inspect_items(
                 items, uid, turn_id, parents, queue, expected_turns,
-                record.get("page_id") if "space_web" in tools else None,
-                receipts.confirmed if receipts else ())
+                record.get("page_id") if "space_web" in tools else None, messages)
             if tools[0] in SLIDES or "stitch" in tools:
                 from desktop_receipts import native_calls
                 native, errors = native_calls(items, tools, record.get("page_id"))

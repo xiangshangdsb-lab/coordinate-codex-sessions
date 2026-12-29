@@ -429,6 +429,85 @@ class DesktopTests(unittest.TestCase):
         self.assert_untrusted_delivery()
         self.assertEqual(cursors, [None, "older"])
 
+    def followups_with_messages(self):
+        root = self.delivery()
+        self.add_child(root, MIDDLE, ROOT_ID)
+        for i in range(3):
+            root["items"].insert(2 + i, dict(type="subAgentActivity", kind="interacted", agentThreadId=MIDDLE))
+            self.rpc.node(MIDDLE, ROOT_ID, str(uuid4()), [call("artifact_session"), agent("followup")])
+        turns = self.rpc.pages[MIDDLE]["data"]
+        for turn in reversed(turns):
+            self.interaction(MIDDLE, turn, ROOT_ID)
+        return Path(self.rpc.rollout_paths[MIDDLE]), turns
+
+    def test_one_child_log_scan_per_observation_with_followups_and_messages(self):
+        path, turns = self.followups_with_messages()
+        opened = []
+        original = Path.open
+
+        def trace(file, *args, **kwargs):
+            if file == path:
+                opened.append(file)
+            return original(file, *args, **kwargs)
+
+        with patch.object(Path, "open", trace):
+            for expected in (1, 2):
+                result = self.check()
+                self.assertEqual(result["status"], "received")
+                self.assertEqual(result["agents"][MIDDLE]["calls"]["artifact_session.js"], len(turns))
+                self.assertNotIn("private payload", json.dumps(result))
+                self.assertEqual(len(opened), expected)
+
+    def test_each_followup_uses_last_exact_context_without_reusing_prior_observation(self):
+        path, turns = self.followups_with_messages()
+        rows = path.read_text(encoding="utf8").splitlines(keepends=True)
+        self.assertEqual(self.check()["status"], "received")
+        for i in range(1, len(turns) + 1):
+            row = json.loads(rows[i])
+            row["payload"]["disabled_plugin_ids"] = ["changed"]
+            bad = json.dumps(row) + "\n"
+            for lines in (rows[:i] + rows[i + 1:], rows + [bad]):
+                with self.subTest(turn=i), self.assertRaises((ValueError, PeerRPCError)):
+                    path.write_text("".join(lines), encoding="utf8")
+                    self.check()
+            path.write_text("".join(rows + [bad, rows[i]]), encoding="utf8")
+            self.assertEqual(self.check()["status"], "received")
+
+    def test_multi_turn_message_must_be_unique_and_inside_its_own_completed_turn(self):
+        path, turns = self.followups_with_messages()
+        rows = path.read_text(encoding="utf8").splitlines(keepends=True)
+        index = 1 + len(turns)
+        for modified in ([rows[index + 1]] + rows[index:],
+                         rows[index:index + 2] + ["broken\n"] + rows[index + 2:],
+                         rows[index:index + 1] + [rows[index + 4]] + rows[index + 2:index + 4]
+                         + [rows[index + 1]] + rows[index + 5:]):
+            path.write_text("".join(rows[:index] + modified), encoding="utf8")
+            with self.assertRaises(ValueError):
+                self.check()
+
+    def test_pending_followup_does_not_need_a_grant_yet(self):
+        path, turns = self.followups_with_messages()
+        rows = path.read_text(encoding="utf8").splitlines(keepends=True)
+        path.write_text("".join(rows[:1] + rows[2:]), encoding="utf8")
+        turns[0].update(status="inProgress", completedAt=None)
+        self.assertEqual(self.check()["status"], "pending")
+        turns[0].update(status="failed", completedAt=44)
+        self.assertEqual(self.check()["status"], "failed")
+
+    def test_repeated_activity_id_cannot_authorize_an_extra_descendant_turn(self):
+        root = self.delivery()
+        first = self.add_child(root, MIDDLE, ROOT_ID)
+        self.add_child(first, LEAF, MIDDLE)
+        root["items"].insert(2, dict(type="subAgentActivity", kind="interacted", agentThreadId=MIDDLE))
+        self.rpc.node(MIDDLE, ROOT_ID, str(uuid4()), [agent("second")])
+        key = self.interaction(MIDDLE, first, LEAF)
+        second = self.rpc.pages[MIDDLE]["data"][0]
+        second["items"].insert(0, dict(type="subAgentActivity", kind="interacted", id=key, agentThreadId=LEAF))
+        for _ in range(2):
+            self.rpc.node(LEAF, MIDDLE, str(uuid4()), [agent("extra")])
+        with self.assertRaisesRegex(ValueError, "Ambiguous Desktop interaction"):
+            self.check()
+
     def test_bad_mcp_result_or_reset_browser_is_not_a_page(self):
         t = self.delivery()
         artifact = t["items"][1]

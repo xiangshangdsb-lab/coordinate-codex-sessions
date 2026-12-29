@@ -115,7 +115,9 @@ class MatrixTests(unittest.TestCase):
                     self.assertIn(B, result.stdout)
 
     def test_repository_workers_preserve_every_case_and_reject_a_crashed_group(self):
-        for module in ("test_board_pages", "test_sample", "test_desktop_protocol", "test_dsh_install"):
+        stores = ("test_cleanup_store", "test_desktop_recents", "test_recents_stability")
+        modules = ("test_board_pages", "test_sample", "test_desktop_protocol", "test_dsh_install", *stores)
+        for module in modules:
             (self.root / "tests" / (module + ".py")).write_text(
                 "import unittest, os, tempfile, pathlib\n"
                 "class Case(unittest.TestCase):\n"
@@ -136,12 +138,14 @@ class MatrixTests(unittest.TestCase):
 
         result = launch()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotEqual((self.root / "test_board_pages.home").read_bytes(),
-                            (self.root / "test_sample.home").read_bytes())
+        board_home = (self.root / "test_board_pages.home").read_bytes()
+        self.assertNotEqual(board_home, (self.root / "test_sample.home").read_bytes())
+        for module in stores:
+            with self.subTest(module=module):
+                self.assertEqual((self.root / (module + ".home")).read_bytes(), board_home)
         line, = self.output.read_text(encoding="utf-8").splitlines()
         self.assertEqual(json.loads(line.split("=", 1)[1])["passed"],
-                         ["test_board_pages.Case.test_a", "test_desktop_protocol.Case.test_a",
-                          "test_dsh_install.Case.test_a", A])
+                         sorted(module + ".Case.test_a" for module in modules))
         self.output.write_bytes(b"")
         # A native worker must report coverage even when its exit status is zero.
         native = self.root / "test_desktop_protocol.stop"

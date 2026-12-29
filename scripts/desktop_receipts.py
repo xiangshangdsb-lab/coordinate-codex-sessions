@@ -19,8 +19,8 @@ def _invalid_constant(value):
     raise ValueError()
 
 
-def _json(text):
-    return json.loads(text, object_pairs_hook=_unique, parse_constant=_invalid_constant)
+_json = json.JSONDecoder(object_pairs_hook=_unique, parse_constant=_invalid_constant).decode
+_TARGET = re.compile(r"https://chatgpt\.com/space/(page_[0-9a-f]{32})(?:\?account_id=[A-Za-z0-9._~-]+)?")
 
 
 def _one(rows):
@@ -28,10 +28,20 @@ def _one(rows):
     return rows[0]
 
 
-def _response(item):
+def _no_error(data):
+    _require(data.get("error") is None and data.get("isError", False) is False
+             and data.get("ok", True) is True and data.get("success", True) is True)
+
+
+def _result(item):
     result = item["result"]
-    _require(item.get("status") == "completed" and item.get("error") is None
-             and result.get("isError", False) is False and result.get("error") is None)
+    _require(item.get("status") == "completed" and item.get("error") is None)
+    _no_error(result)
+    return result
+
+
+def _response(item):
+    result = _result(item)
     block = _one(result["content"])
     _require(block["type"] == "text" and isinstance(block["text"], str))
     return result, block["text"]
@@ -41,6 +51,8 @@ def _connect(item, page):
     _, text = _response(item)
     data = _json(text)
     meta, session = data["metadata"], data["artifact_session"]
+    _no_error(data)
+    _no_error(session)
     ref = session["artifactRef"]
     _require(re.fullmatch(r"page_[0-9a-f]{32}", page)
              and item["arguments"]["page_id"] == meta["page_id"] == page
@@ -58,19 +70,23 @@ def _run(item, page, ref):
     version = artifact["stateVersion"]
     code = item["arguments"]["code"]
     _require(isinstance(code, str) and code.strip())
-    target = re.escape("https://chatgpt.com/space/" + page)
+    _no_error(session)
+    _no_error(summary)
+    uri = artifact["externalTarget"]["uri"]
+    target = _TARGET.fullmatch(uri)
     _require(ref and session["ok"] is True and session["schema"] == "openai.artifact-session.result/v1"
              and artifact["kind"] == "presentation" and artifact["ref"] == ref
              and type(version) is int and version >= 0
-             and re.fullmatch(target + r"(?:\?account_id=[A-Za-z0-9._~-]+)?", artifact["externalTarget"]["uri"])
+             and target and target[1] == page
              and summary["schema"] == "openai.artifact-session.run-summary/v1")
     finished = _one(summary["runs"])["finished"]
+    _no_error(finished)
     changed = finished["changed"]
     _require(finished["access"] == "existing" and finished["artifactType"] == "presentation"
              and finished["backing"] == "spaces" and finished["outcome"] == "success"
              and all(finished[k] == "none" for k in ("errorCode", "failureDomain", "failureStage"))
              and type(changed) is bool and finished["committed"] is changed)
-    return version, changed, artifact["externalTarget"]["uri"]
+    return version, changed, uri
 
 
 def _same_json(left, right):
@@ -87,11 +103,19 @@ def _same_json(left, right):
 def _probe(item):
     result, text = _response(item)
     args, data = item["arguments"], result["structuredContent"]
+    _require(isinstance(data, dict) and "error" not in data)
+    _no_error(data)
     if item["tool"] == "list_projects":
         _require(args == {"pageSize": 1} and type(args["pageSize"]) is int)
+        _require("designSystems" not in data and "design_systems" not in data)
+        rows = data.get("projects", [])
     else:
         _require(item["tool"] == "list_design_systems" and args == {})
-    _require(isinstance(data, dict) and "error" not in data and _same_json(_json(text), data))
+        _require("projects" not in data and not ("designSystems" in data and "design_systems" in data))
+        rows = data.get("designSystems", data.get("design_systems", []))
+    # Empty accounts may omit the repeated field entirely.
+    _require(isinstance(rows, list) and all(isinstance(row, dict) for row in rows))
+    _require(_same_json(_json(text), data))
 
 
 def native_calls(items, tools, page_id):
@@ -115,10 +139,12 @@ def native_calls(items, tools, page_id):
                 _require(ref is None or ref == connected)
                 ref = connected
             elif slides and server == "artifact_session" and tool == "js_reset":
-                # A reset breaks the binding. Never bridge an unfinished sequence.
+                # A fresh binding can have its own version, but the actor's
+                # assigned target (including account) stays fixed for the turn.
+                _result(item)
                 _require(ref is None or calls["space_slides_readback"]
                          or (committed is None and previous is not None))
-                ref = uri = previous = committed = None
+                ref = previous = committed = None
             elif slides and server == "artifact_session" and tool == "js":
                 version, write, target = _run(item, page_id, ref)
                 _require(uri is None or uri == target)

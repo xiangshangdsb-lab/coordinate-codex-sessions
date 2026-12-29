@@ -89,9 +89,9 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertNotIn(rel, build_release.package_files("dsh-codex-task"))
 
     def test_artifact_paths_release_and_upgrade_versions(self):
-        self.assertEqual((build_release.V1, build_release.V2), ("v1.6.27", "v2.2.34"))
+        self.assertEqual((build_release.V1, build_release.V2), ("v1.6.28", "v2.2.34"))
         self.assertEqual(tuple(check_upgrade.EDITIONS), (
-            ("codex-team", "v1.6.26", "v1.6.27"),
+            ("codex-team", "v1.6.27", "v1.6.28"),
             ("dsh-codex-task", "v2.2.33", "v2.2.34"),
         ))
         self.assertEqual(check_upgrade.DESKTOP_FILES, set(self.DESKTOP))

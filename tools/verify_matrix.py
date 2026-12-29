@@ -140,9 +140,12 @@ def belongs(name, group):
     shell = name.startswith(("test_desktop_protocol.", "test_dsh_install."))
     if group == "shell" or shell:
         return group == "shell" and shell
+    # Run the disposable Desktop stores with the board fixtures to balance
+    # their SQLite work against the integration worker's subprocess waits.
     board = name.startswith(("test_research_", "test_board_", "test_dispatch_", "test_delivery_",
                              "test_applied_receipts.", "test_schedule_", "test_downgrade_guards.",
-                             "test_fanin_cost.", "test_rollback_archives.", "test_begin_contention."))
+                             "test_fanin_cost.", "test_rollback_archives.", "test_begin_contention.",
+                             "test_cleanup_store.", "test_desktop_recents.", "test_recents_stability."))
     return group == ("board" if board else "integration")
 
 
