@@ -46,6 +46,26 @@ class PressureDispatch(unittest.TestCase):
                 self.rpc._request(method, {}, timeout=5)
                 self.assertEqual(trace, [("wait", method, cutoff), ("submit", method, cutoff)])
 
+    def test_slow_registration_does_not_release_the_following_launch_immediately(self):
+        from launch_pressure import PressureGate
+        gate = PressureGate(360 << 20, lambda: (800 << 20, 2500 << 20, 6000 << 20),
+                            now=lambda: self.batch.now)
+        self.rpc.launch_gate = gate
+        times = []
+
+        def send(message, *, deadline):
+            times.append(self.batch.now)
+            if len(times) == 1:
+                self.batch.now += 3  # A delayed ACK is followed by startup work.
+            self.rpc.messages.put(dict(id=message["id"], result={}))
+
+        self.rpc._send = send
+        self.rpc._request("thread/start", {})
+        confirmed = self.batch.now
+        self.rpc._request("thread/resume", {})
+        self.assertGreater(times[1], confirmed)
+        self.assertLess(times[1], confirmed + 4)
+
     def exercise_wave(self, *, expire):
         starts, waits, replies = [], [], {}
         events = self.batch.events

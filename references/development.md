@@ -213,6 +213,7 @@ V1 在私有运行目录的 `native-agents.json` 中记录宿主可观察到的�
 
 每个组员仍有独立聊天，可以正常打开和续接。默认由组长接收成果并汇报。在支持已读回执的宿主上，协调器收到本次派工的正常最终答复并核实权限后，按这个会话、回合和原始版本号请求标为已读。它只处理本连接正在等待的组员，不扫描其他聊天，也不代替用户归档或删除。
 
+- 如果当前连接没收到通知，受管 V1 在原有收尾时间内只检查该组员的未读位置和最近一条回合的元数据。仅当组员空闲，首条未读和最新完成回合均等于刚核验的回合时，才使用所见版本号确认一次。不取正文，不扫描历史聊天。桌面接手的会话还要[核对客户端标记](desktop-tools.md#完成和已读)。
 - 首条未读属于更早的回合、用户手动标了未读、回合失败或中断、缺少最终答复、权限无法核实，都不自动确认。版本冲突时保留当前状态。未读事件稍晚到达时，仍可在当前批次内确认。协调器在确认前看到矛盾的最终答复或终态时会保留提醒，包括等待权限核验期间出现的冲突。队尾只处理通知和确认，保留其他事件的原顺序，不为可选回执追加业务超时。旧宿主缺少 [App Server 已读回执](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md#thread-read-state-experimental) 时照常交付，可能仍显示蓝点。
 - 在 Python 3.11 及以上，标准库能辨认用户配置文件中的普通外部 [`notify` 完成命令](https://developers.openai.com/codex/config-advanced/#notifications) 时，仅对团队的专用 App Server 进程关闭这条命令。保留 Computer Use 的 `turn-ended` 收尾程序。配置不可辨认时保留原设置。不会改写个人配置、全局通知或审批规则。
 - 蓝点与客户端弹窗由不同机制处理。已弹出的系统通知、手机推送和客户端自行生成的横幅不保证能撤回。主聊天继续报告失败、缺口和需要确认的操作。
@@ -246,7 +247,7 @@ python -X utf8 $relay --run-dir $run
 
 Windows 上的受管 V1 会检查本地远程插件目录缓存的文件大小。检测到至少 64 MiB 的常规 JSON 文件且具备可读的系统计数器时，协调器会错开新建、恢复和回合启动。检查只取文件元数据，不读取插件内容或改写缓存。其他平台、小目录和缺乏可靠初始计数器的环境沿用原流程。
 
-等待期间仍处理已发回合的答复、工具、授权和权限复核。启动时机取决于缓存大小、服务进程占用和系统余量。组员不需要等上一位组员完成工作。参与人数、模型、思考强度、工具和授权沿用原设置。
+发出回合前还会观察服务进程的私有提交是否短时升高。多名组员几乎同时读完文件，也可能触发多次目录加载。此时协调器错开向不同回合交付 `workspace_read`、`workspace_list` 和 `review_read` 的成功结果，同一回合的一组读操作可一起返回。期间继续处理事件和审批。协调器不等待上一位组员完成任务，不改变人数、模型、思考强度、工具和授权。等待计入原期限。实际峰值受其他工具、网络延迟和主机负载影响。
 
 系统可提交内存持续不足时，本次启动最多等 30 秒，仍受原请求和运行期限约束。超时后先用同一目录检查 `--status`，区分已确认、可能已发以及还没发出的回合。确认原进程已经退出且资源恢复后，有可用检查点的运行按原流程 `--resume`。如果创建根的确认尚未到达，保留已有身份并核实，不另起整组。协调器无法控制已启动的工具和其他应用后续占用。
 
@@ -256,24 +257,36 @@ Codex Desktop 主聊天每次启动或恢复都重新读取当前工具目录。
 
 ```js
 const names = ALL_TOOLS.map(item=>item.name).filter(name=>/^mcp__codex_app__[a-z0-9_]+$/.test(name)||name==='permissions__request_permissions')
+const mcp = Object.create(null)
+for (const {name} of ALL_TOOLS) {
+  const fields = /^mcp__([a-zA-Z0-9_]+?)__(.+)$/.exec(name)
+  if (fields && !['codex_apps', 'codex_app', 'artifact_session'].includes(fields[1])) {
+    (mcp[fields[1]] ??= []).push(fields[2])
+  }
+}
 const ps = s => `[Uri]::UnescapeDataString('${encodeURIComponent(s).replace(/'/g,"%27")}')`
 text(await tools.exec_command({cmd: `
 $root = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
 $entry = Join-Path $root 'skills/coordinate-codex-sessions/scripts/develop.py'
 $plan = ${ps(planPath)}
 $env:CODEX_TEAM_PARENT_TOOLS = ${ps(JSON.stringify(names))}
+$env:CODEX_TEAM_PARENT_MCP = ${ps(JSON.stringify(mcp))}
 $OutputEncoding = [Text.UTF8Encoding]::new($false)
 Get-Content -LiteralPath $plan -Raw -Encoding UTF8 | python -X utf8 $entry --workspace . --plan -
 exit $LASTEXITCODE`}))
 ```
 
-只传实测名称，空数组不增加能力。看不到 `ALL_TOOLS` 时按原命令运行并报告无法观测。不要复用旧名单、静态编造、让用户填写或复制描述、配置和凭据。只在本次启动的子进程中设置，不写全局环境、配置或计划。协调器启动 App Server 前移除此变量。
+只传实测名称，空数组不增加能力。看不到 `ALL_TOOLS` 时按原命令运行并报告无法观测。不要复用旧名单、静态编造、让用户填写或复制描述、配置和凭据。只在本次启动的子进程中设置，不写全局环境、配置或计划。协调器启动 App Server 前移除这两个变量。
 
 V1 正常继承时，桌面工具取主聊天实测名单与有效授权、已启用插件和服务器允许项的交集，扣除禁用项。权限请求工具仍受功能开关控制，保留原有审批。DSH 仍受发起方授权限制，隔离模式和 V2 不套用此传递方式。内置浏览器和绑定当前聊天画布的工具可能只对主聊天开放。组员看到工具名但调用受限时，把具体缺口传回上级，主聊天在授权内完成对应步骤。记录实际执行者，并把网页搜索、网页读取、交互式浏览器分别验收。
 
 权限和身份核验不能代替账号登录或 Hook 信任。新建和恢复均沿用当前项目和用户配置。技能不安装回调，不自动信任新脚本。参考 [Codex Hooks](https://developers.openai.com/codex/hooks/) 和[插件 MCP 策略](https://developers.openai.com/plugins/build/plugins)。
 
-各独立根首轮前只等明确回报 `starting` 的 MCP 服务，同批共享最多 12 秒，且不超过剩余时间的 20%。缺少回报、等待结束或仅发现名称都不能证明工具可用，按实际调用结果报告。
+受管 V1 把主聊天可见的 MCP 短名与当前工作区的显式服务、启用范围和禁用列表相交。例如 `comfy_cloud` 对应配置名 `comfy-cloud`。重名冲突不混用。清单只决定核查范围，不会启用服务器。桌面内置工具、Apps 聚合目录和绑定聊天的画布由各自的宿主提供，分开核实。
+
+首轮业务输入前，协调器用 [App Server](https://learn.chatgpt.com/docs/app-server) 的 `mcpServerStatus/list` 指定会话和服务，只取工具和认证状态。每个目标都要返回实时连接、适用的认证状态和所需的具体工具名。已配置请求头的服务可能没有 OAuth 登录，仍须核实连接和名称。遇到仍在启动的客户端，在同一截止时间内复查。连接重启后旧结果失效。未就绪时停止发送对应任务并保留原回执，先查 `--status`。不重载全局配置、不发隐藏模型回合。目录和连接都无法证明某项业务调用一定成功。
+
+同批首次检查共用最多 45 秒且不超过回合剩余时间的 20%，其中原有启动通知等待最多 12 秒。没有新的工具清单或没有可核实的桌面上下文时沿用原通知流程，报告未核实的范围。旧宿主不支持逐会话查询时，不能声称已核实工具。
 
 ## 启动与恢复
 

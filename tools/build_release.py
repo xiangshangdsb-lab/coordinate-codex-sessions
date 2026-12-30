@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from install_codex import FILES
 from install_dsh import runtime_files
 
-V1, V2 = "v1.6.41", "v2.2.34"
+V1, V2 = "v1.6.42", "v2.2.34"
 DSH_README = f"""# DSH-Codex Task {V2}
 
 在解压目录运行 `python -X utf8 scripts/install_dsh.py` 安装或升级。重新打开 DSH，在项目聊天中给出目标。
@@ -66,6 +66,7 @@ def dsh_files():
             raise ValueError("SHA256 mismatch for dist/v1.6.28/codex-team.zip")
         with zipfile.ZipFile(BytesIO(guide)) as source:
             for rel in ("references/development.md", "references/automatic.md", "scripts/peer_rpc.py",
+                        "scripts/peer_interaction.py",
                         "scripts/auto.py", "scripts/auto_run.py"):
                 payload[rel] = source.read("codex-team/" + rel)
     payload.update({rel: (ROOT / rel).read_bytes() for rel in DSH_TESTS})

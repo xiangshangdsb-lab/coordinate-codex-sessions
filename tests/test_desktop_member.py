@@ -135,6 +135,175 @@ class DesktopTests(unittest.TestCase):
     def check(self, expected=TURN):
         return self.desktop.observe(self.rpc, self.record, expected)
 
+    def prepare_first(self, *, wrong_effort=False):
+        request = self.rpc._request
+        self.settings = []
+        self.rpc._agent_mode = "proactive"
+
+        def handle(method, params, *args, **kwargs):
+            if method == "thread/settings/update":
+                self.settings.append(dict(params))
+                self.rpc.threads[ROOT_ID] = {
+                    "id": ROOT_ID, "sessionId": ROOT_ID, "parentThreadId": None, "ephemeral": False,
+                    "cwd": str(self.rpc.cwd), "model": PROFILE["model"], "turns": [],
+                    "reasoningEffort": "ultra" if wrong_effort else "low",
+                }
+                return {}
+            return request(method, params, *args, **kwargs)
+
+        self.rpc._request = handle
+        self.request, self.record = self.desktop.prepare(self.rpc, deepcopy(JOB), 30, first_turn=True)
+
+    def test_first_turn_persists_the_grant_without_starting_a_model_turn(self):
+        self.prepare_first()
+        self.assertEqual(self.settings, [dict(threadId=ROOT_ID, model=PROFILE["model"], effort="low",
+                                              multiAgentMode="proactive",
+                                              **self.rpc.host_permissions.parameters(turn=True))])
+        self.assertNotIn("prime", self.rpc.calls)
+        self.assertIsNone(self.record["bootstrap_turn_id"])
+        self.assertEqual(self.record["version"], 2)
+        message = {"type": "functionCallOutput", "namespace": "codex_app", "kind": "delegation",
+                   "name": "send_message_to_thread", "output": (
+                       "<codex_delegation>\n  <source_thread_id>" + OWNER + "</source_thread_id>\n  <input>"
+                       + self.request["prompt"] + "</input>\n</codex_delegation>")}
+        self.rpc.node(ROOT_ID, None, TURN, [message, call("cua_repl"), call("artifact_session"), agent("done")])
+        self.assertEqual(self.check()["status"], "received")
+        self.rpc.context(ROOT_ID, approval_policy="on-request")
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_first_turn_rejects_unconfirmed_settings_without_paid_fallback(self):
+        with self.assertRaises(ValueError):
+            self.prepare_first(wrong_effort=True)
+        self.assertNotIn("prime", self.rpc.calls)
+
+    def test_no_missing_bootstrap_for_existing_receipts(self):
+        self.delivery()
+        self.record["bootstrap_turn_id"] = None
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_first_turn_cannot_reinterpret_a_two_turn_history(self):
+        self.delivery()
+        self.record.update(version=2, bootstrap_turn_id=None)
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def completion(self, *, position=None, conflict=False, newer=False, fail=False):
+        self.delivery()
+        request = self.rpc._request
+        self.updates = []
+        state = {"revision": "observed", "firstUnread": position or {"type": "turn", "turnId": TURN}}
+
+        def serve(method, params, *args, **kwargs):
+            if method == "thread/readState/update":
+                self.updates.append(params)
+                if conflict:
+                    raise PeerRPCError("read state conflict")
+                state.update(revision="ack", firstUnread=None)
+                return {"readState": deepcopy(state)}
+            result = request(method, params, *args, **kwargs)
+            if method == "thread/read" and "includeTurns" in params:
+                if fail:
+                    raise PeerRPCError("unsupported")
+                result["thread"]["status"] = {"type": "notLoaded"}
+                result["readState"] = deepcopy(state)
+            if method == "thread/turns/list" and params.get("limit") == 1:
+                self.assertEqual(params["itemsView"], "notLoaded")
+                result["data"] = result["data"][:1]
+                if newer:
+                    result["data"][0]["id"] = str(uuid4())
+            return result
+
+        self.rpc._request = serve
+        self.receipt = self.rpc.home / "attempt.json"
+        self.record["run_identity"] = self.desktop.identity(self.receipt.parent.stat())
+        return lambda: self.desktop.finish(self.rpc, self.record, TURN, self.receipt)
+
+    def test_desktop_finish_uses_guarded_ack_and_is_idempotent(self):
+        finish = self.completion()
+        self.assertEqual(self.check()["status"], "received")
+        self.assertFalse(self.updates)
+        result = finish()
+        self.assertEqual(result["status"], "received")
+        self.assertEqual(result["member_read_state"], "read")
+        self.assertEqual(finish()["member_read_state"], "read")
+        self.assertEqual(self.updates, [{"threadId": ROOT_ID, "expectedRevision": "observed",
+                                         "operation": {"type": "read"}}])
+
+    def test_finish_refuses_a_mismatched_or_failed_old_warmup(self):
+        finish = self.completion()
+        self.rpc.pages[ROOT_ID]["data"][1]["items"] = [agent("NOT READY")]
+        with self.assertRaises(ValueError):
+            finish()
+        self.assertFalse(self.updates)
+
+    def test_finish_requires_explicit_read_proof(self):
+        finish = self.completion()
+        serve = self.rpc._request
+
+        def incomplete(method, params, **kwargs):
+            data = serve(method, params, **kwargs)
+            if "readState" in data:
+                data["readState"].pop("firstUnread")
+            return data
+
+        self.rpc._request = incomplete
+        self.assertEqual(finish()["member_read_state"], "unconfirmed")
+        self.assertFalse(self.updates)
+
+    def test_desktop_finish_preserves_manual_unread_and_foreign_results(self):
+        home = self.rpc.home
+        for args in (dict(position={"type": "threadStart"}), dict(position={"type": "turn", "turnId": WARM}),
+                     dict(newer=True), dict(fail=True)):
+            with self.subTest(args=args):
+                # Use a fresh driver for every history.
+                self.rpc = Driver(Path(tempfile.mkdtemp(dir=home)))
+                with patch.dict(os.environ, CODEX_HOME=str(self.rpc.home)):
+                    result = self.completion(**args)()
+                self.assertEqual(result["status"], "received")
+                self.assertEqual(result["member_read_state"], "unconfirmed")
+                self.assertFalse(self.updates)
+
+    def test_finish_does_not_write_a_marker_in_a_replaced_run_directory(self):
+        finish = self.completion()
+        self.record["run_identity"] = [-1, -1]
+        self.assertEqual(finish()["member_read_state"], "unconfirmed")
+        self.assertFalse(self.receipt.exists())
+        self.assertFalse(self.updates)
+
+    def test_finish_rejects_an_ack_without_an_explicit_read_position(self):
+        finish = self.completion()
+        serve = self.rpc._request
+        def incomplete(method, params, **kwargs):
+            data = serve(method, params, **kwargs)
+            if method == "thread/readState/update":
+                data["readState"].pop("firstUnread")
+            return data
+
+        self.rpc._request = incomplete
+        self.assertEqual(finish()["member_read_state"], "unconfirmed")
+        self.assertEqual(len(self.updates), 1)
+
+    def test_desktop_finish_does_not_retry_after_conflict(self):
+        finish = self.completion(conflict=True)
+        for _ in range(2):
+            self.assertEqual(finish()["member_read_state"], "unconfirmed")
+        self.assertEqual(len(self.updates), 1)
+
+    def test_desktop_finish_opt_out_keeps_normal_delivery(self):
+        finish = self.completion()
+        with patch.dict(os.environ, CODEX_TEAM_KEEP_NOTIFICATIONS="1"):
+            self.assertEqual(finish()["member_read_state"], "preserved")
+        self.assertFalse(self.updates)
+
+    def test_desktop_finish_never_confirms_missing_evidence(self):
+        finish = self.completion()
+        self.rpc.pages[ROOT_ID]["data"][0]["items"] = self.rpc.pages[ROOT_ID]["data"][0]["items"][:1]
+        result = finish()
+        self.assertEqual(result["status"], "unverified")
+        self.assertFalse(self.updates)
+
     def test_ready_after_verified_warmup_and_profile_preserved(self):
         req = self.start()
         self.assertEqual(req["threadId"], ROOT_ID)

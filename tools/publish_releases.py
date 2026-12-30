@@ -14,12 +14,13 @@ REPO = "xiangshangdsb-lab/coordinate-codex-sessions"
 # Validate both archives, but publish only the selected tags. The last is latest.
 PUBLISH_TAGS = (V1,)
 RELEASES = [
-    (V1, "大团队启动内存",
-     "Windows 上遇到大型远程插件目录缓存时，协调器错开初始化并持续处理已发回合。保留人数、模型、工具权限和独立复核。"
-     "九人桌面实测中，进程树私有提交峰值从旧版中断前已观测的 8,343.6 MiB 降至 2,802.5 MiB。"
-     "新版 176.14 秒完成，九名作者共同运行 13.01 秒，互审中断后只补五份。"
-     "旧版发生系统内存耗尽，没有完整耗时。一次远程工具组首轮未就绪，恢复后可见。"
-     "DSH-Codex Task v2.2.34 保持不变。"),
+    (V1, "首轮工具和组员已读",
+     "独立开发组逐会话核对实时连接和工具名。九位作者均在首轮调用 Comfy Cloud，完成九份独立复核。"
+     "另测九位桌面专员，每人只用一个回合调用画布 JS 和 Comfy Cloud。"
+     "后台根缺三个桌面画布工具，桌面专员未暴露额外权限请求工具，实际权限均为完全访问。"
+     "桌面交付后按会话和回合核验，九个未读标记同步后为零。"
+     "本轮同条件九人实测，进程树私有提交采样峰值从 4,702.9 MiB 降至 3,001.6 MiB。用时从 134.97 秒增至 176.52 秒。新版仍比上次未逐人调用服务的历史记录高 199.1 MiB。"
+     "仅发布 Codex Team。DSH-Codex Task v2.2.34 保持不变。"),
     (V2, "DSH 桌面单目标派工与首轮工具就绪",
      "首轮等待宿主明确报告正在启动的 MCP，保留现有模型、审批和独立复核。"
      "派工前检查项目指令文件，避免把 AGENTS.md 或 CLAUDE.md 当作变更或复核输入。"
@@ -50,8 +51,8 @@ def packages():
         base = f"https://github.com/{REPO}"
         other = ("DSH-Codex Task", V2) if v1 else ("Codex Team", V1)
         restart = "新开 Codex 聊天" if v1 else "空闲时重新打开 DSH，进入新的项目聊天"
-        section = "大团队启动内存" if v1 else "多层工具与桌面验收"
-        report = "startup-memory.md" if v1 else "verification.md#本版验收"
+        section = "首轮工具和组员已读" if v1 else "多层工具与桌面验收"
+        report = "first-turn-tools.md" if v1 else "verification.md#本版验收"
         notes = (f"[下载 {path.name}]({base}/releases/download/{tag}/{path.name}) · "
                  f"[另一版 {other[0]} {other[1]}]({base}/releases/tag/{other[1]})\n\n"
                  f"{summary}\n\n"
