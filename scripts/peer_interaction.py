@@ -104,7 +104,7 @@ class MemberNotifications:
         state = result.get("readState") if isinstance(result, dict) else None
         confirmed = ("error" not in message and isinstance(state, dict)
                      and isinstance(state.get("revision"), str) and bool(state["revision"].strip())
-                     and state.get("firstUnread") is None)
+                     and "firstUnread" in state and state["firstUnread"] is None)
         self.status[key] = "read" if confirmed else "unconfirmed"
         return True
 

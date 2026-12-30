@@ -15,11 +15,11 @@ description: Codex Team 在 Codex 中用中文关键词「子主会话」调用�
 
 所有作者、复核者、调研成员和各级原生助手的模型、思考强度逐字段优先取个人指定，再取适用的组设置，其余默认 `gpt-6.3-astra / ultra`，各难度一致。个人指定仅经用户明确要求才延伸至后代。续跑保留原配置。只用宿主支持的参数，不可见标未知，不可用时报告，未经授权不替换。
 
-组员交付后由组长集中汇报。宿主支持时，运行程序只确认[本轮已核验的组员回执](references/development.md#组员完成提醒)。保留主聊天提醒、审批、异常和用户手动未读。
+组员交付后由组长集中汇报。自动核对[本轮组员已读回执](references/development.md#组员完成提醒)，桌面专员按[收尾流程](references/desktop-tools.md#完成和已读)同步侧栏。只确认本轮已验收的组员任务，保留主聊天、审批、异常、其他回合和手动未读。
 
-从 Codex Desktop 每次启动 `develop.py`、`auto.py` 或恢复运行前，主聊天用函数式代码从当前 `ALL_TOOLS` 自动筛选[实际工具名](references/development.md#桌面工具传递)，仅通过本次启动进程的临时环境 `CODEX_TEAM_PARENT_TOOLS` 传入 JSON 数组。无法观测时沿用原流程并报告，不猜测、不让用户填名单。
+从 Codex Desktop 每次启动 `develop.py`、`auto.py` 或恢复运行前，主聊天用函数式代码从当前 `ALL_TOOLS` 自动筛选[实际工具名](references/development.md#桌面工具传递)，在本次启动进程临时传入 `CODEX_TEAM_PARENT_TOOLS` 和 `CODEX_TEAM_PARENT_MCP`。首轮前逐根核对相应连接和工具名，实调另验。无法观测时沿用原流程并报告，不猜测、不让用户填名单。
 
-经用户授权后，按[桌面专员说明](references/desktop-tools.md)用 `scripts/desktop_member.py` 派发内置浏览器、Artifact Session、Space 官网或 Stitch 任务。内置浏览器按层核实线程和目录，串行打开自己的聊天。官网仅用已登录的扩展核对指定文档。原生在线幻灯片用 `space_slides` 或 `space_slides_edit`，各层自行绑定同一文档，按授权串行写入并独立回读。Stitch 可单独或随原生幻灯片做只读验证。保留用户指定的入口，回执与内容分别验收。Windows 遇到 `configure_outputs` 故障时先做只读诊断。开发分工与独立互审照常进行。
+经用户授权后，按[桌面专员说明](references/desktop-tools.md)用 `scripts/desktop_member.py` 派发内置浏览器、Artifact Session、Space 官网或 Stitch 任务。内置浏览器按层核实线程和目录，串行打开自己的聊天。官网仅用已登录的扩展核对指定文档。原生在线幻灯片用 `space_slides` 或 `space_slides_edit`，各层自行绑定同一文档，按授权串行写入并独立回读。桌面首轮任务用 `--prepare-first` 保存设置，核对零回合后发送一次。Stitch 可单独或随原生幻灯片做只读验证。保留用户指定的入口，回执与内容分别验收。Windows 遇到 `configure_outputs` 故障时先做只读诊断。开发分工与独立互审照常进行。
 
 ## 开发与修复
 

@@ -29,13 +29,15 @@
 
 ## 主聊天准备与发送
 
-每次准备和查状态都按[桌面工具传递](development.md#桌面工具传递)从当前 `ALL_TOOLS` 重新设置临时 `CODEX_TEAM_PARENT_TOOLS`。缺工具或无法核实就报告缺口。以下从项目目录调用已安装的技能脚本，`$entry` 指向 `scripts/desktop_member.py`，`$run` 是工作区外尚不存在的私有目录路径。每个专员使用不同目录。
+每次准备、查询和收尾都按[桌面工具传递](development.md#桌面工具传递)从当前 `ALL_TOOLS` 重新设置 `CODEX_TEAM_PARENT_TOOLS` 和 `CODEX_TEAM_PARENT_MCP` 临时变量。缺工具或无法核实就报告缺口。以下从项目目录调用已安装的技能脚本，`$entry` 指向 `scripts/desktop_member.py`，`$run` 是工作区外尚不存在的私有目录路径。每个专员使用不同目录。
 
 ```powershell
-python -X utf8 $entry --workspace . --run-dir $run --prepare -
+python -X utf8 $entry --workspace . --run-dir $run --prepare-first -
 ```
 
-标准输入送 UTF-8 JSON，例如 `{"title":"页面验收","goal":"检查指定页面的筛选结果","tools":["iab"]}`。按需选择上表中的工具组合，或选择 `iab`、`artifact_session` 或两者。可加 V1 `profile`，按 `model` 和 `effort` 逐字段选择。专员与它所派的桌面助手使用本次组配置。预热只核实同一根的权限，不做业务操作。等进程正常退出、锁释放，核对 `status` 为 `ready`、`run_dir` 正确及 `request` 的本地主机、线程、模型、思考强度和任务原文。
+标准输入送 UTF-8 JSON，例如 `{"title":"页面验收","goal":"检查指定页面的筛选结果","tools":["iab"]}`。按需选择上表中的工具组合，或选择 `iab`、`artifact_session` 或两者。可加 V1 `profile`，按 `model` 和 `effort` 逐字段选择。专员与它所派的桌面助手使用本次组配置。等进程正常退出、锁释放，核对 `status` 为 `ready`、`run_dir` 正确及 `request` 的本地主机、线程、模型、思考强度和任务原文。
+
+首轮入口使用 `thread/settings/update` 为目标保存匹配的模型、思考强度、权限、批准策略和禁用插件。先验证新根的实际授权和空历史，再核对保存后的模型与强度。设置回执本身不能证明业务回合的实际权限，收取时仍逐回合验证。没有模型预热回合。若宿主不支持保存这些设置，保留原始错误及已建根，禁止另发隐藏回合。旧入口 `--prepare -` 继续使用一个单独的 `READY` 权限预热回合，适用于已有流程。
 
 用户要求官网核验或已授权同一文档走官网时，单独使用 `space_web`。沿用用户目标和权限，不替换明确指定的原生工具。该模式也必填 `page_id`，由主聊天从已核实的现有文档取得。下例 ID 仅作示意。
 
@@ -53,7 +55,7 @@ const target={hostId,threadId}
 text(await tools.mcp__codex_app__read_thread({...target,includeTurns:true,turnLimit:2}))
 ```
 
-确认 `hostId` 为 `local`、线程已释放、cwd 和标题吻合，历史只有一个完整且成功的预热回合。回合 ID 应与 `bootstrap_turn_id` 相同，最终答复为 `READY`。分页或截断时先读全。有冲突就停。授权仍有效才原样发送一次。
+确认 `hostId` 为 `local`、线程已释放、cwd 和标题吻合。首轮回执的 `bootstrap_turn_id` 为 `null`，此时要求历史为空且模型与思考强度吻合。旧入口要求历史仅有一个成功预热回合，回合 ID 等于 `bootstrap_turn_id`，最终答复为 `READY`。分页或截断时先读全。有冲突就停。授权仍有效才原样发送一次。
 
 ```js
 text(await tools.mcp__codex_app__send_message_to_thread(request))
@@ -67,6 +69,8 @@ text(await tools.mcp__codex_app__read_thread({...target,includeTurns:true}))
 ```
 
 ## 执行与收取
+
+在桌面首轮里，已启用的服务可能分批出现。先完成独立的安全检查，再在同一回合的新 `functions.exec` 单元中重新读取 `ALL_TOOLS`，最多再查两次。首次快照有缺项时直接复用旧数组没有效果。只对需要的接口做授权内的无副作用调用，已成功的操作不重发。未出现、需要登录、调用失败分别报告。
 
 `iab` 依赖当前显示的聊天。各层串行交接，每个执行者自行核实真实 `CODEX_THREAD_ID` 和 cwd，仅受托打开自己聊天时调用 `mcp__codex_app__navigate_to_codex_page({threadId})`，确认 `navigated` 成功。按 CUA 文档选择本聊天的 `iab`，实际交互、核对结果并清理自建标签。用户操作优先，切走就暂停，不抢焦点。交还后由原聊天在授权内用同一方式回到自己。
 
@@ -82,17 +86,62 @@ python -X utf8 $entry --workspace . --run-dir $run --status --turn-id $turnId
 
 发送回执丢失时省略 `--turn-id` 查原记录，禁止盲目重发。`pending` 继续跟踪，不新派。`failed`、`unverified` 如实报告原因和缺口。`received` 仅确认交付和相关 MCP 调用，组长还要核验业务输出并记录实际执行者。
 
+## 完成和已读
+
+只在本次桌面专员交付后执行。主聊天核验 `--status` 的 `received`、目标和真实产物。用桌面 `read_thread` 确认本地主机、精确 ID、工作区、空闲状态和最新完成回合一致。然后用本次真实发送回执的回合 ID 确认一次。此命令不会启动模型回合。
+
+```powershell
+python -X utf8 $entry --workspace . --run-dir $run --finish --turn-id $turnId
+```
+
+`--finish` 重新核验发件人、委派内容、配置、后代和交付。只有首条未读和最新回合都指向本次交付时，才用原始版本号请求已读。已读则直接确认。并发冲突或中断后保留尝试记录，不取新版本重试。回复中的 `member_read_state` 区分 `read`、`preserved` 和 `unconfirmed`，后两种不操作侧栏。单独的 `--status` 始终只读。设置 `CODEX_TEAM_KEEP_NOTIFICATIONS=1` 可保留提醒。
+
+部分桌面客户端缓存了旧标记。仅在 `read` 后用当前主聊天的 `list_threads` 查本轮已核实的本地 ID。仍显示未读时，再次验证 `--finish` 仍返回 `read`，同时用 `read_thread` 复核工作区、空闲、最后回合及无更新，才对这一个目标调用 `set_thread_read_state({hostId:"local",threadId,read:true})` 并回读。此客户端工具不接受版本号，无法原子核对两端。发现用户介入、置顶、手动未读、其他活动、身份不符、工具缺失或状态不明即保留。不要按标题、时间或全局未读列表批量操作，不向其他聊天发消息。未确认的标记如实说明。正常成员会话仍可打开，归档和删除仅用于明确授权的一次性测试。
+
+对已验证的桌面专员，主聊天自动执行下面的收尾步骤。传入本次准备的 `request`、发送回执 `ack`、原工作区绝对路径 `workspace` 和本次登记的标题 `title`。函数 `finish()` 必须运行上述命令并核对退出码，返回解析后的新结果。只用本次受托的目标，禁止从侧栏挑选工作对象。缺少匹配则保留标记。以下示例只读本窗口中的本地匹配项，不输出聊天列表。
+
+```js
+async function syncMember(request, ack, workspace, title, finish) {
+  const {threadId, hostId} = request
+  if (hostId !== 'local' || ack.threadId !== threadId || !ack.turnId) return 'unconfirmed'
+  const data = r => {
+    if (r.isError) throw Error('Desktop lookup failed')
+    return r.structuredContent ?? JSON.parse(r.content[0].text)
+  }
+  async function row() {
+    const page = data(await tools.mcp__codex_app__list_threads({limit:50}))
+    if (page.pinnedThreads.some(t => t.id === threadId)) return
+    const hits = page.threads.filter(t => t.hostId === hostId && t.id === threadId)
+    if (hits.length === 1 && hits[0].title === title && hits[0].status === 'idle') return hits[0]
+  }
+  const first = await row()
+  if (!first || first.isUnread !== true) return first?.isUnread === false ? 'read' : 'unconfirmed'
+  const checked = await finish()
+  if (checked.status !== 'received' || checked.member_read_state !== 'read' ||
+      checked.thread_id !== threadId || checked.turn_id !== ack.turnId) return 'preserved'
+  const latest = data(await tools.mcp__codex_app__read_thread({threadId, hostId, turnLimit:1}))
+  const {thread:t, turns:[last]} = latest
+  if (t.id !== threadId || t.hostId !== hostId || t.cwd !== workspace || t.title !== title ||
+      t.status.type !== 'idle' || last?.id !== ack.turnId || last.status !== 'completed') return 'preserved'
+  const fresh = await row()
+  if (!fresh || fresh.isUnread !== true || fresh.updatedAt !== first.updatedAt) return 'preserved'
+  const saved = data(await tools.mcp__codex_app__set_thread_read_state({hostId,threadId,read:true}))
+  return saved.threadId === threadId && saved.read === true && (await row())?.isUnread === false
+    ? 'read' : 'unconfirmed'
+}
+```
+
 ## 判断结果
 
-一个新根只承接一个桌面任务。回执与当前协调者、工作区身份、预热回合、配置和委派正文摘要绑定。状态核验只读取历史。不要把 `ready` 交给其他协调者或在原聊天追加新任务后复用旧回执。
+一个新根只承接一个桌面任务。回执与当前协调者、工作区身份、入口版本、配置和委派正文摘要绑定。旧回执还绑定原预热回合。状态核验只读取历史。不要把 `ready` 交给其他协调者或在原聊天追加新任务后复用旧回执。
 
-助手收到多轮追加任务时，每次查询只扫描一次该助手的日志。每个已完成回合仍须单独核对模型、思考强度、权限、禁用插件和消息归属。重复的交互编号会中止核验。下次查询会重新读取日志，预热和根会话业务回合继续分别核对。
+助手收到多轮追加任务时，每次查询只扫描一次该助手的日志。每个已完成回合仍须单独核对模型、思考强度、权限、禁用插件和消息归属。重复的交互编号会中止核验。下次查询会重新读取日志，旧入口的预热和根会话业务回合继续分别核对。
 
 原生幻灯片在同一回合内重置 JS 后需要重新连接。引用和版本可能变化，文档地址及账号参数必须一致。连接或运行回执包含错误时，即使外层工具已结束，也不能认定成功。Stitch 允许空账号返回空对象，但项目和设计系统的列表不能混用。
 
 | 状态 | 含义 |
 | --- | --- |
-| `ready`（退出 0） | 已核验预热回合。主聊天仍需在检查目标后发送任务。 |
+| `ready`（退出 0） | 新入口已核对设置与空历史，旧入口已核验预热回合。主聊天核实目标后发送一次任务。 |
 | `pending`（退出 2） | 尚未取得完整终态。独立读取器可能把正在执行的回合显示为无结束时间的 `interrupted`。优先查 Desktop 当前状态。 |
 | `failed` 或 `unverified`（退出 1） | 已确认回合失败，或证据不完整、身份变化、存在相关工具错误。保留已取得的回执和错误，不能把业务标为通过。 |
 | `received`（退出 0） | 取得匹配的答复和本轮所需工具的调用证据。按目标另验实际页面、文档内容和保存结果。 |

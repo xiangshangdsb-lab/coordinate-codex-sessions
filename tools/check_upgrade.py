@@ -24,7 +24,7 @@ PROGRESS_INTERVAL = 30
 HERE = Path(__file__).resolve().parent
 MAIN = HERE.parent
 EDITIONS = (
-    ("codex-team", "v1.6.40", V1),
+    ("codex-team", "v1.6.41", V1),
     ("dsh-codex-task", "v2.2.33", V2),
 )
 SKILL = "skills/coordinate-codex-sessions"
@@ -35,6 +35,7 @@ DEVELOP_ROOTS = "scripts/develop_roots.py"
 HOST_PROBE = "scripts/host_probe.py"
 SCOPED_REVIEW = "scripts/develop_review.py"
 PRESSURE = "scripts/launch_pressure.py"
+READINESS = "scripts/peer_readiness.py"
 NOTES = "\ufeff# 自定义说明  \r\n".encode()
 COMMON = {"auto", "board", "notify", "peer_interaction", "test_cleanup"}
 
@@ -331,7 +332,8 @@ def verify(home, payload, dsh, *, retained_sidebar=None, retained_desktop=None):
     if retained_desktop is not None:
         markers = (DESKTOP_FILES | {ARTIFACT_PATHS, DESKTOP_RECEIPTS, DEVELOP_ROOTS, HOST_PROBE}).intersection(payload)
         if markers == DESKTOP_FILES | {ARTIFACT_PATHS, DESKTOP_RECEIPTS, DEVELOP_ROOTS, HOST_PROBE}:
-            allowed = {PRESSURE} if SCOPED_REVIEW in payload else {SCOPED_REVIEW}
+            allowed = {READINESS} if PRESSURE in payload else (
+                {PRESSURE} if SCOPED_REVIEW in payload else {SCOPED_REVIEW})
         elif markers == DESKTOP_FILES | {ARTIFACT_PATHS, DESKTOP_RECEIPTS, DEVELOP_ROOTS}:
             allowed = {HOST_PROBE}
         elif markers == DESKTOP_FILES | {ARTIFACT_PATHS, DESKTOP_RECEIPTS}:
@@ -656,7 +658,7 @@ if (not resume or result["status"] != "completed" or sent != [("y", False), ("y"
 
 def test_edition(root, name, previous, current, dist, *, bundled=False):
     dsh = name == "dsh-codex-task"
-    catalog_replay = not dsh and previous in ("v1.6.39", "v1.6.40")
+    catalog_replay = not dsh and previous in ("v1.6.39", "v1.6.40", "v1.6.41")
     scoped_replay = catalog_replay or (not dsh and previous in ("v1.6.36", "v1.6.37", "v1.6.38"))
     old, old_payload = release(dist / previous / (name + ".zip"), root / "旧版本 解压", False)
     new, payload = release(dist / current / (name + ".zip"), root / "新版本 解压", True)
@@ -739,6 +741,8 @@ def test_edition(root, name, previous, current, dist, *, bundled=False):
                 desktop = {SCOPED_REVIEW: payload[SCOPED_REVIEW]}
             elif not dsh and previous == "v1.6.40":
                 desktop = {PRESSURE: payload[PRESSURE]}
+            elif not dsh and previous == "v1.6.41":
+                desktop = {READINESS: payload[READINESS]}
             verify(home, old_payload, dsh, retained_sidebar=retained, retained_desktop=desktop)
             if not dsh:
                 check_dispatch_replay(home, replay, 2)

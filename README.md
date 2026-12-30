@@ -10,7 +10,7 @@
 
 | 从哪里发任务 | 下载 | 解压后在含 `scripts` 的文件夹中执行 |
 | --- | --- | --- |
-| Codex | [Codex Team v1.6.41](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.41/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
+| Codex | [Codex Team v1.6.42](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v1.6.42/codex-team.zip) | `python -X utf8 scripts/install_codex.py` |
 | DeepSeek Harness | [DSH-Codex Task v2.2.34](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/releases/download/v2.2.34/dsh-codex-task.zip) | `python -X utf8 scripts/install_dsh.py` |
 
 两版都需要 Python（建议 3.11 或更新）和已登录、支持 App Server 动态工具的 Codex CLI。第二行还需要配置好 DeepSeek Harness。
@@ -29,18 +29,15 @@
 
 ## 本次更新
 
-**Codex Team v1.6.41 降低了 Windows 上多人同时启动的内存峰值。** 当远程插件目录缓存很大时，协调器根据文件大小和系统余量错开初始化。它继续处理已启动成员的工具请求、审批和回执。人数、模型、思考强度和工具权限沿用原设置。
+**Codex Team v1.6.42 在第一次派工前核对 Comfy Cloud 等已启用服务。** 创建和恢复都按会话逐一确认连接和所需工具名。遇到重连只重查失效的服务。组长能继续处理审批和其他组员的进度。
 
-| 同一份九人开发计划 | v1.6.40 | v1.6.41 |
-| --- | ---: | ---: |
-| 进程树私有提交内存峰值 | 已观测 8,343.6 MiB | 2,802.5 MiB |
-| 工作集之和的采样峰值 | 3,228.4 MiB | 2,893.9 MiB |
-| 进入首批作者派工 | 9.14 秒 | 14.94 秒 |
-| 交付结果 | 内存耗尽，采样止于 33.56 秒 | 176.14 秒，9 项均通过独立复核 |
+- 九名开发组员均在**首轮**调用了 Comfy Cloud。另用九个新桌面会话在各自唯一的业务回合内调用了画布 JS 和 Comfy Cloud。两个入口的工具清单有差异。
+- **完成提醒由组长统一处理。** 只确认刚核验的组员结果，桌面专员按本次发送回执同步侧栏。实测九个已交付会话从 9 个未读变为 0 个，刷新后仍为 0。保留用户手动未读、异常、审批和主聊天提醒。
+- Windows 上遇到大型插件目录时，协调器会错开启动和集中返回文件的时机。保留分工数量、模型、思考强度、工具和独立复核。
 
-新版九个作者回合共同运行 13.01 秒。收到前四份复核后主动中断，恢复只发出其余五份。旧版没有完整交付耗时，无法计算九人提速比例。以上是单机实测，其他设备和项目会有差异。
+本轮同条件九人实测，进程树私有提交采样峰值从 4,702.9 MiB 降至 3,001.6 MiB。用时从 134.97 秒增至 176.52 秒。新版仍比上次未逐人调用服务的历史记录高 199.1 MiB。两版的开发和复核均达到九人并行。
 
-[测量方法、工具就绪和限制](references/startup-memory.md) · [启动与恢复规则](references/development.md#启动内存压力) · [更新记录和校验值](CHANGELOG.md#大团队启动内存) · [上版调研并行](references/research-dispatch.md)
+[本版测试与限制](references/first-turn-tools.md) · [使用和恢复](references/development.md#桌面工具传递) · [更新记录与校验值](CHANGELOG.md#首轮工具和组员已读) · [上版内存实测](references/startup-memory.md)
 
 ## 组织较大的团队
 
@@ -76,4 +73,4 @@ V1 支持按需增加独立组员和路线。九个开发根起，使用[任务�
 
 ## 版本验证
 
-[验收与实测范围](references/startup-memory.md) · [查看自动测试](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/actions/workflows/verify.yml) · [本地复验与历史桌面实测](references/verification.md) · [测试会话清理](references/test-cleanup.md)
+[验收与实测范围](references/first-turn-tools.md) · [查看自动测试](https://github.com/xiangshangdsb-lab/coordinate-codex-sessions/actions/workflows/verify.yml) · [本地复验与历史桌面实测](references/verification.md) · [测试会话清理](references/test-cleanup.md)

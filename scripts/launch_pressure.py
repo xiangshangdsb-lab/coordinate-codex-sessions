@@ -91,7 +91,33 @@ class PressureGate:
         self.sample = sample
         self.now = now
         self.last = None
+        self.turn_floor = None
+        self.last_reply = None
         self.shortage = False
+
+    def registered(self):
+        # Setup work can start after the host returns a slow registration.
+        self.last = self.now()
+
+    def reply_delay(self, key, queued):
+        """Pace distinct model continuations, never the individual reads of one tool group."""
+        now = self.now()
+        if self.last_reply and self.last_reply[0] == key and now - self.last_reply[1] < 0.4:
+            return 0
+        spacing = min(2.25, self.size / (180 * _MIB))
+        ready = self.last_reply[1] + spacing if self.last_reply else now
+        if self.last is not None:
+            ready = max(ready, self.last + min(1.55, spacing * 0.8))
+        if ready > now:
+            return min(0.15, ready - now)
+        # A worker that receives its files may immediately trigger another
+        # catalog read. Defer briefly during a burst, even with ample free RAM.
+        if self.turn_floor is not None and now < queued + 3:
+            reading = self.sample()
+            if reading and reading[0] - self.turn_floor >= self.size:
+                return 0.15
+        self.last_reply = (key, now)
+        return 0
 
     def wait(self, method, deadline, pump):
         if self.size < _MIN_SIZE or method not in ("thread/start", "thread/resume", "turn/start"):
@@ -101,10 +127,12 @@ class PressureGate:
         # Leave headroom for a second transient in an already running turn
         # and for unrelated Desktop work. Never count future pagefile growth.
         required = burst + max(512 * _MIB, burst)
-        interval = min(2.0, self.size / (357 * _MIB)) * (2 if method == "turn/start" else 1.5)
+        scale = min(2.0, self.size / (357 * _MIB))
+        interval = scale * (2.5 if method == "turn/start" else 1.7)
         start = self.now()
         ready = start if self.last is None else self.last + interval
         cutoff = min(deadline, start + 30)
+        settle = start
         while self.now() < cutoff:
             reading = self.sample()
             now = self.now()
@@ -117,8 +145,27 @@ class PressureGate:
                 private, physical, commit = reading
                 self.shortage = commit < required
                 busy = private >= 2 * burst and physical < 2 * burst
-            target = max(ready, start + 6) if busy else ready
+                if method != "turn/start" and self.last is not None:
+                    # Under paging the previous root may not yet have read its
+                    # catalog, so its private counter alone can be misleading.
+                    busy = busy or physical < burst
+                if method == "turn/start":
+                    # A sibling can load another catalog while the machine
+                    # still has free RAM. Wait for a short quiet interval, but
+                    # never require a turn to finish or a heap to shrink.
+                    if self.turn_floor is None or private < self.turn_floor:
+                        self.turn_floor = private
+                    if private - self.turn_floor >= self.size:
+                        settle = min(start + 3.9, now + 0.4)
+            if method == "turn/start" and self.last_reply:
+                # A file response can arrive during pump(). Give its consumer
+                # space before the next launch without waiting for completion.
+                ready = max(ready, min(start + 3.9, self.last_reply[1] + 1.45 * scale))
+            target = max(ready, start + 6 if busy else settle)
             if not self.shortage and now >= target:
+                if method == "turn/start" and reading is not None and now >= start + 3.9:
+                    # A new, higher steady state must not stall every later turn.
+                    self.turn_floor = private
                 self.last = now
                 return
             wake = min(cutoff, now + 0.25)

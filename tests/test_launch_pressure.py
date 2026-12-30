@@ -61,6 +61,101 @@ class LaunchPressure(unittest.TestCase):
                     self.assertGreater(current, previous)
                 self.assertLess(admitted[-1], self.deadline)
 
+    def test_turn_does_not_pile_onto_a_private_memory_burst_with_free_ram(self):
+        gate = self.gate()
+        gate.wait("turn/start", self.deadline, self.pump)
+        start = self.t
+        # Similar to a real spike. There is still RAM and commit available,
+        # so a check of free system memory by itself would admit the next turn.
+        high = (2100 * MIB, 2800 * MIB, 6000 * MIB)
+        self.reading = high
+        def step(wake):
+            self.pump(wake)
+            if self.t >= start + 3.5:
+                self.reading = HEALTHY
+
+        gate.wait("turn/start", self.deadline, step)
+        self.assertEqual(self.reads[-1], HEALTHY)
+        self.assertLess(self.t, start + 5)
+
+    def test_a_brief_dip_between_two_bursts_is_not_a_free_slot(self):
+        gate = self.gate()
+        gate.wait("turn/start", self.deadline, self.pump)
+        start = self.t
+        high = (1700 * MIB, 3500 * MIB, 8000 * MIB)
+        self.reading = high
+
+        def step(wake):
+            self.pump(wake)
+            self.reading = HEALTHY if 1.9 <= self.t - start < 2.1 or self.t - start >= 3.4 else high
+
+        gate.wait("turn/start", self.deadline, step)
+        self.assertGreaterEqual(self.t - start, 3.4)
+        self.assertLess(self.t - start, 5)
+
+    def test_many_independent_turns_can_start_on_a_large_stable_resident_set(self):
+        self.reading = (2900 * MIB, 5600 * MIB, 12000 * MIB)
+        gate = self.gate()
+        begin = self.t
+        for _ in range(9):
+            gate.wait("turn/start", self.deadline, self.pump)
+        self.assertLess(self.t - begin, 30)
+
+    def test_a_pending_launch_accounts_for_a_just_released_workspace_read(self):
+        gate = self.gate()
+        gate.wait("turn/start", self.deadline, self.pump)
+        first = self.t
+        releases = []
+
+        def step(wake):
+            self.pump(wake)
+            if not releases and self.t >= first + 1.74:
+                self.assertEqual(gate.reply_delay(("worker", "turn"), first), 0)
+                releases.append(self.t)
+
+        gate.wait("turn/start", self.deadline, step)
+        self.assertEqual(len(releases), 1)
+        self.assertGreaterEqual(self.t - releases[0], 1)
+        self.assertLess(self.t - first, 5)
+
+    def test_workspace_delivery_is_bounded_even_under_continuous_io(self):
+        gate = self.gate()
+        gate.wait("turn/start", self.deadline, self.pump)
+        start = self.t
+        self.reading = (2000 * MIB, 4000 * MIB, 7000 * MIB)
+        for i in range(100):
+            delay = gate.reply_delay(("worker", "turn"), start)
+            if not delay:
+                break
+            self.t += delay
+        self.assertEqual(delay, 0)
+        self.assertLess(self.t - start, 6)
+        self.assertGreater(self.t, start)
+
+    def test_setup_waits_for_headroom_before_a_slow_catalog_read_is_visible(self):
+        gate = self.gate()
+        gate.wait("thread/start", self.deadline, self.pump)
+        gate.registered()
+        self.reading = (550 * MIB, 150 * MIB, 5200 * MIB)
+        begin = self.t
+
+        def step(wake):
+            self.pump(wake)
+            if self.t >= begin + 3:
+                self.reading = HEALTHY
+
+        gate.wait("thread/resume", self.deadline, step)
+        self.assertEqual(self.reads[-1], HEALTHY)
+        self.assertLess(self.t - begin, 4)
+
+    def test_low_physical_memory_alone_does_not_prevent_setup(self):
+        gate = self.gate()
+        gate.registered()
+        self.reading = (520 * MIB, 150 * MIB, 5200 * MIB)
+        begin = self.t
+        gate.wait("thread/start", self.deadline, self.pump)
+        self.assertLessEqual(self.t - begin, 6.1)
+
     def test_early_messages_do_not_end_spacing(self):
         gate = self.gate()
         gate.wait("turn/start", self.deadline, self.pump)

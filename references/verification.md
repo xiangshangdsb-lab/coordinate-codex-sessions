@@ -12,6 +12,10 @@
 
 ### 本版验收
 
+[Codex Team v1.6.42 首轮工具与已读核验](first-turn-tools.md)记录了两种入口的九人实测、配对内存数据、平台测试和未验证范围。
+
+### 历史版本
+
 [Codex Team v1.6.41 启动内存实测](startup-memory.md)记录九名作者的共同运行时间、进程树峰值、异常中断和复核恢复。
 
 [Codex Team v1.6.40 的分工、恢复和实测范围](research-dispatch.md)记录了真实三人调研、上版九人开发中断试验、调研依赖整理耗时和回退检查。此前版本的实验分别见 [v1.6.39 任务目录](parallel-catalog.md)、[v1.6.38 长答复保存](batch-answers.md)和 [v1.6.37 写回核验](settlement.md)。
